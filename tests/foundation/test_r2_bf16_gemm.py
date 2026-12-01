@@ -75,6 +75,10 @@ def test_r2_bf16_gemm_aligned_boundary_and_rejection(
     rejected_cases.append("aligned_kernel_non16_m17")
 
     with pytest.raises(UnsupportedShapeError):
+        make_bf16_gemm_boundary_kernel(17, 64, 1)
+    rejected_cases.append("n_equals_1")
+
+    with pytest.raises(UnsupportedShapeError):
         npu_backend.run(
             prog_aligned,
             [torch.randn((m_a, 64), dtype=torch.bfloat16), b_aligned],

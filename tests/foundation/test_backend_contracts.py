@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+import warnings
 
 import numpy as np
 import pytest
@@ -14,7 +15,12 @@ import torch
 from ail.backends.pypto import PyPTOBackend, PyPTOBufferHandle, PyPTOCompiledProgramHandle
 from ail.backends.pypto.dtypes import (
     compute_numeric_metrics,
+    to_host_torch_tensor,
     validate_bf16_gemm_shapes,
+)
+from ail.backends.pypto.kernels import (
+    make_bf16_gemm_aligned_kernel,
+    make_bf16_gemm_boundary_kernel,
 )
 from ail.contracts.backend import (
     BackendTarget,
@@ -141,12 +147,9 @@ class _FakeWorker:
         del self._storage[dt.data_ptr]
 
     def copy_to(self, dst_dev_ptr: int, src_host_ptr: int, nbytes: int, *, worker_id: int = 0) -> None:
-        buf = self._storage[dst_dev_ptr]
-        raw = (torch.ByteStorage.from_buffer  # unused branch guard
-               if False else None)
-        del raw
         import ctypes
 
+        buf = self._storage[dst_dev_ptr]
         arr = (ctypes.c_ubyte * nbytes).from_address(src_host_ptr)
         copied = torch.tensor(list(arr), dtype=torch.uint8).view(buf.dtype).reshape(buf.shape)
         buf.copy_(copied)
@@ -162,17 +165,28 @@ class _FakeWorker:
         self.run_calls.append(args)
         if self.fail_on_run:
             raise RuntimeError("507015 AICore execution timeout")
-        # Simple add emulation: arg[2] = arg[0] + arg[1]
+        # Simple add emulation: arg[2] = arg[0] + arg[1], or scalar param (a, out, n_iters)
         if len(args) >= 3:
-            t0 = self._storage[args[0].data_ptr] if isinstance(args[0], _FakeDeviceTensor) else args[0]
-            t1 = self._storage[args[1].data_ptr] if isinstance(args[1], _FakeDeviceTensor) else args[1]
-            out_val = t0 + t1
-            if isinstance(args[2], _FakeDeviceTensor):
-                self._storage[args[2].data_ptr].copy_(out_val)
-                if isinstance(args[2].__dict__, dict):
-                    args[2].__dict__["_pypto_wire_tensor"] = object()
+            if (
+                len(compiled._param_infos) >= 3
+                and getattr(compiled._param_infos[2], "shape", None) is None
+            ):
+                t0 = self._storage[args[0].data_ptr] if isinstance(args[0], _FakeDeviceTensor) else args[0]
+                out_val = t0 + float(args[2])
+                if isinstance(args[1], _FakeDeviceTensor):
+                    self._storage[args[1].data_ptr].copy_(out_val)
+                else:
+                    args[1].copy_(out_val)
             else:
-                args[2].copy_(out_val)
+                t0 = self._storage[args[0].data_ptr] if isinstance(args[0], _FakeDeviceTensor) else args[0]
+                t1 = self._storage[args[1].data_ptr] if isinstance(args[1], _FakeDeviceTensor) else args[1]
+                out_val = t0 + t1
+                if isinstance(args[2], _FakeDeviceTensor):
+                    self._storage[args[2].data_ptr].copy_(out_val)
+                    if isinstance(args[2].__dict__, dict):
+                        args[2].__dict__["_pypto_wire_tensor"] = object()
+                else:
+                    args[2].copy_(out_val)
         for a in args:
             if isinstance(a, _FakeDeviceTensor):
                 a.__dict__.setdefault("_pypto_wire_tensor", object())
@@ -452,3 +466,212 @@ def test_poisoning_fsm_and_resident_copy_accounting(tmp_path: Path) -> None:
     metrics = compute_numeric_metrics(torch.tensor([1.0, 2.0]), torch.tensor([1.0, 2.0]))
     assert metrics["max_abs_err"] == 0.0
     assert metrics["cosine_sim"] == pytest.approx(1.0)
+
+
+@pytest.mark.cpu
+def test_bf16_gemm_n1_rejected_and_n2_allowed() -> None:
+    with pytest.raises(UnsupportedShapeError, match="N >= 2"):
+        validate_bf16_gemm_shapes((1, 16), (16, 1))
+    with pytest.raises(UnsupportedShapeError, match="N >= 2"):
+        validate_bf16_gemm_shapes((17, 64), (64, 1), (17, 1))
+    with pytest.raises(UnsupportedShapeError, match="N >= 2"):
+        make_bf16_gemm_boundary_kernel(1, 16, 1, out_dtype="bf16")
+    with pytest.raises(UnsupportedShapeError, match="N >= 2"):
+        make_bf16_gemm_boundary_kernel(16, 16, 1, out_dtype="fp32")
+    with pytest.raises(UnsupportedShapeError, match="N >= 2"):
+        make_bf16_gemm_aligned_kernel(16, 16, 1)
+
+    assert validate_bf16_gemm_shapes((1, 16), (16, 2), (1, 2), require_aligned_mn=False) == (
+        1,
+        16,
+        2,
+    )
+
+
+@pytest.mark.cpu
+def test_recompile_same_program_id_invalidates_superseded_registration(tmp_path: Path) -> None:
+    b = PyPTOBackend(compile_root=tmp_path, worker_factory=lambda _t, _r: _FakeWorker())
+    try:
+        spec = ProgramSpec("dup_id", "vec_add", "fp32", (4, 4))
+        sample = (torch.zeros(4, 4), torch.zeros(4, 4), torch.zeros(4, 4))
+        p1 = b.compile(spec, _make_fake_jit_add(tmp_path), sample)
+        b.register(p1)
+        assert p1.is_registered is True
+
+        p2 = b.compile(spec, _make_fake_jit_add(tmp_path), sample)
+        assert p1.is_registered is False
+        assert p2.is_registered is False
+
+        b.register(p2)
+        assert p2.is_registered is True
+        assert p1.is_registered is False
+
+        with pytest.raises(CompilationError, match="Unknown compiled program"):
+            b.run(p1, [torch.ones(4, 4), torch.ones(4, 4)], [torch.zeros(4, 4)])
+    finally:
+        b.close()
+
+
+@pytest.mark.cpu
+def test_host_array_strides_readonly_and_non_contiguous_output_writeback(tmp_path: Path) -> None:
+    # 1. Negative-stride & strided numpy arrays convert cleanly without ValueError
+    base_np = np.arange(16, dtype=np.float32).reshape(4, 4)
+    neg_np = base_np[::-1, :]
+    t_neg = to_host_torch_tensor(neg_np, expected_shape=(4, 4), expected_dtype="fp32")
+    assert t_neg.is_contiguous()
+    torch.testing.assert_close(t_neg, torch.from_numpy(np.ascontiguousarray(neg_np)))
+
+    # 2. Read-only numpy array converts cleanly without PyTorch UserWarning
+    ro_np = np.ones((4, 4), dtype=np.float32)
+    ro_np.flags.writeable = False
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        t_ro = to_host_torch_tensor(ro_np, expected_shape=(4, 4), expected_dtype="fp32")
+    assert t_ro.is_contiguous()
+    torch.testing.assert_close(t_ro, torch.ones((4, 4), dtype=torch.float32))
+
+    # 3. Unsupported numpy dtypes raise UnsupportedShapeError (not raw TypeError/ValueError)
+    with pytest.raises(UnsupportedShapeError):
+        to_host_torch_tensor(np.zeros((2, 2), dtype=np.complex64))
+    with pytest.raises(UnsupportedShapeError):
+        to_host_torch_tensor(np.array([["a", "b"], ["c", "d"]]))
+
+    # 4. Non-contiguous torch/numpy outputs + InOut writeback & read-only rejection in run()
+    b = PyPTOBackend(compile_root=tmp_path, worker_factory=lambda _t, _r: _FakeWorker())
+    try:
+        prog = b.compile(
+            ProgramSpec("p_add_nc", "vec_add", "fp32", ()),
+            _make_fake_jit_add(tmp_path),
+            (torch.zeros(4, 4), torch.zeros(4, 4), torch.zeros(4, 4)),
+        )
+        b.register(prog)
+
+        a = np.full((4, 4), 2.0, dtype=np.float32)
+        b_arr = np.full((4, 4), 5.0, dtype=np.float32)
+
+        # Read-only numpy output must be rejected
+        out_ro = np.zeros((4, 4), dtype=np.float32)
+        out_ro.flags.writeable = False
+        with pytest.raises(UnsupportedShapeError, match="read-only"):
+            b.run(prog, [a, b_arr], [out_ro])
+
+        # Non-contiguous torch output view must be updated in-place
+        backing_torch = torch.zeros((4, 8), dtype=torch.float32)
+        out_nc_torch = backing_torch[:, :4]
+        assert not out_nc_torch.is_contiguous()
+        res_t = b.run(prog, [a, b_arr], [out_nc_torch])
+        torch.testing.assert_close(out_nc_torch, torch.full((4, 4), 7.0))
+        torch.testing.assert_close(res_t.outputs["out"], torch.full((4, 4), 7.0))
+        torch.testing.assert_close(backing_torch[:, 4:], torch.zeros((4, 4)))
+
+        # Non-contiguous strided numpy output must be updated in-place
+        backing_np = np.zeros((4, 8), dtype=np.float32)
+        out_nc_np = backing_np[:, ::2]
+        assert not out_nc_np.flags.c_contiguous
+        b.run(prog, [a, b_arr], [out_nc_np])
+        np.testing.assert_allclose(out_nc_np, np.full((4, 4), 7.0, dtype=np.float32))
+        np.testing.assert_allclose(backing_np[:, 1::2], np.zeros((4, 4), dtype=np.float32))
+
+        # Negative-stride numpy output must be updated in-place
+        backing_neg = np.zeros((4, 4), dtype=np.float32)
+        out_neg_np = backing_neg[::-1, :]
+        b.run(prog, [a, b_arr], [out_neg_np])
+        np.testing.assert_allclose(out_neg_np, np.full((4, 4), 7.0, dtype=np.float32))
+
+        # InOut slot in inputs: read-only rejected, non-contiguous written back
+        class _FakeJITInOut:
+            def compile(self, *sample_args: Any, config: Any = None) -> _FakeCompiledProgram:
+                shape = tuple(sample_args[0].shape)
+                infos = (
+                    _FakeParamInfo("a", "In", shape, "fp32"),
+                    _FakeParamInfo("b", "In", shape, "fp32"),
+                    _FakeParamInfo("state", "InOut", shape, "fp32"),
+                )
+                return _FakeCompiledProgram(str(tmp_path / "compiled_inout"), infos, (2,))
+
+        prog_inout = b.compile(
+            ProgramSpec("p_inout", "state_add", "fp32", ()),
+            _FakeJITInOut(),
+            (torch.zeros(4, 4), torch.zeros(4, 4), torch.zeros(4, 4)),
+        )
+        b.register(prog_inout)
+
+        inout_ro = np.zeros((4, 4), dtype=np.float32)
+        inout_ro.flags.writeable = False
+        with pytest.raises(UnsupportedShapeError, match="read-only"):
+            b.run(prog_inout, [a, b_arr, inout_ro])
+
+        inout_backing = torch.zeros((4, 8), dtype=torch.float32)
+        inout_nc = inout_backing[:, :4]
+        res_io = b.run(prog_inout, [a, b_arr, inout_nc])
+        torch.testing.assert_close(inout_nc, torch.full((4, 4), 7.0))
+        torch.testing.assert_close(res_io.outputs["state"], torch.full((4, 4), 7.0))
+    finally:
+        b.close()
+
+
+@pytest.mark.cpu
+def test_empty_shape_bucket_reset_buffer_validation_and_scalar_ndarray(tmp_path: Path) -> None:
+    b = PyPTOBackend(compile_root=tmp_path, worker_factory=lambda _t, _r: _FakeWorker())
+    try:
+        # 1. Empty ProgramSpec.shape_bucket=() is permitted by compile()
+        prog_empty = b.compile(
+            ProgramSpec("empty_bucket", "vec_add", "fp32", ()),
+            _make_fake_jit_add(tmp_path),
+            (torch.zeros(4, 4), torch.zeros(4, 4), torch.zeros(4, 4)),
+        )
+        assert prog_empty.program_id == "empty_bucket"
+
+        # 2. reset_buffer() validation on integer and bool buffers
+        buf_i32 = b.alloc_buffer(BufferSpec((4, 4), "int32", "io"))
+        for bad_val in (float("nan"), float("inf"), float("-inf"), 1e30, True, "0"):
+            with pytest.raises(UnsupportedShapeError):
+                b.reset_buffer(buf_i32, bad_val)  # type: ignore[arg-type]
+        b.reset_buffer(buf_i32, -7)
+        torch.testing.assert_close(b.copy_d2h(buf_i32), torch.full((4, 4), -7, dtype=torch.int32))
+
+        buf_u8 = b.alloc_buffer(BufferSpec((4, 4), "uint8", "io"))
+        with pytest.raises(UnsupportedShapeError):
+            b.reset_buffer(buf_u8, -1)
+        with pytest.raises(UnsupportedShapeError):
+            b.reset_buffer(buf_u8, 256)
+        b.reset_buffer(buf_u8, 42)
+        torch.testing.assert_close(b.copy_d2h(buf_u8), torch.full((4, 4), 42, dtype=torch.uint8))
+
+        buf_bool = b.alloc_buffer(BufferSpec((4, 4), "bool", "io"))
+        with pytest.raises(UnsupportedShapeError):
+            b.reset_buffer(buf_bool, float("nan"))
+
+        # Float buffers still accept finite and IEEE-754 non-finite values
+        buf_fp32 = b.alloc_buffer(BufferSpec((4, 4), "fp32", "io"))
+        b.reset_buffer(buf_fp32, -3.5)
+        torch.testing.assert_close(b.copy_d2h(buf_fp32), torch.full((4, 4), -3.5))
+        b.reset_buffer(buf_fp32, float("nan"))
+        assert torch.isnan(b.copy_d2h(buf_fp32)).all()
+
+        # 3. Scalar IR parameter rejects both torch.Tensor and np.ndarray
+        class _FakeJITScalar:
+            def compile(self, *sample_args: Any, config: Any = None) -> _FakeCompiledProgram:
+                shape = tuple(sample_args[0].shape)
+                infos = (
+                    _FakeParamInfo("a", "In", shape, "fp32"),
+                    _FakeParamInfo("out", "Out", shape, "fp32"),
+                    _FakeParamInfo("n_iters", "In", None, "int32"),
+                )
+                return _FakeCompiledProgram(str(tmp_path / "compiled_scalar"), infos, (1,))
+
+        prog_scalar = b.compile(
+            ProgramSpec("p_scalar", "scalar_add", "fp32", (4, 4)),
+            _FakeJITScalar(),
+            (torch.zeros(4, 4), torch.zeros(4, 4), 1),
+        )
+        b.register(prog_scalar)
+        out_s = torch.zeros(4, 4)
+        with pytest.raises(UnsupportedShapeError, match="scalar"):
+            b.run(prog_scalar, [torch.ones(4, 4)], [out_s, torch.tensor([2], dtype=torch.int32)])
+        with pytest.raises(UnsupportedShapeError, match="scalar"):
+            b.run(prog_scalar, [torch.ones(4, 4)], [out_s, np.array([2], dtype=np.int32)])
+        b.run(prog_scalar, [torch.ones(4, 4)], [out_s, 2])
+        torch.testing.assert_close(out_s, torch.full((4, 4), 3.0))
+    finally:
+        b.close()
