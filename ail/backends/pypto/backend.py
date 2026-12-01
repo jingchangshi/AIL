@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
+import math
 import os
 from pathlib import Path
 import shutil
@@ -12,6 +13,7 @@ import time
 from typing import Any
 import uuid
 
+import numpy as np
 import torch
 
 from ail.backends.pypto.dtypes import (
@@ -184,11 +186,11 @@ class PyPTOBackend:
         rec = self._live_buffers.get(handle_id)
         return bool(rec is not None and rec.valid)
 
-    def _is_program_registered(self, program_id: str) -> bool:
+    def _is_program_registered(self, handle: PyPTOCompiledProgramHandle) -> bool:
         if self._poisoned or self._closed:
             return False
-        rec = self._programs.get(program_id)
-        if rec is None or rec.registration_handle is None:
+        rec = self._programs.get(handle.program_id)
+        if rec is None or rec.handle is not handle or rec.registration_handle is None:
             return False
         return not bool(getattr(rec.registration_handle, "closed", False))
 
@@ -264,7 +266,8 @@ class PyPTOBackend:
         if not isinstance(spec, ProgramSpec):
             raise CompilationError(f"Expected ProgramSpec, got {type(spec).__name__}")
         normalize_dtype_name(spec.dtype)
-        validate_shape(spec.shape_bucket)
+        if not isinstance(spec.shape_bucket, tuple) or len(spec.shape_bucket) > 0:
+            validate_shape(spec.shape_bucket)
 
         coerced_samples: list[Any] = []
         for arg in sample_args:
@@ -296,13 +299,13 @@ class PyPTOBackend:
 
         try:
             run_cfg = self._make_run_config(save_kernels_dir=str(out_dir))
-            if hasattr(callable_fn, "compile"):
-                with self._pass_context_for_runtime():
+            with self._pass_context_for_runtime():
+                if hasattr(callable_fn, "compile"):
                     compiled = callable_fn.compile(*coerced_samples, config=run_cfg)
-            else:
-                from pypto import ir
+                else:
+                    from pypto import ir
 
-                compiled = ir.compile(callable_fn, **run_cfg.compile_kwargs())
+                    compiled = ir.compile(callable_fn, **run_cfg.compile_kwargs())
 
             compile_dir = str(getattr(compiled, "output_dir", out_dir))
             platform = str(getattr(compiled, "platform", "a5"))
@@ -468,8 +471,36 @@ class PyPTOBackend:
 
     def reset_buffer(self, handle: BufferHandle, value: float = 0.0) -> None:
         rec = self._require_live_buffer(handle)
-        torch_dtype = ail_dtype_to_torch(rec.handle.dtype)
-        fill = torch.full(rec.handle.shape, value, dtype=torch_dtype).contiguous()
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise UnsupportedShapeError(
+                f"reset_buffer value must be a real int or float, got {type(value).__name__}"
+            )
+        norm_dtype = rec.handle.dtype
+        int_bounds: dict[str, tuple[int, int]] = {
+            "int8": (-128, 127),
+            "uint8": (0, 255),
+            "int16": (-32768, 32767),
+            "int32": (-2147483648, 2147483647),
+            "int64": (-9223372036854775808, 9223372036854775807),
+        }
+        if norm_dtype in int_bounds or norm_dtype == "bool":
+            if not math.isfinite(value):
+                raise UnsupportedShapeError(
+                    f"reset_buffer requires finite value for {norm_dtype} buffer, got {value!r}"
+                )
+            if norm_dtype in int_bounds:
+                lo, hi = int_bounds[norm_dtype]
+                if value < lo or value > hi:
+                    raise UnsupportedShapeError(
+                        f"reset_buffer value {value!r} out of range [{lo}, {hi}] for {norm_dtype}"
+                    )
+        torch_dtype = ail_dtype_to_torch(norm_dtype)
+        try:
+            fill = torch.full(rec.handle.shape, value, dtype=torch_dtype).contiguous()
+        except (RuntimeError, OverflowError, ValueError, TypeError) as exc:
+            raise UnsupportedShapeError(
+                f"Incompatible reset_buffer value {value!r} for dtype {norm_dtype}: {exc}"
+            ) from exc
         try:
             self._worker.copy_to(rec.device_tensor.data_ptr, fill.data_ptr(), rec.nbytes)
         except Exception as exc:
@@ -529,6 +560,7 @@ class PyPTOBackend:
         dispatched_args: list[Any] = []
         resident_dts: list[Any] = []
         host_outputs: dict[str, HostArray] = {}
+        pending_writebacks: list[tuple[Any, torch.Tensor]] = []
         run_h2d_bytes = 0
         run_d2h_bytes = 0
         run_h2d_count = 0
@@ -549,9 +581,9 @@ class PyPTOBackend:
                 dispatched_args.append(buf_rec.device_tensor)
                 resident_dts.append(buf_rec.device_tensor)
             elif info is not None and getattr(info, "shape", None) is None:
-                if isinstance(arg, (torch.Tensor,)):
+                if isinstance(arg, (torch.Tensor, np.ndarray)):
                     raise UnsupportedShapeError(
-                        f"Parameter {info.name!r} is scalar, got tensor"
+                        f"Parameter {info.name!r} is scalar, got {type(arg).__name__}"
                     )
                 dispatched_args.append(arg)
             else:
@@ -564,29 +596,41 @@ class PyPTOBackend:
                     raw_dtype = getattr(info, "dtype", None)
                     if raw_dtype is not None:
                         exp_dtype = normalize_dtype_name(str(raw_dtype))
+                direction = str(getattr(info, "direction", "")) if info is not None else ""
+                name = str(getattr(info, "name", f"arg_{idx}")) if info is not None else f"arg_{idx}"
+                is_inout = direction.endswith("InOut") or direction == "InOut"
+                is_out = direction.endswith("Out") or direction == "Out" or (
+                    info is None and outputs is not None and idx >= len(inputs)
+                )
+                is_output_slot = is_inout or is_out or (outputs is not None and idx >= len(inputs))
+                if is_output_slot and isinstance(arg, np.ndarray) and not arg.flags.writeable:
+                    raise UnsupportedShapeError(
+                        f"Output buffer {name!r} is a read-only numpy.ndarray"
+                    )
                 host_t = to_host_torch_tensor(
                     arg,
                     expected_shape=exp_shape,
                     expected_dtype=exp_dtype,
                 )
                 nbytes = host_t.numel() * host_t.element_size()
-                direction = str(getattr(info, "direction", "")) if info is not None else ""
-                name = str(getattr(info, "name", f"arg_{idx}")) if info is not None else f"arg_{idx}"
-                if direction.endswith("InOut") or direction == "InOut":
+                if is_inout:
                     run_h2d_bytes += nbytes
                     run_d2h_bytes += nbytes
                     run_h2d_count += 1
                     run_d2h_count += 1
                     host_outputs[name] = host_t
-                elif direction.endswith("Out") or direction == "Out" or (
-                    info is None and outputs is not None and idx >= len(inputs)
-                ):
+                elif is_out:
                     run_d2h_bytes += nbytes
                     run_d2h_count += 1
                     host_outputs[name] = host_t
                 else:
                     run_h2d_bytes += nbytes
                     run_h2d_count += 1
+                if is_output_slot:
+                    if isinstance(arg, torch.Tensor) and host_t is not arg:
+                        pending_writebacks.append((arg, host_t))
+                    elif isinstance(arg, np.ndarray) and not np.shares_memory(arg, host_t.numpy()):
+                        pending_writebacks.append((arg, host_t))
                 dispatched_args.append(host_t)
 
         t0 = time.perf_counter()
@@ -603,6 +647,12 @@ class PyPTOBackend:
                 f"Device execution failed for {rec.handle.program_id!r}; worker poisoned: {exc}"
             ) from exc
         host_time_ms = (time.perf_counter() - t0) * 1000.0
+
+        for orig_buf, staged_t in pending_writebacks:
+            if isinstance(orig_buf, torch.Tensor):
+                orig_buf.copy_(staged_t)
+            elif isinstance(orig_buf, np.ndarray):
+                orig_buf[...] = staged_t.numpy()
 
         if return_style and raw_ret is not None:
             ret_items = raw_ret if isinstance(raw_ret, tuple) else (raw_ret,)

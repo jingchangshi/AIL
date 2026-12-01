@@ -140,9 +140,18 @@ def to_host_torch_tensor(
                 f"Expected CPU host tensor, got device={tensor.device}"
             )
     elif isinstance(host_array, np.ndarray):
+        if expected_shape is not None:
+            exp_shape = validate_shape(expected_shape)
+            if tuple(host_array.shape) != exp_shape:
+                raise UnsupportedShapeError(
+                    f"Expected shape {exp_shape}, got {tuple(host_array.shape)}"
+                )
+        arr = host_array
+        if not arr.flags.c_contiguous or not arr.flags.writeable:
+            arr = np.array(arr, copy=True, order="C")
         try:
-            tensor = torch.from_numpy(host_array)
-        except TypeError as exc:
+            tensor = torch.from_numpy(arr)
+        except (TypeError, ValueError) as exc:
             raise UnsupportedShapeError(
                 f"Unsupported numpy dtype {host_array.dtype!r}: {exc}"
             ) from exc
@@ -151,6 +160,7 @@ def to_host_torch_tensor(
             f"Expected CPU torch.Tensor or numpy.ndarray, got {type(host_array).__name__}"
         )
 
+    validate_shape(tuple(tensor.shape))
     if expected_shape is not None:
         exp_shape = validate_shape(expected_shape)
         if tuple(tensor.shape) != exp_shape:
@@ -158,6 +168,7 @@ def to_host_torch_tensor(
                 f"Expected shape {exp_shape}, got {tuple(tensor.shape)}"
             )
 
+    torch_dtype_to_ail(tensor.dtype)
     if expected_dtype is not None:
         exp_torch = ail_dtype_to_torch(expected_dtype)
         if tensor.dtype != exp_torch:
@@ -184,6 +195,7 @@ def validate_bf16_gemm_shapes(
       - a_dtype == b_dtype == 'bf16', out_dtype in ('bf16', 'fp32')
       - 2D positive shapes: A=(M, K), B=(K, N), optional Out=(M, N)
       - K % 16 == 0 (required by Ascend950 L0 fractal K alignment)
+      - N >= 2 (Ascend950 PTO-ISA TStore Acc2GM / Layout::DN requires N >= 2 for 2D BF16 GEMM)
       - When require_aligned_mn=True: M % 16 == 0 and N % 16 == 0
     """
     norm_a = normalize_dtype_name(a_dtype)
@@ -213,6 +225,11 @@ def validate_bf16_gemm_shapes(
     if k_a % A5_CUBE_FRACTAL_ALIGN != 0:
         raise UnsupportedShapeError(
             f"BF16 GEMM requires K % {A5_CUBE_FRACTAL_ALIGN} == 0 on Ascend950, got K={k_a}"
+        )
+    if n < 2:
+        raise UnsupportedShapeError(
+            f"BF16 GEMM requires N >= 2 (Ascend950 PTO-ISA TStore Acc2GM / Layout::DN "
+            f"does not support 2D N=1 output), got N={n}"
         )
     if require_aligned_mn and (m % A5_CUBE_FRACTAL_ALIGN != 0 or n % A5_CUBE_FRACTAL_ALIGN != 0):
         raise UnsupportedShapeError(

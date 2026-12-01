@@ -58,7 +58,7 @@ def make_bf16_gemm_aligned_kernel(
     *,
     out_dtype: str = "bf16",
 ) -> Any:
-    """Build an R2 aligned BF16 GEMM kernel (FP32 accumulate + optional RNE BF16 cast)."""
+    """Build an R2 aligned BF16 GEMM kernel (K % 16 == 0, M % 16 == 0, N % 16 == 0, N >= 2)."""
     m, k, n = validate_bf16_gemm_shapes(
         (m, k),
         (k, n),
@@ -105,7 +105,7 @@ def make_bf16_gemm_boundary_kernel(
     *,
     out_dtype: str = "bf16",
 ) -> Any:
-    """Build an R2 in-contract boundary BF16 GEMM kernel using 16-aligned physical boxing."""
+    """Build an R2 in-contract boundary BF16 GEMM kernel (K % 16 == 0, N >= 2)."""
     m, k, n = validate_bf16_gemm_shapes(
         (m, k),
         (k, n),

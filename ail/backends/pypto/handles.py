@@ -33,11 +33,13 @@ class PyPTOCompiledProgramHandle:
     compile_dir: str
     execution_path: str
     _owner_id: str = field(repr=False, compare=False)
-    _is_registered_fn: Callable[[str], bool] = field(repr=False, compare=False)
+    _is_registered_fn: Callable[[PyPTOCompiledProgramHandle], bool] = field(
+        repr=False, compare=False
+    )
 
     @property
     def is_registered(self) -> bool:
-        return self._is_registered_fn(self.program_id)
+        return self._is_registered_fn(self)
 
 
 @dataclass
