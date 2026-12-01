@@ -21,6 +21,7 @@ from ail.backends.pypto.dtypes import (
 from ail.backends.pypto.kernels import (
     make_bf16_gemm_aligned_kernel,
     make_bf16_gemm_boundary_kernel,
+    make_vec_add_kernel,
 )
 from ail.contracts.backend import (
     BackendTarget,
@@ -673,5 +674,146 @@ def test_empty_shape_bucket_reset_buffer_validation_and_scalar_ndarray(tmp_path:
             b.run(prog_scalar, [torch.ones(4, 4)], [out_s, np.array([2], dtype=np.int32)])
         b.run(prog_scalar, [torch.ones(4, 4)], [out_s, 2])
         torch.testing.assert_close(out_s, torch.full((4, 4), 3.0))
+    finally:
+        b.close()
+
+
+@pytest.mark.cpu
+def test_compile_percounter_and_host_build_graph_real_pass_context(tmp_path: Path) -> None:
+    sample = (
+        torch.zeros((16, 16), dtype=torch.float32),
+        torch.zeros((16, 16), dtype=torch.float32),
+        torch.zeros((16, 16), dtype=torch.float32),
+    )
+    kernel = make_vec_add_kernel(16, 16, dtype="fp32")
+    for rk, expected_path in (
+        ("percounter", "a5/percounter"),
+        ("host_build_graph", "a5/host_build_graph"),
+    ):
+        b = PyPTOBackend(
+            BackendTarget("ascend950", "onboard", rk, 0),
+            compile_root=tmp_path / rk,
+            worker_factory=lambda _t, _r: _FakeWorker(),
+        )
+        try:
+            prog = b.compile(
+                ProgramSpec(f"add_{rk}", "vec_add_kernel", "fp32", (16, 16)),
+                kernel,
+                sample,
+            )
+            assert prog.execution_path == expected_path
+        finally:
+            b.close()
+
+
+@pytest.mark.cpu
+def test_scalar_buffer_handle_and_aliased_grad_output_rejected_without_poisoning(
+    tmp_path: Path,
+) -> None:
+    worker = _FakeWorker()
+    b = PyPTOBackend(compile_root=tmp_path, worker_factory=lambda _t, _r: worker)
+    try:
+        # 1. BufferHandle passed to scalar IR parameter must raise UnsupportedShapeError upfront
+        class _FakeJITScalar:
+            def compile(self, *sample_args: Any, config: Any = None) -> _FakeCompiledProgram:
+                shape = tuple(sample_args[0].shape)
+                infos = (
+                    _FakeParamInfo("a", "In", shape, "fp32"),
+                    _FakeParamInfo("out", "Out", shape, "fp32"),
+                    _FakeParamInfo("n_iters", "In", None, "int32"),
+                )
+                return _FakeCompiledProgram(str(tmp_path / "compiled_scalar"), infos, (1,))
+
+        prog_scalar = b.compile(
+            ProgramSpec("p_scalar_bh", "scalar_add", "fp32", (4, 4)),
+            _FakeJITScalar(),
+            (torch.zeros(4, 4), torch.zeros(4, 4), 1),
+        )
+        b.register(prog_scalar)
+
+        scalar_buf = b.alloc_buffer(BufferSpec((1,), "int32", "io"), init_data=torch.tensor([2], dtype=torch.int32))
+        out_s = torch.zeros(4, 4)
+        calls_before = len(worker.run_calls)
+        with pytest.raises(UnsupportedShapeError, match="scalar"):
+            b.run(prog_scalar, [torch.ones(4, 4)], [out_s, scalar_buf])
+        with pytest.raises(UnsupportedShapeError, match="scalar"):
+            b.run(prog_scalar, [torch.ones(4, 4), out_s, scalar_buf])
+        assert len(worker.run_calls) == calls_before
+        assert b.stats()["poisoned"] is False
+
+        b.run(prog_scalar, [torch.ones(4, 4)], [out_s, 3])
+        torch.testing.assert_close(out_s, torch.full((4, 4), 4.0))
+
+        # 2. Out & InOut reject 0-stride, overlapping-stride, and requires_grad tensors upfront
+        prog_add = b.compile(
+            ProgramSpec("p_add_alias", "vec_add", "fp32", (4, 4)),
+            _make_fake_jit_add(tmp_path),
+            (torch.zeros(4, 4), torch.zeros(4, 4), torch.zeros(4, 4)),
+        )
+        b.register(prog_add)
+
+        class _FakeJITInOut:
+            def compile(self, *sample_args: Any, config: Any = None) -> _FakeCompiledProgram:
+                shape = tuple(sample_args[0].shape)
+                infos = (
+                    _FakeParamInfo("a", "In", shape, "fp32"),
+                    _FakeParamInfo("b", "In", shape, "fp32"),
+                    _FakeParamInfo("state", "InOut", shape, "fp32"),
+                )
+                return _FakeCompiledProgram(str(tmp_path / "compiled_inout_alias"), infos, (2,))
+
+        prog_inout = b.compile(
+            ProgramSpec("p_inout_alias", "state_add", "fp32", (4, 4)),
+            _FakeJITInOut(),
+            (torch.zeros(4, 4), torch.zeros(4, 4), torch.zeros(4, 4)),
+        )
+        b.register(prog_inout)
+
+        a = torch.full((4, 4), 2.0)
+        b_in = torch.full((4, 4), 5.0)
+        calls_before = len(worker.run_calls)
+
+        bad_outputs = [
+            torch.zeros((1, 4), dtype=torch.float32).expand(4, 4),
+            torch.zeros(10, dtype=torch.float32).as_strided((4, 4), (1, 2)),
+            torch.zeros((4, 4), dtype=torch.float32, requires_grad=True),
+            np.lib.stride_tricks.as_strided(
+                np.zeros(4, dtype=np.float32),
+                shape=(4, 4),
+                strides=(0, 4),
+                writeable=True,
+            ),
+            np.lib.stride_tricks.as_strided(
+                np.zeros(10, dtype=np.float32),
+                shape=(4, 4),
+                strides=(4, 8),
+                writeable=True,
+            ),
+        ]
+        for bad_out in bad_outputs:
+            with pytest.raises(UnsupportedShapeError):
+                b.run(prog_add, [a, b_in], [bad_out])
+            with pytest.raises(UnsupportedShapeError):
+                b.run(prog_inout, [a, b_in, bad_out])
+
+        assert len(worker.run_calls) == calls_before
+        assert b.stats()["poisoned"] is False
+
+        # Valid non-contiguous strided views (t(), [:, ::2], negative-stride) still succeed
+        out_t_backing = torch.zeros((4, 4), dtype=torch.float32)
+        out_t = out_t_backing.t()
+        b.run(prog_add, [a, b_in], [out_t])
+        torch.testing.assert_close(out_t, torch.full((4, 4), 7.0))
+
+        out_slice_backing = torch.zeros((4, 8), dtype=torch.float32)
+        out_slice = out_slice_backing[:, ::2]
+        b.run(prog_inout, [a, b_in, out_slice])
+        torch.testing.assert_close(out_slice, torch.full((4, 4), 7.0))
+        torch.testing.assert_close(out_slice_backing[:, 1::2], torch.zeros((4, 4)))
+
+        out_neg_backing = np.zeros((4, 4), dtype=np.float32)
+        out_neg = out_neg_backing[::-1, :]
+        b.run(prog_inout, [a, b_in, out_neg])
+        np.testing.assert_allclose(out_neg, np.full((4, 4), 7.0, dtype=np.float32))
     finally:
         b.close()
