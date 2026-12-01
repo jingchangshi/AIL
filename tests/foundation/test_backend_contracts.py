@@ -79,16 +79,24 @@ class _FakeRegHandle:
 
 
 class _FakeCompiledProgram:
-    def __init__(self, output_dir: str, param_infos: tuple[_FakeParamInfo, ...], output_indices: tuple[int, ...]) -> None:
+    def __init__(
+        self,
+        output_dir: str,
+        param_infos: tuple[_FakeParamInfo, ...],
+        output_indices: tuple[int, ...],
+        *,
+        return_types: tuple[Any, ...] = (),
+    ) -> None:
         self.output_dir = output_dir
         self.platform = "a5"
         self.runtime_name = "tensormap_and_ringbuffer"
         self.chip_callable = object()
         self._param_infos = param_infos
         self._output_indices = output_indices
+        self._return_types = return_types
 
-    def _get_metadata(self) -> tuple[tuple[_FakeParamInfo, ...], tuple[int, ...], tuple[str, ...]]:
-        return self._param_infos, self._output_indices, ()
+    def _get_metadata(self) -> tuple[tuple[_FakeParamInfo, ...], tuple[int, ...], tuple[Any, ...]]:
+        return self._param_infos, self._output_indices, self._return_types
 
     def _host_tensor_indices(self) -> tuple[int, ...]:
         return ()
@@ -982,3 +990,153 @@ def test_failed_backend_init_cleans_up_temp_build_dir(
     with pytest.raises(BackendError, match="Failed to initialize PyPTO ChipWorker"):
         PyPTOBackend(compile_root=None, worker_factory=None)
     assert list(tmp_path.glob("ail_pypto_build_*")) == []
+
+
+@pytest.mark.cpu
+def test_void_program_and_dynamic_out_return_style_rejected_without_poisoning(
+    tmp_path: Path,
+) -> None:
+    import pypto.language as pl
+    from pypto.ir.compiled_program import _coerce_args
+
+    class _CoercingWorker(_FakeWorker):
+        def run(self, compiled: Any, *args: Any) -> Any:
+            self.run_calls.append(args)
+            p_infos, out_idx, ret_types = compiled._get_metadata()
+            coerced, _ = _coerce_args(
+                args,
+                list(p_infos),
+                list(out_idx),
+                list(ret_types),
+                caller_name="tier5_void_dyn_test",
+            )
+            coerced[1].copy_(coerced[0])
+            return None
+
+    @pl.program
+    class VoidCopyProgram:
+        @pl.function(type=pl.FunctionType.InCore)
+        def copy_tile(
+            self,
+            x: pl.Tensor[[16, 16], pl.FP32],
+            y: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ):
+            tx = pl.tile.load(x, [0, 0], [16, 16])
+            pl.tile.store(tx, [0, 0], y)
+
+        def main(
+            self,
+            x: pl.Tensor[[16, 16], pl.FP32],
+            y: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ):
+            self.copy_tile(x, y)
+
+    DYN_M = pl.dynamic("M")
+
+    @pl.program
+    class DynOutCopyProgram:
+        @pl.function(type=pl.FunctionType.InCore)
+        def copy_tile(
+            self,
+            x: pl.Tensor[[DYN_M, 16], pl.FP32],
+            y: pl.Out[pl.Tensor[[DYN_M, 16], pl.FP32]],
+        ) -> pl.Tensor[[DYN_M, 16], pl.FP32]:
+            tx = pl.load(x, [0, 0], [16, 16])
+            out = pl.store(tx, [0, 0], y)
+            return out
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def orchestrator(
+            self,
+            x: pl.Tensor[[DYN_M, 16], pl.FP32],
+            y: pl.Out[pl.Tensor[[DYN_M, 16], pl.FP32]],
+        ) -> pl.Tensor[[DYN_M, 16], pl.FP32]:
+            y_out = self.copy_tile(x, y)
+            return y_out
+
+    worker = _CoercingWorker()
+    b = PyPTOBackend(compile_root=tmp_path, worker_factory=lambda _t, _r: worker)
+    try:
+        a = torch.full((16, 16), 3.25, dtype=torch.float32)
+        out = torch.zeros((16, 16), dtype=torch.float32)
+        live_buf = b.alloc_buffer(
+            BufferSpec((16, 16), "fp32", "state"),
+            init_data=torch.full((16, 16), 9.0, dtype=torch.float32),
+        )
+
+        # 1. Real void @pl.program (return_types == []) rejects return-style outputs=None upfront
+        prog_void = b.compile(
+            ProgramSpec("p_void", "VoidCopyProgram", "fp32", (16, 16)),
+            VoidCopyProgram,
+            (a, out),
+            eager_assemble=False,
+        )
+        calls_before = len(worker.run_calls)
+        with pytest.raises(UnsupportedShapeError, match="no return values"):
+            b.run(prog_void, [a])
+        assert len(worker.run_calls) == calls_before
+        assert b.stats()["poisoned"] is False
+        assert live_buf.is_valid is True
+        torch.testing.assert_close(b.copy_d2h(live_buf), torch.full((16, 16), 9.0))
+
+        # Explicit outputs=[out] and full in-place [a, out2] still work on void @pl.program
+        res_void = b.run(prog_void, [a], outputs=[out])
+        assert len(worker.run_calls) == calls_before + 1
+        assert b.stats()["poisoned"] is False
+        torch.testing.assert_close(out, a)
+        torch.testing.assert_close(res_void.outputs["y"], a)
+
+        out_inplace = torch.zeros((16, 16), dtype=torch.float32)
+        b.run(prog_void, [a, out_inplace])
+        assert len(worker.run_calls) == calls_before + 2
+        torch.testing.assert_close(out_inplace, a)
+
+        # 2. Real dynamic-Out @pl.program ((-1, 16), return_types != []) rejects outputs=None upfront
+        prog_dyn = b.compile(
+            ProgramSpec("p_dyn_out", "DynOutCopyProgram", "fp32", ()),
+            DynOutCopyProgram,
+            (a, out),
+            eager_assemble=False,
+        )
+        calls_before = len(worker.run_calls)
+        with pytest.raises(UnsupportedShapeError, match="Cannot auto-allocate output"):
+            b.run(prog_dyn, [a])
+        assert len(worker.run_calls) == calls_before
+        assert b.stats()["poisoned"] is False
+        assert live_buf.is_valid is True
+        torch.testing.assert_close(b.copy_d2h(live_buf), torch.full((16, 16), 9.0))
+
+        out_dyn = torch.zeros((16, 16), dtype=torch.float32)
+        res_dyn = b.run(prog_dyn, [a], outputs=[out_dyn])
+        assert len(worker.run_calls) == calls_before + 1
+        assert b.stats()["poisoned"] is False
+        torch.testing.assert_close(out_dyn, a)
+        torch.testing.assert_close(res_dyn.outputs["y"], a)
+
+        # 3. Unmapped Out dtype rejects return-style outputs=None upfront without poisoning
+        class _FakeJITUnmappedOut:
+            def compile(self, *sample_args: Any, config: Any = None) -> _FakeCompiledProgram:
+                infos = (
+                    _FakeParamInfo("x", "In", (16, 16), "fp32"),
+                    _FakeParamInfo("y", "Out", (16, 16), "hf8"),
+                )
+                return _FakeCompiledProgram(
+                    str(tmp_path / "compiled_unmapped"),
+                    infos,
+                    (1,),
+                    return_types=("tensor",),
+                )
+
+        prog_unmapped = b.compile(
+            ProgramSpec("p_unmapped_out", "unmapped_out", "fp32", (16, 16)),
+            _FakeJITUnmappedOut(),
+            (a,),
+        )
+        calls_before = len(worker.run_calls)
+        with pytest.raises(UnsupportedShapeError, match="unsupported dtype"):
+            b.run(prog_unmapped, [a])
+        assert len(worker.run_calls) == calls_before
+        assert b.stats()["poisoned"] is False
+        assert live_buf.is_valid is True
+    finally:
+        b.close()
