@@ -1,0 +1,804 @@
+"""PyPTO implementation of ail.contracts.backend.DeviceBackend."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext
+import math
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import time
+from typing import Any
+import uuid
+
+import numpy as np
+import torch
+
+from ail.backends.pypto.dtypes import (
+    ail_dtype_to_torch,
+    normalize_dtype_name,
+    tensor_nbytes,
+    to_host_torch_tensor,
+    validate_shape,
+)
+from ail.backends.pypto.handles import (
+    PyPTOBufferHandle,
+    PyPTOCompiledProgramHandle,
+    _BufferRecord,
+    _ProgramRecord,
+)
+from ail.contracts.backend import (
+    BackendStats,
+    BackendTarget,
+    BufferHandle,
+    BufferSpec,
+    CompiledProgramHandle,
+    ExecutionResult,
+    HostArray,
+    MetadataValue,
+    ProgramSpec,
+)
+from ail.contracts.errors import (
+    BackendError,
+    CompilationError,
+    DevicePoisonedError,
+    InvalidBufferHandleError,
+    UnsupportedShapeError,
+)
+
+_RUNTIME_ALIASES: dict[str, str] = {
+    "simpler": "tensormap_and_ringbuffer",
+    "tensormap_and_ringbuffer": "tensormap_and_ringbuffer",
+    "percounter": "percounter",
+    "host_build_graph": "host_build_graph",
+}
+
+
+def _resolve_runtime_name(runtime_kind: str) -> str:
+    key = runtime_kind.strip()
+    resolved = _RUNTIME_ALIASES.get(key)
+    if resolved is None:
+        raise CompilationError(f"Unsupported runtime_kind {runtime_kind!r}")
+    return resolved
+
+
+def _is_raw_device_tensor(arg: object) -> bool:
+    cls = type(arg)
+    return cls.__name__ == "DeviceTensor" and "pypto.runtime" in cls.__module__
+
+
+def _has_overlapping_strides(shape: tuple[int, ...], strides: tuple[int, ...]) -> bool:
+    """Return True if distinct multi-indices in shape can alias the same storage slot."""
+    active = [(dim, abs(stride)) for dim, stride in zip(shape, strides, strict=True) if dim > 1]
+    if not active:
+        return False
+    if any(stride == 0 for _, stride in active):
+        return True
+    if len(active) == 1:
+        return False
+    active.sort(key=lambda item: item[1])
+    max_offset = 0
+    for dim, stride in active:
+        if stride <= max_offset:
+            if len(active) == 2:
+                d0, s0 = active[0]
+                d1, s1 = active[1]
+                g = math.gcd(s0, s1)
+                return (s1 // g) < d0 and (s0 // g) < d1
+            return True
+        max_offset += (dim - 1) * stride
+    return False
+
+
+class PyPTOBackend:
+    """Ascend950 PyPTO compute backend implementing DeviceBackend."""
+
+    def __init__(
+        self,
+        target: BackendTarget | None = None,
+        *,
+        compile_root: str | Path | None = None,
+        worker_factory: Callable[[BackendTarget, str], Any] | None = None,
+        save_kernels: bool = True,
+    ) -> None:
+        self._target = target or BackendTarget(
+            backend_type="ascend950",
+            execution_mode="onboard",
+            runtime_kind="simpler",
+            device_id=0,
+        )
+        if self._target.backend_type not in ("ascend950", "ascend910"):
+            raise CompilationError(f"Unsupported backend_type {self._target.backend_type!r}")
+        self._runtime_name = _resolve_runtime_name(self._target.runtime_kind)
+        self._save_kernels = bool(save_kernels)
+        self._backend_id = f"pypto-{uuid.uuid4().hex[:12]}"
+
+        self._owns_compile_root = False
+        if compile_root is not None:
+            self._compile_root = Path(compile_root)
+        else:
+            env_ev = os.environ.get("AIL_EVIDENCE_DIR", "").strip()
+            if env_ev:
+                self._compile_root = Path(env_ev) / "build_output"
+            else:
+                self._compile_root = Path(tempfile.mkdtemp(prefix="ail_pypto_build_"))
+                self._owns_compile_root = True
+
+        self._closed = False
+        self._poisoned = False
+        self._poison_reason: str | None = None
+        self._buffer_seq = 0
+        self._live_buffers: dict[str, _BufferRecord] = {}
+        self._programs: dict[str, _ProgramRecord] = {}
+
+        self._h2d_count = 0
+        self._d2h_count = 0
+        self._h2d_bytes = 0
+        self._d2h_bytes = 0
+        self._last_aicpu_dlopen_count = 0
+        self._last_host_dlopen_count = 0
+
+        if worker_factory is not None:
+            try:
+                self._worker = worker_factory(self._target, self._runtime_name)
+            except Exception as exc:
+                self._closed = True
+                raise BackendError(f"Failed to initialize worker: {exc}") from exc
+        else:
+            self._worker = self._init_chip_worker()
+
+        self._refresh_dlopen_counts()
+
+    def _make_run_config(self, *, save_kernels_dir: str | None = None) -> Any:
+        from pypto.backend import BackendType
+        from pypto.runtime import ExecutionMode, RunConfig
+
+        arch = (
+            BackendType.Ascend950
+            if self._target.backend_type == "ascend950"
+            else BackendType.Ascend910
+        )
+        mode = (
+            ExecutionMode.ONBOARD
+            if self._target.execution_mode == "onboard"
+            else ExecutionMode.SIM
+        )
+        return RunConfig(
+            backend_type=arch,
+            execution_mode=mode,
+            device_id=self._target.device_id,
+            save_kernels=self._save_kernels,
+            save_kernels_dir=save_kernels_dir,
+        )
+
+    def _init_chip_worker(self) -> Any:
+        try:
+            from pypto.runtime import ChipWorker
+
+            cfg = self._make_run_config()
+            return ChipWorker(
+                config=cfg,
+                level=2,
+                runtime=self._runtime_name,
+                enable_sdma=False,
+                auto_init=True,
+            )
+        except Exception as exc:
+            self._closed = True
+            raise BackendError(f"Failed to initialize PyPTO ChipWorker: {exc}") from exc
+
+    def _refresh_dlopen_counts(self) -> None:
+        if self._worker is None or self._closed:
+            return
+        self._last_aicpu_dlopen_count = int(getattr(self._worker, "aicpu_dlopen_count", 0))
+        self._last_host_dlopen_count = int(getattr(self._worker, "host_dlopen_count", 0))
+
+    def _require_operational(self) -> None:
+        if self._poisoned:
+            raise DevicePoisonedError(
+                f"Backend {self._backend_id} is poisoned: {self._poison_reason or 'device failure'}"
+            )
+        if self._closed:
+            raise BackendError(f"Backend {self._backend_id} is closed")
+
+    def _is_buffer_valid(self, handle_id: str) -> bool:
+        if self._poisoned or self._closed:
+            return False
+        rec = self._live_buffers.get(handle_id)
+        return bool(rec is not None and rec.valid)
+
+    def _is_program_registered(self, handle: PyPTOCompiledProgramHandle) -> bool:
+        if self._poisoned or self._closed:
+            return False
+        rec = self._programs.get(handle.program_id)
+        if rec is None or rec.handle is not handle or rec.registration_handle is None:
+            return False
+        return not bool(getattr(rec.registration_handle, "closed", False))
+
+    def _invalidate_all_buffers(self) -> None:
+        for rec in self._live_buffers.values():
+            rec.valid = False
+        self._live_buffers.clear()
+
+    def _poison(self, exc: BaseException) -> None:
+        self._poisoned = True
+        self._poison_reason = str(exc)
+        self._invalidate_all_buffers()
+        for rec in self._programs.values():
+            reg = rec.registration_handle
+            if reg is not None:
+                mark_closed = getattr(reg, "_mark_closed", None)
+                if callable(mark_closed):
+                    mark_closed()
+            rec.registration_handle = None
+
+    def _require_live_buffer(self, handle: object) -> _BufferRecord:
+        self._require_operational()
+        if not isinstance(handle, PyPTOBufferHandle):
+            raise InvalidBufferHandleError(
+                f"Invalid buffer handle type {type(handle).__name__}; expected PyPTOBufferHandle"
+            )
+        if handle._owner_id != self._backend_id:
+            raise InvalidBufferHandleError(
+                f"Foreign buffer handle {handle.handle_id!r} belongs to another backend"
+            )
+        rec = self._live_buffers.get(handle.handle_id)
+        if rec is None or rec.handle is not handle or not rec.valid:
+            raise InvalidBufferHandleError(
+                f"Buffer handle {handle.handle_id!r} is freed or stale (ABA)"
+            )
+        return rec
+
+    def _require_program(self, program: object) -> _ProgramRecord:
+        self._require_operational()
+        if not isinstance(program, PyPTOCompiledProgramHandle):
+            raise CompilationError(
+                f"Invalid program handle type {type(program).__name__}"
+            )
+        if program._owner_id != self._backend_id:
+            raise CompilationError(
+                f"Foreign program handle {program.program_id!r} belongs to another backend"
+            )
+        rec = self._programs.get(program.program_id)
+        if rec is None or rec.handle is not program:
+            raise CompilationError(f"Unknown compiled program {program.program_id!r}")
+        return rec
+
+    def _pass_context_for_runtime(self) -> Any:
+        if self._runtime_name == "tensormap_and_ringbuffer":
+            return nullcontext()
+        from pypto.pypto_core.passes import PassContext, RuntimeKind
+
+        if self._target.backend_type == "ascend910":
+            if self._runtime_name == "host_build_graph":
+                return PassContext(instruments=[], runtime=RuntimeKind.HOST_BUILD_GRAPH)
+            raise CompilationError(
+                f"Runtime {self._runtime_name!r} is not supported on backend_type='ascend910'"
+            )
+        mapping = {
+            "percounter": RuntimeKind.HOST_BUILD_GRAPH,
+            "host_build_graph": RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL,
+        }
+        return PassContext(instruments=[], runtime=mapping[self._runtime_name])
+
+    def compile(
+        self,
+        spec: ProgramSpec,
+        callable_fn: Callable[..., object],
+        sample_args: tuple[object, ...],
+        **kwargs: object,
+    ) -> CompiledProgramHandle:
+        self._require_operational()
+        if not isinstance(spec, ProgramSpec):
+            raise CompilationError(f"Expected ProgramSpec, got {type(spec).__name__}")
+        normalize_dtype_name(spec.dtype)
+        if not isinstance(spec.shape_bucket, tuple) or len(spec.shape_bucket) > 0:
+            validate_shape(spec.shape_bucket)
+
+        coerced_samples: list[Any] = []
+        for arg in sample_args:
+            if isinstance(arg, (PyPTOBufferHandle, BufferHandle)):
+                rec = self._require_live_buffer(arg)
+                sample_t = torch.empty(
+                    rec.handle.shape,
+                    dtype=ail_dtype_to_torch(rec.handle.dtype),
+                )
+                coerced_samples.append(sample_t)
+            elif _is_raw_device_tensor(arg):
+                raise InvalidBufferHandleError(
+                    "Raw DeviceTensor cannot be passed to compile(); use BufferHandle"
+                )
+            elif isinstance(arg, (int, float, bool)):
+                coerced_samples.append(arg)
+            else:
+                coerced_samples.append(to_host_torch_tensor(arg))
+
+        explicit_out_dir = kwargs.get("output_dir")
+        if explicit_out_dir is not None:
+            out_dir = Path(str(explicit_out_dir))
+        else:
+            self._compile_root.mkdir(parents=True, exist_ok=True)
+            out_dir = self._compile_root / f"{spec.program_id}_{uuid.uuid4().hex[:8]}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        eager_assemble = bool(kwargs.get("eager_assemble", True))
+
+        try:
+            run_cfg = self._make_run_config(save_kernels_dir=str(out_dir))
+            with self._pass_context_for_runtime():
+                if hasattr(callable_fn, "compile"):
+                    compiled = callable_fn.compile(*coerced_samples, config=run_cfg)
+                else:
+                    from pypto import ir
+
+                    compiled = ir.compile(callable_fn, **run_cfg.compile_kwargs())
+
+            compile_dir = str(getattr(compiled, "output_dir", out_dir))
+            platform = str(getattr(compiled, "platform", "a5"))
+            runtime_name = str(getattr(compiled, "runtime_name", self._runtime_name))
+            if eager_assemble and hasattr(compiled, "chip_callable"):
+                _ = compiled.chip_callable
+
+            param_infos: tuple[Any, ...] = ()
+            output_indices: tuple[int, ...] = ()
+            host_tensor_indices: tuple[int, ...] = ()
+            if hasattr(compiled, "_get_metadata"):
+                p_infos, out_idx, _ = compiled._get_metadata()
+                param_infos = tuple(p_infos)
+                output_indices = tuple(out_idx)
+            if hasattr(compiled, "_host_tensor_indices"):
+                host_tensor_indices = tuple(compiled._host_tensor_indices())
+        except UnsupportedShapeError:
+            raise
+        except InvalidBufferHandleError:
+            raise
+        except Exception as exc:
+            raise CompilationError(f"Compilation failed for {spec.program_id!r}: {exc}") from exc
+
+        existing = self._programs.get(spec.program_id)
+        if existing is not None and existing.registration_handle is not None:
+            unregister_fn = getattr(existing.registration_handle, "unregister", None)
+            if callable(unregister_fn):
+                unregister_fn()
+
+        handle = PyPTOCompiledProgramHandle(
+            program_id=spec.program_id,
+            compile_dir=compile_dir,
+            execution_path=f"{platform}/{runtime_name}",
+            _owner_id=self._backend_id,
+            _is_registered_fn=self._is_program_registered,
+        )
+        self._programs[spec.program_id] = _ProgramRecord(
+            handle=handle,
+            spec=spec,
+            compiled_program=compiled,
+            registration_handle=None,
+            param_infos=param_infos,
+            output_indices=output_indices,
+            host_tensor_indices=host_tensor_indices,
+        )
+        return handle
+
+    def register(self, program: CompiledProgramHandle) -> CompiledProgramHandle:
+        rec = self._require_program(program)
+        if rec.registration_handle is not None and not getattr(
+            rec.registration_handle, "closed", False
+        ):
+            return rec.handle
+        try:
+            reg = self._worker.register(rec.compiled_program)
+        except Exception as exc:
+            raise CompilationError(f"Registration failed for {rec.handle.program_id!r}: {exc}") from exc
+        rec.registration_handle = reg
+        self._refresh_dlopen_counts()
+        return rec.handle
+
+    def unregister(self, program: CompiledProgramHandle) -> None:
+        rec = self._require_program(program)
+        if rec.registration_handle is not None:
+            unregister_fn = getattr(rec.registration_handle, "unregister", None)
+            if callable(unregister_fn):
+                unregister_fn()
+            rec.registration_handle = None
+
+    def alloc_buffer(
+        self,
+        spec: BufferSpec,
+        *,
+        slot_id: int = 0,
+        init_data: HostArray | None = None,
+    ) -> BufferHandle:
+        self._require_operational()
+        if isinstance(slot_id, bool) or not isinstance(slot_id, int) or slot_id < 0:
+            raise ValueError(f"slot_id must be a non-negative int, got {slot_id!r}")
+        shape = validate_shape(spec.shape)
+        norm_dtype = normalize_dtype_name(spec.dtype)
+        torch_dtype = ail_dtype_to_torch(norm_dtype)
+
+        init_tensor: torch.Tensor | None = None
+        if init_data is not None:
+            init_tensor = to_host_torch_tensor(
+                init_data,
+                expected_shape=shape,
+                expected_dtype=norm_dtype,
+            )
+        elif spec.zero_init:
+            init_tensor = torch.zeros(shape, dtype=torch_dtype).contiguous()
+
+        try:
+            dt = self._worker.alloc_tensor(
+                shape,
+                torch_dtype,
+                init=init_tensor,
+                exportable=False,
+            )
+        except Exception as exc:
+            raise BackendError(f"Device allocation failed for {spec}: {exc}") from exc
+
+        nbytes = int(getattr(dt, "nbytes", tensor_nbytes(shape, norm_dtype)))
+        if init_tensor is not None:
+            self._h2d_count += 1
+            self._h2d_bytes += nbytes
+
+        handle_id = f"{self._backend_id}:buf-{self._buffer_seq}"
+        self._buffer_seq += 1
+        handle = PyPTOBufferHandle(
+            handle_id=handle_id,
+            shape=shape,
+            dtype=norm_dtype,
+            slot_id=slot_id,
+            _owner_id=self._backend_id,
+            _is_valid_fn=self._is_buffer_valid,
+        )
+        self._live_buffers[handle_id] = _BufferRecord(
+            handle=handle,
+            device_tensor=dt,
+            role=spec.role,
+            nbytes=nbytes,
+            slot_id=slot_id,
+            valid=True,
+        )
+        return handle
+
+    def free_buffer(self, handle: BufferHandle) -> None:
+        rec = self._require_live_buffer(handle)
+        try:
+            self._worker.free_tensor(rec.device_tensor)
+        except Exception as exc:
+            raise BackendError(f"free_buffer failed for {rec.handle.handle_id!r}: {exc}") from exc
+        rec.valid = False
+        self._live_buffers.pop(rec.handle.handle_id, None)
+
+    def copy_h2d(self, handle: BufferHandle, host_array: HostArray) -> None:
+        rec = self._require_live_buffer(handle)
+        tensor = to_host_torch_tensor(
+            host_array,
+            expected_shape=rec.handle.shape,
+            expected_dtype=rec.handle.dtype,
+        )
+        try:
+            self._worker.copy_to(rec.device_tensor.data_ptr, tensor.data_ptr(), rec.nbytes)
+        except Exception as exc:
+            raise BackendError(f"copy_h2d failed for {rec.handle.handle_id!r}: {exc}") from exc
+        self._h2d_count += 1
+        self._h2d_bytes += rec.nbytes
+
+    def copy_d2h(self, handle: BufferHandle) -> HostArray:
+        rec = self._require_live_buffer(handle)
+        torch_dtype = ail_dtype_to_torch(rec.handle.dtype)
+        out = torch.empty(rec.handle.shape, dtype=torch_dtype).contiguous()
+        try:
+            self._worker.copy_from(out.data_ptr(), rec.device_tensor.data_ptr, rec.nbytes)
+        except Exception as exc:
+            raise BackendError(f"copy_d2h failed for {rec.handle.handle_id!r}: {exc}") from exc
+        self._d2h_count += 1
+        self._d2h_bytes += rec.nbytes
+        return out
+
+    def reset_buffer(self, handle: BufferHandle, value: float = 0.0) -> None:
+        rec = self._require_live_buffer(handle)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise UnsupportedShapeError(
+                f"reset_buffer value must be a real int or float, got {type(value).__name__}"
+            )
+        norm_dtype = rec.handle.dtype
+        int_bounds: dict[str, tuple[int, int]] = {
+            "int8": (-128, 127),
+            "uint8": (0, 255),
+            "int16": (-32768, 32767),
+            "int32": (-2147483648, 2147483647),
+            "int64": (-9223372036854775808, 9223372036854775807),
+        }
+        if norm_dtype in int_bounds or norm_dtype == "bool":
+            if not math.isfinite(value):
+                raise UnsupportedShapeError(
+                    f"reset_buffer requires finite value for {norm_dtype} buffer, got {value!r}"
+                )
+            if norm_dtype in int_bounds:
+                lo, hi = int_bounds[norm_dtype]
+                if value < lo or value > hi:
+                    raise UnsupportedShapeError(
+                        f"reset_buffer value {value!r} out of range [{lo}, {hi}] for {norm_dtype}"
+                    )
+        torch_dtype = ail_dtype_to_torch(norm_dtype)
+        try:
+            fill = torch.full(rec.handle.shape, value, dtype=torch_dtype).contiguous()
+        except (RuntimeError, OverflowError, ValueError, TypeError) as exc:
+            raise UnsupportedShapeError(
+                f"Incompatible reset_buffer value {value!r} for dtype {norm_dtype}: {exc}"
+            ) from exc
+        try:
+            self._worker.copy_to(rec.device_tensor.data_ptr, fill.data_ptr(), rec.nbytes)
+        except Exception as exc:
+            raise BackendError(f"reset_buffer failed for {rec.handle.handle_id!r}: {exc}") from exc
+        self._h2d_count += 1
+        self._h2d_bytes += rec.nbytes
+
+    def _validate_param_shape_and_dtype(self, info: Any, shape: tuple[int, ...], dtype_str: str) -> None:
+        expected_shape = getattr(info, "shape", None)
+        if expected_shape is not None:
+            if len(expected_shape) != len(shape):
+                raise UnsupportedShapeError(
+                    f"Parameter {info.name!r} expects rank {len(expected_shape)} "
+                    f"(shape {tuple(expected_shape)}), got {shape}"
+                )
+            for exp_d, act_d in zip(expected_shape, shape, strict=True):
+                if exp_d >= 0 and exp_d != act_d:
+                    raise UnsupportedShapeError(
+                        f"Parameter {info.name!r} expects shape {tuple(expected_shape)}, got {shape}"
+                    )
+        expected_ir_dtype = getattr(info, "dtype", None)
+        if expected_ir_dtype is not None:
+            exp_torch = ail_dtype_to_torch(normalize_dtype_name(str(expected_ir_dtype)))
+            act_torch = ail_dtype_to_torch(dtype_str)
+            if exp_torch != act_torch:
+                raise UnsupportedShapeError(
+                    f"Parameter {info.name!r} expects dtype {exp_torch}, got {act_torch}"
+                )
+
+    def run(
+        self,
+        program: CompiledProgramHandle,
+        inputs: Sequence[BufferHandle | HostArray],
+        outputs: Sequence[BufferHandle | HostArray] | None = None,
+    ) -> ExecutionResult:
+        rec = self._require_program(program)
+        combined = list(inputs) + (list(outputs) if outputs is not None else [])
+        param_infos = rec.param_infos
+        output_indices = set(rec.output_indices)
+
+        return_style = False
+        expected_infos: list[Any] = list(param_infos)
+        if param_infos:
+            n_params = len(param_infos)
+            n_inputs = n_params - len(output_indices)
+            if outputs is None and output_indices and len(combined) == n_inputs:
+                return_style = True
+                expected_infos = [
+                    info for idx, info in enumerate(param_infos) if idx not in output_indices
+                ]
+            elif len(combined) != n_params:
+                raise UnsupportedShapeError(
+                    f"Program {rec.handle.program_id!r} expects {n_params} arguments "
+                    f"(or {n_inputs} inputs for return style), got {len(combined)}"
+                )
+
+        dispatched_args: list[Any] = []
+        resident_dts: list[Any] = []
+        host_outputs: dict[str, HostArray] = {}
+        pending_writebacks: list[tuple[Any, torch.Tensor]] = []
+        run_h2d_bytes = 0
+        run_d2h_bytes = 0
+        run_h2d_count = 0
+        run_d2h_count = 0
+
+        for idx, arg in enumerate(combined):
+            info = expected_infos[idx] if idx < len(expected_infos) else None
+            if _is_raw_device_tensor(arg):
+                raise InvalidBufferHandleError(
+                    "Raw DeviceTensor is not allowed in run(); pass a BufferHandle from alloc_buffer()"
+                )
+            if isinstance(arg, (PyPTOBufferHandle, BufferHandle)):
+                buf_rec = self._require_live_buffer(arg)
+                if info is not None:
+                    if getattr(info, "shape", None) is None:
+                        raise UnsupportedShapeError(
+                            f"Parameter {info.name!r} is scalar, got {type(arg).__name__}"
+                        )
+                    self._validate_param_shape_and_dtype(
+                        info, buf_rec.handle.shape, buf_rec.handle.dtype
+                    )
+                dispatched_args.append(buf_rec.device_tensor)
+                resident_dts.append(buf_rec.device_tensor)
+            elif info is not None and getattr(info, "shape", None) is None:
+                if isinstance(arg, (torch.Tensor, np.ndarray)):
+                    raise UnsupportedShapeError(
+                        f"Parameter {info.name!r} is scalar, got {type(arg).__name__}"
+                    )
+                dispatched_args.append(arg)
+            else:
+                exp_shape: tuple[int, ...] | None = None
+                exp_dtype: str | None = None
+                if info is not None:
+                    raw_shape = getattr(info, "shape", None)
+                    if raw_shape is not None and all(d >= 0 for d in raw_shape):
+                        exp_shape = tuple(raw_shape)
+                    raw_dtype = getattr(info, "dtype", None)
+                    if raw_dtype is not None:
+                        exp_dtype = normalize_dtype_name(str(raw_dtype))
+                direction = str(getattr(info, "direction", "")) if info is not None else ""
+                name = str(getattr(info, "name", f"arg_{idx}")) if info is not None else f"arg_{idx}"
+                is_inout = direction.endswith("InOut") or direction == "InOut"
+                is_out = direction.endswith("Out") or direction == "Out" or (
+                    info is None and outputs is not None and idx >= len(inputs)
+                )
+                is_output_slot = is_inout or is_out or (outputs is not None and idx >= len(inputs))
+                if is_output_slot:
+                    if isinstance(arg, np.ndarray):
+                        if not arg.flags.writeable:
+                            raise UnsupportedShapeError(
+                                f"Output buffer {name!r} is a read-only numpy.ndarray"
+                            )
+                        if arg.size > 1 and (
+                            0 in arg.strides
+                            or _has_overlapping_strides(tuple(arg.shape), tuple(arg.strides))
+                        ):
+                            raise UnsupportedShapeError(
+                                f"Output buffer {name!r} has 0-stride or overlapping strides"
+                            )
+                    elif isinstance(arg, torch.Tensor):
+                        if arg.requires_grad:
+                            raise UnsupportedShapeError(
+                                f"Output buffer {name!r} has requires_grad=True"
+                            )
+                        is_zero_t = getattr(arg, "_is_zerotensor", None)
+                        if callable(is_zero_t) and bool(is_zero_t()):
+                            raise UnsupportedShapeError(
+                                f"Output buffer {name!r} is an immutable ZeroTensor"
+                            )
+                        if arg.is_inference() and not torch.is_inference_mode_enabled():
+                            raise UnsupportedShapeError(
+                                f"Output buffer {name!r} is an inference tensor outside inference_mode"
+                            )
+                        if arg.numel() > 1 and (
+                            0 in arg.stride()
+                            or _has_overlapping_strides(tuple(arg.shape), tuple(arg.stride()))
+                        ):
+                            raise UnsupportedShapeError(
+                                f"Output buffer {name!r} has 0-stride or overlapping strides"
+                            )
+                host_t = to_host_torch_tensor(
+                    arg,
+                    expected_shape=exp_shape,
+                    expected_dtype=exp_dtype,
+                )
+                nbytes = host_t.numel() * host_t.element_size()
+                if is_inout:
+                    run_h2d_bytes += nbytes
+                    run_d2h_bytes += nbytes
+                    run_h2d_count += 1
+                    run_d2h_count += 1
+                    host_outputs[name] = host_t
+                elif is_out:
+                    run_d2h_bytes += nbytes
+                    run_d2h_count += 1
+                    host_outputs[name] = host_t
+                else:
+                    run_h2d_bytes += nbytes
+                    run_h2d_count += 1
+                if is_output_slot:
+                    if isinstance(arg, torch.Tensor) and host_t is not arg:
+                        pending_writebacks.append((arg, host_t))
+                    elif isinstance(arg, np.ndarray) and not np.shares_memory(arg, host_t.numpy()):
+                        pending_writebacks.append((arg, host_t))
+                dispatched_args.append(host_t)
+
+        t0 = time.perf_counter()
+        try:
+            if rec.registration_handle is not None and not getattr(
+                rec.registration_handle, "closed", False
+            ):
+                raw_ret = rec.registration_handle(*dispatched_args)
+            else:
+                raw_ret = self._worker.run(rec.compiled_program, *dispatched_args)
+        except Exception as exc:
+            self._poison(exc)
+            raise BackendError(
+                f"Device execution failed for {rec.handle.program_id!r}; worker poisoned: {exc}"
+            ) from exc
+        host_time_ms = (time.perf_counter() - t0) * 1000.0
+
+        for orig_buf, staged_t in pending_writebacks:
+            if isinstance(orig_buf, torch.Tensor):
+                orig_buf.copy_(staged_t)
+            elif isinstance(orig_buf, np.ndarray):
+                orig_buf[...] = staged_t.numpy()
+
+        if return_style and raw_ret is not None:
+            ret_items = raw_ret if isinstance(raw_ret, tuple) else (raw_ret,)
+            for out_idx, ret_val in zip(rec.output_indices, ret_items, strict=False):
+                out_name = (
+                    str(param_infos[out_idx].name)
+                    if out_idx < len(param_infos)
+                    else f"out_{out_idx}"
+                )
+                host_outputs[out_name] = ret_val
+                if isinstance(ret_val, torch.Tensor):
+                    run_d2h_bytes += ret_val.numel() * ret_val.element_size()
+                    run_d2h_count += 1
+
+        self._h2d_count += run_h2d_count
+        self._h2d_bytes += run_h2d_bytes
+        self._d2h_count += run_d2h_count
+        self._d2h_bytes += run_d2h_bytes
+        self._refresh_dlopen_counts()
+
+        wire_ids: list[int] = []
+        data_ptrs: list[int] = []
+        wire_cached = bool(resident_dts)
+        for dt in resident_dts:
+            data_ptrs.append(int(getattr(dt, "data_ptr", 0)))
+            wire_obj = getattr(dt, "__dict__", {}).get("_pypto_wire_tensor")
+            if wire_obj is None:
+                wire_cached = False
+                wire_ids.append(0)
+            else:
+                wire_ids.append(id(wire_obj))
+
+        metadata: dict[str, MetadataValue] = {
+            "execution_path": rec.handle.execution_path,
+            "registered": rec.handle.is_registered,
+            "resident_arg_count": len(resident_dts),
+            "wire_tensor_cached": wire_cached,
+            "resident_data_ptrs": tuple(data_ptrs),
+            "wire_tensor_ids": tuple(wire_ids),
+            "aicpu_dlopen_count": self._last_aicpu_dlopen_count,
+            "host_dlopen_count": self._last_host_dlopen_count,
+        }
+        return ExecutionResult(
+            outputs=host_outputs,
+            host_time_ms=host_time_ms,
+            device_time_ms=None,
+            copy_bytes_h2d=run_h2d_bytes,
+            copy_bytes_d2h=run_d2h_bytes,
+            metadata=metadata,
+            profile=None,
+        )
+
+    def stats(self) -> BackendStats:
+        self._refresh_dlopen_counts()
+        return {
+            "aicpu_dlopen_count": self._last_aicpu_dlopen_count,
+            "host_dlopen_count": self._last_host_dlopen_count,
+            "h2d_count": self._h2d_count,
+            "d2h_count": self._d2h_count,
+            "h2d_bytes": self._h2d_bytes,
+            "d2h_bytes": self._d2h_bytes,
+            "active_buffers": len(self._live_buffers),
+            "poisoned": self._poisoned,
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._refresh_dlopen_counts()
+        self._invalidate_all_buffers()
+        for rec in self._programs.values():
+            reg = rec.registration_handle
+            if reg is not None:
+                mark_closed = getattr(reg, "_mark_closed", None)
+                if callable(mark_closed):
+                    mark_closed()
+            rec.registration_handle = None
+        try:
+            if self._worker is not None:
+                self._worker.close()
+        finally:
+            self._closed = True
+            if self._owns_compile_root and self._compile_root.exists():
+                shutil.rmtree(self._compile_root, ignore_errors=True)
+
+
+__all__ = ["PyPTOBackend"]
