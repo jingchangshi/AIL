@@ -54,16 +54,18 @@ class StandaloneGemmProgram:
     @pl.function(type=pl.FunctionType.InCore)
     def gemm_tile(
         self,
-        a: pl.Tensor[[TILE_M, K], pl.BF16],
-        b: pl.Tensor[[K, TILE_N], pl.BF16],
+        a: pl.Tensor[[M, K], pl.BF16],
+        b: pl.Tensor[[K, N], pl.BF16],
         z: pl.Out[pl.Tensor[[TILE_M, TILE_N], pl.FP32]],
+        r0: pl.Scalar[pl.INDEX],
+        c0: pl.Scalar[pl.INDEX],
     ) -> pl.Tensor[[TILE_M, TILE_N], pl.FP32]:
         acc: pl.Tile[[TILE_M, TILE_N], pl.FP32, pl.MemorySpace.Acc] = pl.tile.create(
             [TILE_M, TILE_N], pl.FP32, target_memory=pl.MemorySpace.Acc
         )
         for k0 in pl.range(0, K, K_TILE):
-            a_l1 = pl.load(a, [0, k0], [TILE_M, K_TILE], target_memory=pl.MemorySpace.Mat)
-            b_l1 = pl.load(b, [k0, 0], [K_TILE, TILE_N], target_memory=pl.MemorySpace.Mat)
+            a_l1 = pl.load(a, [r0, k0], [TILE_M, K_TILE], target_memory=pl.MemorySpace.Mat)
+            b_l1 = pl.load(b, [k0, c0], [K_TILE, TILE_N], target_memory=pl.MemorySpace.Mat)
             a_l0 = pl.move(a_l1, target_memory=pl.MemorySpace.Left)
             b_l0 = pl.move(b_l1, target_memory=pl.MemorySpace.Right)
             acc = pl.matmul_acc(acc, a_l0, b_l0, init_cond=(k0 == 0))
@@ -78,12 +80,11 @@ class StandaloneGemmProgram:
     ) -> pl.Tensor[[M, N], pl.FP32]:
         for ti in pl.parallel(M // TILE_M):
             r0: pl.Scalar[pl.INDEX] = ti * TILE_M
-            a_row = pl.tensor.slice(a, [TILE_M, K], [r0, 0])
             for tj in pl.parallel(N // TILE_N):
                 c0: pl.Scalar[pl.INDEX] = tj * TILE_N
-                b_col = pl.tensor.slice(b, [K, TILE_N], [0, c0])
-                z_tile = pl.tensor.slice(z, [TILE_M, TILE_N], [r0, c0])
-                self.gemm_tile(a_row, b_col, z_tile)
+                z_local = pl.tensor.create([TILE_M, TILE_N], pl.FP32)
+                z_out = self.gemm_tile(a, b, z_local, r0, c0)
+                z = pl.tensor.assemble(z, z_out, [r0, c0])
         return z
 
 
@@ -94,10 +95,12 @@ class StandaloneSiluProgram:
     @pl.function(type=pl.FunctionType.InCore)
     def silu_tile(
         self,
-        z: pl.Tensor[[TILE_M, TILE_N], pl.FP32],
+        z: pl.Tensor[[M, N], pl.FP32],
         s: pl.Out[pl.Tensor[[TILE_M, TILE_N], pl.FP32]],
+        r0: pl.Scalar[pl.INDEX],
+        c0: pl.Scalar[pl.INDEX],
     ) -> pl.Tensor[[TILE_M, TILE_N], pl.FP32]:
-        tz = pl.load(z, [0, 0], [TILE_M, TILE_N])
+        tz = pl.load(z, [r0, c0], [TILE_M, TILE_N])
         sigmoid = pl.recip(pl.add(pl.exp(pl.neg(tz)), 1.0), high_precision=True)
         ts = pl.mul(tz, sigmoid)
         return pl.store(ts, [0, 0], s)
@@ -112,9 +115,9 @@ class StandaloneSiluProgram:
             r0: pl.Scalar[pl.INDEX] = ti * TILE_M
             for tj in pl.parallel(N // TILE_N):
                 c0: pl.Scalar[pl.INDEX] = tj * TILE_N
-                z_tile = pl.tensor.slice(z, [TILE_M, TILE_N], [r0, c0])
-                s_tile = pl.tensor.slice(s, [TILE_M, TILE_N], [r0, c0])
-                self.silu_tile(z_tile, s_tile)
+                s_local = pl.tensor.create([TILE_M, TILE_N], pl.FP32)
+                s_out = self.silu_tile(z, s_local, r0, c0)
+                s = pl.tensor.assemble(s, s_out, [r0, c0])
         return s
 
 
@@ -125,12 +128,14 @@ class StandaloneMulProgram:
     @pl.function(type=pl.FunctionType.InCore)
     def mul_tile(
         self,
-        s: pl.Tensor[[TILE_M, TILE_N], pl.FP32],
-        c: pl.Tensor[[TILE_M, TILE_N], pl.BF16],
+        s: pl.Tensor[[M, N], pl.FP32],
+        c: pl.Tensor[[M, N], pl.BF16],
         d: pl.Out[pl.Tensor[[TILE_M, TILE_N], pl.BF16]],
+        r0: pl.Scalar[pl.INDEX],
+        c0: pl.Scalar[pl.INDEX],
     ) -> pl.Tensor[[TILE_M, TILE_N], pl.BF16]:
-        ts = pl.load(s, [0, 0], [TILE_M, TILE_N])
-        tc = pl.cast(pl.load(c, [0, 0], [TILE_M, TILE_N]), pl.FP32)
+        ts = pl.load(s, [r0, c0], [TILE_M, TILE_N])
+        tc = pl.cast(pl.load(c, [r0, c0], [TILE_M, TILE_N]), pl.FP32)
         td_fp32 = pl.mul(ts, tc)
         td_bf16 = pl.cast(td_fp32, pl.BF16, mode="rint")
         return pl.store(td_bf16, [0, 0], d)
@@ -146,10 +151,9 @@ class StandaloneMulProgram:
             r0: pl.Scalar[pl.INDEX] = ti * TILE_M
             for tj in pl.parallel(N // TILE_N):
                 c0: pl.Scalar[pl.INDEX] = tj * TILE_N
-                s_tile = pl.tensor.slice(s, [TILE_M, TILE_N], [r0, c0])
-                c_tile = pl.tensor.slice(c, [TILE_M, TILE_N], [r0, c0])
-                d_tile = pl.tensor.slice(d, [TILE_M, TILE_N], [r0, c0])
-                self.mul_tile(s_tile, c_tile, d_tile)
+                d_local = pl.tensor.create([TILE_M, TILE_N], pl.BF16)
+                d_out = self.mul_tile(s, c, d_local, r0, c0)
+                d = pl.tensor.assemble(d, d_out, [r0, c0])
         return d
 
 
@@ -232,21 +236,23 @@ class NormalAutoCoarseProgram:
 
 @pl.program
 class NormalAutoTiledProgram:
-    """AUTO scope, 48 tiled tasks via `pl.parallel` + `pl.tensor.slice` L2 views."""
+    """AUTO scope, 48 tiled tasks via `pl.parallel` + per-tile temps & `pl.tensor.assemble`."""
 
     @pl.function(type=pl.FunctionType.InCore)
     def gemm_tile(
         self,
-        a: pl.Tensor[[TILE_M, K], pl.BF16],
-        b: pl.Tensor[[K, TILE_N], pl.BF16],
+        a: pl.Tensor[[M, K], pl.BF16],
+        b: pl.Tensor[[K, N], pl.BF16],
         z: pl.Out[pl.Tensor[[TILE_M, TILE_N], pl.FP32]],
+        r0: pl.Scalar[pl.INDEX],
+        c0: pl.Scalar[pl.INDEX],
     ) -> pl.Tensor[[TILE_M, TILE_N], pl.FP32]:
         acc: pl.Tile[[TILE_M, TILE_N], pl.FP32, pl.MemorySpace.Acc] = pl.tile.create(
             [TILE_M, TILE_N], pl.FP32, target_memory=pl.MemorySpace.Acc
         )
         for k0 in pl.range(0, K, K_TILE):
-            a_l1 = pl.load(a, [0, k0], [TILE_M, K_TILE], target_memory=pl.MemorySpace.Mat)
-            b_l1 = pl.load(b, [k0, 0], [K_TILE, TILE_N], target_memory=pl.MemorySpace.Mat)
+            a_l1 = pl.load(a, [r0, k0], [TILE_M, K_TILE], target_memory=pl.MemorySpace.Mat)
+            b_l1 = pl.load(b, [k0, c0], [K_TILE, TILE_N], target_memory=pl.MemorySpace.Mat)
             a_l0 = pl.move(a_l1, target_memory=pl.MemorySpace.Left)
             b_l0 = pl.move(b_l1, target_memory=pl.MemorySpace.Right)
             acc = pl.matmul_acc(acc, a_l0, b_l0, init_cond=(k0 == 0))
@@ -267,11 +273,13 @@ class NormalAutoTiledProgram:
     def mul_tile(
         self,
         s: pl.Tensor[[TILE_M, TILE_N], pl.FP32],
-        c: pl.Tensor[[TILE_M, TILE_N], pl.BF16],
+        c: pl.Tensor[[M, N], pl.BF16],
         d: pl.Out[pl.Tensor[[TILE_M, TILE_N], pl.BF16]],
+        r0: pl.Scalar[pl.INDEX],
+        c0: pl.Scalar[pl.INDEX],
     ) -> pl.Tensor[[TILE_M, TILE_N], pl.BF16]:
         ts = pl.load(s, [0, 0], [TILE_M, TILE_N])
-        tc = pl.cast(pl.load(c, [0, 0], [TILE_M, TILE_N]), pl.FP32)
+        tc = pl.cast(pl.load(c, [r0, c0], [TILE_M, TILE_N]), pl.FP32)
         td_fp32 = pl.mul(ts, tc)
         td_bf16 = pl.cast(td_fp32, pl.BF16, mode="rint")
         return pl.store(td_bf16, [0, 0], d)
@@ -288,17 +296,15 @@ class NormalAutoTiledProgram:
     ) -> pl.Tensor[[M, N], pl.BF16]:
         for ti in pl.parallel(M // TILE_M):
             r0: pl.Scalar[pl.INDEX] = ti * TILE_M
-            a_row = pl.tensor.slice(a, [TILE_M, K], [r0, 0])
             for tj in pl.parallel(N // TILE_N):
                 c0: pl.Scalar[pl.INDEX] = tj * TILE_N
-                b_col = pl.tensor.slice(b, [K, TILE_N], [0, c0])
-                c_tile = pl.tensor.slice(c, [TILE_M, TILE_N], [r0, c0])
-                z_tile = pl.tensor.slice(z, [TILE_M, TILE_N], [r0, c0])
-                s_tile = pl.tensor.slice(s, [TILE_M, TILE_N], [r0, c0])
-                d_tile = pl.tensor.slice(d, [TILE_M, TILE_N], [r0, c0])
-                z_out = self.gemm_tile(a_row, b_col, z_tile)
-                s_out = self.silu_tile(z_out, s_tile)
-                self.mul_tile(s_out, c_tile, d_tile)
+                z_local = pl.tensor.create([TILE_M, TILE_N], pl.FP32)
+                s_local = pl.tensor.create([TILE_M, TILE_N], pl.FP32)
+                d_local = pl.tensor.create([TILE_M, TILE_N], pl.BF16)
+                z_out = self.gemm_tile(a, b, z_local, r0, c0)
+                s_out = self.silu_tile(z_out, s_local)
+                d_out = self.mul_tile(s_out, c, d_local, r0, c0)
+                d = pl.tensor.assemble(d, d_out, [r0, c0])
         return d
 
 
@@ -376,7 +382,7 @@ class ManualCoarseProgram:
         with pl.manual_scope():
             z_out, g_tid = pl.submit(self.gemm_coarse, a, b, z)
             s_out, s_tid = pl.submit(self.silu_coarse, z_out, s, deps=[g_tid])
-            d, _m_tid = pl.submit(self.mul_coarse, s_out, c, d, deps=[s_tid])
+            d, _ = pl.submit(self.mul_coarse, s_out, c, d, deps=[s_tid])
         return d
 
 
@@ -387,44 +393,50 @@ class ManualFineProgram:
     @pl.function(type=pl.FunctionType.InCore)
     def gemm_tile(
         self,
-        a: pl.Tensor[[TILE_M, K], pl.BF16],
-        b: pl.Tensor[[K, TILE_N], pl.BF16],
-        z: pl.Out[pl.Tensor[[TILE_M, TILE_N], pl.FP32]],
-    ) -> pl.Tensor[[TILE_M, TILE_N], pl.FP32]:
+        a: pl.Tensor[[M, K], pl.BF16],
+        b: pl.Tensor[[K, N], pl.BF16],
+        z: pl.Out[pl.Tensor[[M, N], pl.FP32]],
+        r0: pl.Scalar[pl.INDEX],
+        c0: pl.Scalar[pl.INDEX],
+    ) -> pl.Tensor[[M, N], pl.FP32]:
         acc: pl.Tile[[TILE_M, TILE_N], pl.FP32, pl.MemorySpace.Acc] = pl.tile.create(
             [TILE_M, TILE_N], pl.FP32, target_memory=pl.MemorySpace.Acc
         )
         for k0 in pl.range(0, K, K_TILE):
-            a_l1 = pl.load(a, [0, k0], [TILE_M, K_TILE], target_memory=pl.MemorySpace.Mat)
-            b_l1 = pl.load(b, [k0, 0], [K_TILE, TILE_N], target_memory=pl.MemorySpace.Mat)
+            a_l1 = pl.load(a, [r0, k0], [TILE_M, K_TILE], target_memory=pl.MemorySpace.Mat)
+            b_l1 = pl.load(b, [k0, c0], [K_TILE, TILE_N], target_memory=pl.MemorySpace.Mat)
             a_l0 = pl.move(a_l1, target_memory=pl.MemorySpace.Left)
             b_l0 = pl.move(b_l1, target_memory=pl.MemorySpace.Right)
             acc = pl.matmul_acc(acc, a_l0, b_l0, init_cond=(k0 == 0))
-        return pl.store(acc, [0, 0], z)
+        return pl.store(acc, [r0, c0], z)
 
     @pl.function(type=pl.FunctionType.InCore)
     def silu_tile(
         self,
-        z: pl.Tensor[[TILE_M, TILE_N], pl.FP32],
-        s: pl.Out[pl.Tensor[[TILE_M, TILE_N], pl.FP32]],
-    ) -> pl.Tensor[[TILE_M, TILE_N], pl.FP32]:
-        tz = pl.load(z, [0, 0], [TILE_M, TILE_N])
+        z: pl.Tensor[[M, N], pl.FP32],
+        s: pl.Out[pl.Tensor[[M, N], pl.FP32]],
+        r0: pl.Scalar[pl.INDEX],
+        c0: pl.Scalar[pl.INDEX],
+    ) -> pl.Tensor[[M, N], pl.FP32]:
+        tz = pl.load(z, [r0, c0], [TILE_M, TILE_N])
         sigmoid = pl.recip(pl.add(pl.exp(pl.neg(tz)), 1.0), high_precision=True)
         ts = pl.mul(tz, sigmoid)
-        return pl.store(ts, [0, 0], s)
+        return pl.store(ts, [r0, c0], s)
 
     @pl.function(type=pl.FunctionType.InCore)
     def mul_tile(
         self,
-        s: pl.Tensor[[TILE_M, TILE_N], pl.FP32],
-        c: pl.Tensor[[TILE_M, TILE_N], pl.BF16],
-        d: pl.Out[pl.Tensor[[TILE_M, TILE_N], pl.BF16]],
-    ) -> pl.Tensor[[TILE_M, TILE_N], pl.BF16]:
-        ts = pl.load(s, [0, 0], [TILE_M, TILE_N])
-        tc = pl.cast(pl.load(c, [0, 0], [TILE_M, TILE_N]), pl.FP32)
+        s: pl.Tensor[[M, N], pl.FP32],
+        c: pl.Tensor[[M, N], pl.BF16],
+        d: pl.Out[pl.Tensor[[M, N], pl.BF16]],
+        r0: pl.Scalar[pl.INDEX],
+        c0: pl.Scalar[pl.INDEX],
+    ) -> pl.Tensor[[M, N], pl.BF16]:
+        ts = pl.load(s, [r0, c0], [TILE_M, TILE_N])
+        tc = pl.cast(pl.load(c, [r0, c0], [TILE_M, TILE_N]), pl.FP32)
         td_fp32 = pl.mul(ts, tc)
         td_bf16 = pl.cast(td_fp32, pl.BF16, mode="rint")
-        return pl.store(td_bf16, [0, 0], d)
+        return pl.store(td_bf16, [r0, c0], d)
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(
@@ -439,17 +451,11 @@ class ManualFineProgram:
         with pl.manual_scope():
             for ti in pl.parallel(M // TILE_M):
                 r0: pl.Scalar[pl.INDEX] = ti * TILE_M
-                a_row = pl.tensor.slice(a, [TILE_M, K], [r0, 0])
                 for tj in pl.parallel(N // TILE_N):
                     c0: pl.Scalar[pl.INDEX] = tj * TILE_N
-                    b_col = pl.tensor.slice(b, [K, TILE_N], [0, c0])
-                    c_tile = pl.tensor.slice(c, [TILE_M, TILE_N], [r0, c0])
-                    z_tile = pl.tensor.slice(z, [TILE_M, TILE_N], [r0, c0])
-                    s_tile = pl.tensor.slice(s, [TILE_M, TILE_N], [r0, c0])
-                    d_tile = pl.tensor.slice(d, [TILE_M, TILE_N], [r0, c0])
-                    z_out, g_tid = pl.submit(self.gemm_tile, a_row, b_col, z_tile)
-                    s_out, s_tid = pl.submit(self.silu_tile, z_out, s_tile, deps=[g_tid])
-                    _d_out, _m_tid = pl.submit(self.mul_tile, s_out, c_tile, d_tile, deps=[s_tid])
+                    z_out, g_tid = pl.submit(self.gemm_tile, a, b, z, r0, c0)
+                    s_out, s_tid = pl.submit(self.silu_tile, z_out, s, r0, c0, deps=[g_tid])
+                    _d_out, _ = pl.submit(self.mul_tile, s_out, c, d, r0, c0, deps=[s_tid])
         return d
 
 

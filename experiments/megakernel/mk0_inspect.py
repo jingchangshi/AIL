@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tomllib
 from typing import Any
@@ -321,6 +322,7 @@ def collect_npu_dfx_evidence(
     require_npu_authorized()
     from pypto.backend import BackendType
     from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
+    from pypto.runtime._artifact_runtime import runtime_output_directory
 
     dfx_output_dir.mkdir(parents=True, exist_ok=True)
     # percounter does not wire pmu_aicore_* on A5
@@ -334,17 +336,24 @@ def collect_npu_dfx_evidence(
         enable_dep_gen=True,
         enable_chip_swimlane=enable_chip_swimlane,
         enable_pmu=effective_pmu,
-        output_prefix=str(dfx_output_dir),
     )
 
     with ChipWorker(rc, runtime=runtime_name) as worker:
         handle = worker.register(compiled)
         handle(*host_args, config=rc)
-        impl = getattr(worker, "_impl", None)
-        aicpu_dlopen = int(getattr(impl, "aicpu_dlopen_count", 0) or 0)
-        host_dlopen = int(getattr(impl, "host_dlopen_count", 0) or 0)
+        aicpu_dlopen = int(getattr(worker, "aicpu_dlopen_count", 0) or 0)
+        host_dlopen = int(getattr(worker, "host_dlopen_count", 0) or 0)
 
-    deps_candidates = list(dfx_output_dir.rglob("deps.json"))
+    src_dfx_dir = runtime_output_directory(compiled) / "dfx_outputs"
+    if src_dfx_dir.is_dir() and src_dfx_dir.resolve() != dfx_output_dir.resolve():
+        for src_file in sorted(src_dfx_dir.rglob("*")):
+            if src_file.is_file():
+                rel = src_file.relative_to(src_dfx_dir)
+                dst_file = dfx_output_dir / rel
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst_file)
+
+    deps_candidates = sorted(dfx_output_dir.rglob("deps.json"))
     swimlane_candidates = sorted(
         str(p)
         for p in (
@@ -352,7 +361,7 @@ def collect_npu_dfx_evidence(
             + list(dfx_output_dir.rglob("merged_swimlane_*.json"))
         )
     )
-    pmu_candidates = list(dfx_output_dir.rglob("pmu.csv"))
+    pmu_candidates = sorted(dfx_output_dir.rglob("pmu.csv"))
 
     if not pmu_supported:
         pmu_status = "NOT_RUN"

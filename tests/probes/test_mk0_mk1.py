@@ -398,5 +398,31 @@ def test_mk0_mk1_npu_probe(tmp_path: Path) -> None:
     )
     assert rc == 0
     report = json.loads((out_dir / "mk1_report.json").read_text(encoding="utf-8"))
-    passed_runs = [r for r in report["runs"] if r["status"] == "PASS"]
-    assert passed_runs, f"No NPU variants passed: {report['runs']}"
+    runs = report["runs"]
+    assert len(runs) == len(VARIANT_NAMES) * len(RUNTIME_NAMES)
+    by_key = {(r["runtime_name"], r["variant"]): r for r in runs}
+
+    for rt_name in RUNTIME_NAMES:
+        for variant in VARIANT_NAMES:
+            row = by_key[(rt_name, variant)]
+            assert row["status"] == "PASS", f"{rt_name}/{variant} failed: {row}"
+            assert row["steady_state_copy_bytes_h2d"] == 0
+            assert row["steady_state_copy_bytes_d2h"] == 0
+            assert row["error_metrics"]["passed"] is True
+            assert all(v == rt_name for v in row["compiled_runtime_names"].values())
+            assert all(art["selected_runtime"] == rt_name for art in row["artifacts"].values())
+            if rt_name in ("percounter", "host_build_graph"):
+                assert isinstance(row["steady_state_aicore_wall_ms"], float)
+            else:
+                assert row["steady_state_aicore_wall_ms"] == "NOT_RUN"
+
+        for tiled_variant in ("normal_auto_tiled", "manual_fine"):
+            dfx = by_key[(rt_name, tiled_variant)]["dfx"]
+            assert isinstance(dfx, dict), f"Missing DFX dict for {rt_name}/{tiled_variant}: {dfx}"
+            assert dfx.get("deps_json_path") and Path(dfx["deps_json_path"]).is_file()
+            assert dfx.get("swimlane_paths") and all(Path(p).is_file() for p in dfx["swimlane_paths"])
+            if rt_name == "percounter":
+                assert dfx.get("pmu_status") == "NOT_RUN"
+            else:
+                assert dfx.get("pmu_status") == "PASS"
+                assert dfx.get("pmu_csv_path") and Path(dfx["pmu_csv_path"]).is_file()

@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from typing import Any
 
@@ -120,6 +122,115 @@ def run_cpu_probe(
     return report
 
 
+def _run_single_npu_case(
+    *,
+    variant: str,
+    runtime_name: str,
+    warmup: int,
+    rounds: int,
+    out_dir: Path,
+    device_id: int,
+) -> dict[str, Any]:
+    """Execute one `(variant, runtime_name)` benchmark (+ DFX for tiled variants) in-process."""
+    import torch
+
+    inputs = make_inputs(DEFAULT_SPEC)
+    golden = compute_golden(inputs, DEFAULT_SPEC)
+    compile_root = out_dir / "compiled"
+    compile_root.mkdir(parents=True, exist_ok=True)
+    strace_path = out_dir / "strace" / f"{variant}_{runtime_name}.log"
+    dfx_dir = out_dir / "dfx" / f"{variant}_{runtime_name}"
+
+    try:
+        compiled = compile_variant(
+            variant,
+            runtime_name=runtime_name,
+            output_dir=compile_root,
+            skip_ptoas=False,
+        )
+        compiled_runtime_names = {
+            key: str(prog.runtime_name) for key, prog in compiled.programs.items()
+        }
+        inspected = {
+            key: inspect_compiled_program_dir(cdir)
+            for key, cdir in compiled.compile_dirs.items()
+        }
+        bench_res = benchmark_resident_variant(
+            compiled,
+            inputs,
+            spec=DEFAULT_SPEC,
+            warmup=warmup,
+            rounds=rounds,
+            device_id=device_id,
+            strace_log_path=strace_path,
+        )
+        err = evaluate_bf16_error(bench_res.output_tensor, golden.d_bf16)
+
+        dfx_info: dict[str, Any] | str = "NOT_RUN"
+        if variant in ("normal_auto_tiled", "manual_fine"):
+            z_tmp = torch.zeros((DEFAULT_SPEC.m, DEFAULT_SPEC.n), dtype=torch.float32)
+            s_tmp = torch.zeros((DEFAULT_SPEC.m, DEFAULT_SPEC.n), dtype=torch.float32)
+            d_tmp = torch.zeros((DEFAULT_SPEC.m, DEFAULT_SPEC.n), dtype=torch.bfloat16)
+            try:
+                dfx_ev = collect_npu_dfx_evidence(
+                    compiled.programs["main"],
+                    (inputs.a, inputs.b, inputs.c, z_tmp, s_tmp, d_tmp),
+                    runtime_name=rt_name_for_dfx(runtime_name),
+                    dfx_output_dir=dfx_dir,
+                    device_id=device_id,
+                )
+                dfx_info = dfx_ev.to_dict()
+            except Exception as dfx_exc:  # noqa: BLE001
+                dfx_info = {
+                    "status": "BLOCKED",
+                    "error": f"{type(dfx_exc).__name__}: {dfx_exc}",
+                }
+
+        return {
+            "variant": variant,
+            "runtime_name": runtime_name,
+            "compiled_runtime_names": compiled_runtime_names,
+            "status": "PASS" if err.passed else "FAIL",
+            "compile_time_ms": round(bench_res.compile_time_ms, 3),
+            "init_time_ms": round(bench_res.init_time_ms, 3),
+            "h2d_ms": round(bench_res.h2d_ms, 3),
+            "d2h_ms": round(bench_res.d2h_ms, 3),
+            "steady_state_host_wall_ms": round(bench_res.steady_state_host_wall_ms, 4),
+            "steady_state_device_wall_ms": (
+                round(bench_res.steady_state_device_wall_ms, 4)
+                if bench_res.steady_state_device_wall_ms is not None
+                else "NOT_RUN"
+            ),
+            "steady_state_aicore_wall_ms": (
+                round(bench_res.steady_state_aicore_wall_ms, 4)
+                if bench_res.steady_state_aicore_wall_ms is not None
+                else "NOT_RUN"
+            ),
+            "aicpu_dlopen_count": bench_res.aicpu_dlopen_count,
+            "host_dlopen_count": bench_res.host_dlopen_count,
+            "steady_state_copy_bytes_h2d": bench_res.steady_state_copy_bytes_h2d,
+            "steady_state_copy_bytes_d2h": bench_res.steady_state_copy_bytes_d2h,
+            "task_count": compiled.task_count,
+            "launch_count": compiled.launch_count,
+            "error_metrics": err.to_dict(),
+            "strace_stats": bench_res.strace_summary,
+            "artifacts": inspected,
+            "dfx": dfx_info,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "variant": variant,
+            "runtime_name": runtime_name,
+            "status": "BLOCKED",
+            "error": f"{type(exc).__name__}: {exc}",
+            "strace_log_path": str(strace_path),
+        }
+
+
+def rt_name_for_dfx(runtime_name: str) -> str:
+    return runtime_name
+
+
 def run_npu_probe(
     *,
     variants: tuple[str, ...] = VARIANT_NAMES,
@@ -127,6 +238,8 @@ def run_npu_probe(
     warmup: int = 5,
     rounds: int = 20,
     evidence_dir: Path | None = None,
+    isolate_subprocesses: bool = True,
+    case_timeout_sec: int = 180,
 ) -> dict[str, Any]:
     """Run real-device P0-MK0 & P0-MK1 benchmarks on an authorized NPU."""
     visible = require_npu_authorized()
@@ -136,97 +249,93 @@ def run_npu_probe(
     )
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    inputs = make_inputs(DEFAULT_SPEC)
-    golden = compute_golden(inputs, DEFAULT_SPEC)
     dep_report = analyze_all_variants(DEFAULT_SPEC)
     mk0_report = run_mk0_static_inspection(cfg)
 
-    import torch
-
     runs: list[dict[str, Any]] = []
-    compile_root = out_dir / "compiled"
-    compile_root.mkdir(parents=True, exist_ok=True)
+    cases_dir = out_dir / "cases"
+    cases_dir.mkdir(parents=True, exist_ok=True)
 
     for rt_name in runtimes:
         for variant in variants:
-            strace_path = out_dir / "strace" / f"{variant}_{rt_name}.log"
-            dfx_dir = out_dir / "dfx" / f"{variant}_{rt_name}"
-            try:
-                compiled = compile_variant(
-                    variant,
-                    runtime_name=rt_name,
-                    output_dir=compile_root,
-                    skip_ptoas=False,
-                )
-                inspected = {
-                    key: inspect_compiled_program_dir(cdir)
-                    for key, cdir in compiled.compile_dirs.items()
-                }
-                bench_res = benchmark_resident_variant(
-                    compiled,
-                    inputs,
-                    spec=DEFAULT_SPEC,
-                    warmup=warmup,
-                    rounds=rounds,
-                    device_id=cfg.logical_device_id,
-                    strace_log_path=strace_path,
-                )
-                err = evaluate_bf16_error(bench_res.output_tensor, golden.d_bf16)
-
-                dfx_info: dict[str, Any] | str = "NOT_RUN"
-                if variant in ("normal_auto_tiled", "manual_fine"):
-                    z_tmp = torch.zeros((DEFAULT_SPEC.m, DEFAULT_SPEC.n), dtype=torch.float32)
-                    s_tmp = torch.zeros((DEFAULT_SPEC.m, DEFAULT_SPEC.n), dtype=torch.float32)
-                    d_tmp = torch.zeros((DEFAULT_SPEC.m, DEFAULT_SPEC.n), dtype=torch.bfloat16)
-                    dfx_ev = collect_npu_dfx_evidence(
-                        compiled.programs["main"],
-                        (inputs.a, inputs.b, inputs.c, z_tmp, s_tmp, d_tmp),
+            if not isolate_subprocesses:
+                runs.append(
+                    _run_single_npu_case(
+                        variant=variant,
                         runtime_name=rt_name,
-                        dfx_output_dir=dfx_dir,
+                        warmup=warmup,
+                        rounds=rounds,
+                        out_dir=out_dir,
                         device_id=cfg.logical_device_id,
                     )
-                    dfx_info = dfx_ev.to_dict()
-
-                runs.append(
-                    {
-                        "variant": variant,
-                        "runtime_name": rt_name,
-                        "status": "PASS" if err.passed else "FAIL",
-                        "compile_time_ms": round(bench_res.compile_time_ms, 3),
-                        "init_time_ms": round(bench_res.init_time_ms, 3),
-                        "h2d_ms": round(bench_res.h2d_ms, 3),
-                        "d2h_ms": round(bench_res.d2h_ms, 3),
-                        "steady_state_host_wall_ms": round(bench_res.steady_state_host_wall_ms, 4),
-                        "steady_state_device_wall_ms": (
-                            round(bench_res.steady_state_device_wall_ms, 4)
-                            if bench_res.steady_state_device_wall_ms is not None
-                            else "NOT_RUN"
-                        ),
-                        "steady_state_aicore_wall_ms": (
-                            round(bench_res.steady_state_aicore_wall_ms, 4)
-                            if bench_res.steady_state_aicore_wall_ms is not None
-                            else "NOT_RUN"
-                        ),
-                        "aicpu_dlopen_count": bench_res.aicpu_dlopen_count,
-                        "host_dlopen_count": bench_res.host_dlopen_count,
-                        "steady_state_copy_bytes_h2d": bench_res.steady_state_copy_bytes_h2d,
-                        "steady_state_copy_bytes_d2h": bench_res.steady_state_copy_bytes_d2h,
-                        "task_count": compiled.task_count,
-                        "launch_count": compiled.launch_count,
-                        "error_metrics": err.to_dict(),
-                        "strace_stats": bench_res.strace_summary,
-                        "artifacts": inspected,
-                        "dfx": dfx_info,
-                    }
                 )
-            except Exception as exc:  # noqa: BLE001
+                continue
+
+            case_json = cases_dir / f"{variant}_{rt_name}.json"
+            if case_json.exists():
+                case_json.unlink()
+            cmd = [
+                sys.executable,
+                "-m",
+                "experiments.megakernel.run_mk1",
+                "--npu",
+                "--single-case",
+                "--variants",
+                variant,
+                "--runtimes",
+                rt_name,
+                "--warmup",
+                str(warmup),
+                "--rounds",
+                str(rounds),
+                "--evidence-dir",
+                str(out_dir),
+                "--json-out",
+                str(case_json),
+            ]
+            try:
+                repo_root = Path(__file__).resolve().parents[2]
+                child_env = dict(os.environ)
+                existing_pp = child_env.get("PYTHONPATH", "")
+                if str(repo_root) not in existing_pp.split(os.pathsep):
+                    child_env["PYTHONPATH"] = (
+                        f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else str(repo_root)
+                    )
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(repo_root),
+                    env=child_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=case_timeout_sec,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
                 runs.append(
                     {
                         "variant": variant,
                         "runtime_name": rt_name,
                         "status": "BLOCKED",
-                        "error": f"{type(exc).__name__}: {exc}",
-                        "strace_log_path": str(strace_path),
+                        "error": f"TimeoutExpired after {case_timeout_sec}s",
+                        "stderr_tail": (exc.stderr or "")[-1000:] if isinstance(exc.stderr, str) else "",
+                        "strace_log_path": str(out_dir / "strace" / f"{variant}_{rt_name}.log"),
+                    }
+                )
+                continue
+
+            if case_json.is_file():
+                row = json.loads(case_json.read_text(encoding="utf-8"))
+                row["subprocess_rc"] = proc.returncode
+                runs.append(row)
+            else:
+                runs.append(
+                    {
+                        "variant": variant,
+                        "runtime_name": rt_name,
+                        "status": "BLOCKED",
+                        "subprocess_rc": proc.returncode,
+                        "error": (proc.stderr or proc.stdout or f"Subprocess exited rc={proc.returncode}")[-1000:],
+                        "strace_log_path": str(out_dir / "strace" / f"{variant}_{rt_name}.log"),
                     }
                 )
 
@@ -310,6 +419,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--evidence-dir", default=None, help="Directory to write JSON/Markdown/raw trace artifacts")
     parser.add_argument("--skip-ptoas", action="store_true", help="In --cpu-only mode, emit raw .pto without running ptoas")
     parser.add_argument("--json-out", default=None, help="Optional explicit file path for JSON report")
+    parser.add_argument("--single-case", action="store_true", help=argparse.SUPPRESS)
     return parser
 
 
@@ -327,6 +437,29 @@ def main(argv: list[str] | None = None) -> int:
     use_npu = args.npu or (
         not args.cpu_only and bool(os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip())
     )
+
+    if args.single_case:
+        if not use_npu or len(variants) != 1 or len(runtimes) != 1:
+            parser.error("--single-case requires NPU mode with exactly 1 variant and 1 runtime")
+        require_npu_authorized()
+        cfg = load_runtime_config()
+        out_dir = evidence_dir if evidence_dir is not None else (
+            (cfg.evidence_dir / "mk") if cfg.evidence_dir is not None else Path.cwd() / ".ail_mk_evidence"
+        )
+        out_dir.mkdir(parents=True, exist_ok=True)
+        row = _run_single_npu_case(
+            variant=variants[0],
+            runtime_name=runtimes[0],
+            warmup=args.warmup,
+            rounds=args.rounds,
+            out_dir=out_dir,
+            device_id=cfg.logical_device_id,
+        )
+        if args.json_out:
+            out_p = Path(args.json_out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(row, indent=2) + "\n", encoding="utf-8")
+        return 0 if row.get("status") == "PASS" else 1
 
     if use_npu:
         report = run_npu_probe(
