@@ -65,6 +65,7 @@ class _ProgramRecord:
     param_infos: tuple[Any, ...] = ()
     output_indices: tuple[int, ...] = ()
     host_tensor_indices: tuple[int, ...] = ()
+    has_return: bool = True
 
 
 __all__ = [

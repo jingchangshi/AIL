@@ -111,6 +111,23 @@ def _is_pure_out_param(idx: int, info: Any, output_indices: set[int]) -> bool:
     return idx in output_indices
 
 
+def _can_auto_allocate_out_dtype(raw_dtype: Any) -> bool:
+    if raw_dtype is None:
+        return False
+    try:
+        from pypto.ir.param_info import _to_torch_dtype
+
+        if _to_torch_dtype(raw_dtype) is not None:
+            return True
+    except ImportError:
+        pass
+    try:
+        normalize_dtype_name(str(raw_dtype))
+        return True
+    except UnsupportedShapeError:
+        return False
+
+
 def _resolve_runtime_name(runtime_kind: str) -> str:
     key = runtime_kind.strip()
     resolved = _RUNTIME_ALIASES.get(key)
@@ -432,10 +449,12 @@ class PyPTOBackend:
             param_infos: tuple[Any, ...] = ()
             output_indices: tuple[int, ...] = ()
             host_tensor_indices: tuple[int, ...] = ()
+            has_return = True
             if hasattr(compiled, "_get_metadata"):
-                p_infos, out_idx, _ = compiled._get_metadata()
+                p_infos, out_idx, ret_types = compiled._get_metadata()
                 param_infos = tuple(p_infos)
                 output_indices = tuple(out_idx)
+                has_return = bool(ret_types)
             if hasattr(compiled, "_host_tensor_indices"):
                 host_tensor_indices = tuple(compiled._host_tensor_indices())
         except UnsupportedShapeError:
@@ -466,6 +485,7 @@ class PyPTOBackend:
             param_infos=param_infos,
             output_indices=output_indices,
             host_tensor_indices=host_tensor_indices,
+            has_return=has_return,
         )
         return handle
 
@@ -753,6 +773,35 @@ class PyPTOBackend:
                 n_inputs = n_params - len(output_indices)
                 combined = list(inputs)
                 if output_indices and len(combined) == n_inputs:
+                    if not rec.has_return:
+                        raise UnsupportedShapeError(
+                            f"Program {rec.handle.program_id!r} has no return values; "
+                            f"pass all {n_params} parameters explicitly via outputs=[...] or inputs"
+                        )
+                    for out_idx in rec.output_indices:
+                        if out_idx < 0 or out_idx >= n_params:
+                            raise UnsupportedShapeError(
+                                f"Program {rec.handle.program_id!r} has invalid output "
+                                f"parameter index {out_idx}"
+                            )
+                        out_info = param_infos[out_idx]
+                        out_name = str(getattr(out_info, "name", f"out_{out_idx}"))
+                        out_shape = getattr(out_info, "shape", None)
+                        if (
+                            out_shape is None
+                            or len(out_shape) == 0
+                            or any(d <= 0 for d in out_shape)
+                        ):
+                            raise UnsupportedShapeError(
+                                f"Cannot auto-allocate output {out_name!r} with shape "
+                                f"{out_shape!r} for return-style run(); pass outputs=[...] explicitly"
+                            )
+                        out_dtype = getattr(out_info, "dtype", None)
+                        if not _can_auto_allocate_out_dtype(out_dtype):
+                            raise UnsupportedShapeError(
+                                f"Cannot auto-allocate output {out_name!r} with unsupported dtype "
+                                f"{out_dtype!r}; pass outputs=[...] explicitly"
+                            )
                     return_style = True
                     expected_infos = [
                         info for idx, info in enumerate(param_infos) if idx not in output_indices
