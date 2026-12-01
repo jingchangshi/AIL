@@ -272,12 +272,16 @@ def run_chunk_h_probe(
     )
     init_final_state = inputs["final_state"].clone()
 
+    g_suffix = "" if abs(g_scale - 1.0) < 1e-12 else f"_gscale{g_scale:g}"
+    extra_keys: list[str] = [f"resume={resume}", f"starts={tuple(starts)}"]
+    if g_suffix:
+        extra_keys.append(f"g_scale={g_scale:g}")
     spec = ProgramSpec(
-        program_id=f"p0_gdn_chunk_h_t{t}_resume{int(resume)}",
+        program_id=f"p0_gdn_chunk_h_t{t}_resume{int(resume)}{g_suffix}",
         kernel_name="gdn_chunk_h_final_test",
         dtype="fp16_io_fp32_state",
         shape_bucket=(t, QWEN3_8_GDN_H, QWEN3_8_GDN_HG, QWEN3_8_GDN_D),
-        extra_key=(f"resume={resume}", f"starts={tuple(starts)}"),
+        extra_key=tuple(extra_keys),
     )
     target = BackendTarget(
         backend_type="ascend950",
@@ -287,7 +291,7 @@ def run_chunk_h_probe(
     )
 
     nc = t // QWEN3_8_GDN_CHUNK_TILE
-    case_name = f"chunk_h_T{t}_resume{int(resume)}_starts{'_'.join(map(str, starts))}"
+    case_name = f"chunk_h_T{t}_resume{int(resume)}_starts{'_'.join(map(str, starts))}{g_suffix}"
 
     with _pypto_lib_env(resolved_deps, eff_build):
         import chunk_h  # type: ignore[import-not-found]
@@ -367,6 +371,7 @@ def run_chunk_h_probe(
                 "state_rows": list(state_rows),
                 "pool_rows": pool_rows,
                 "resume": resume,
+                "g_scale": g_scale,
             },
             precision="FP16_io_FP32_state",
             weight_source="synthetic_random",
@@ -404,6 +409,7 @@ def run_chunk_h_probe(
                 "state_rows": list(state_rows),
                 "pool_rows": pool_rows,
                 "resume": resume,
+                "g_scale": g_scale,
             },
             precision="FP16_io_FP32_state",
             weight_source="synthetic_random",
@@ -449,14 +455,17 @@ def run_chunk_h_probe(
 
     # Also verify nonzero state contrast when resume=True against zero initial state.
     # Note: standard synthetic `logsigmoid(randn)` decays by ~1e-44 per 128-token chunk,
-    # so nonzero initial state manifests in entering `state` and chunk-0 `v_new` (and in
-    # `final_state` when `g` decay is gentle).
+    # so nonzero initial state manifests in entering `state` and chunk-0 `v_new`, while
+    # under low decay (`g_scale <= 0.05`) it also shifts exiting `final_state`.
     contrast_ok = True
+    delta_state: float | None = None
+    delta_v_new: float | None = None
+    delta_final_state: float | None = None
     if resume:
         zero_pool = init_final_state.clone()
         for row in state_rows:
             zero_pool[row] = 0.0
-        zero_state, zero_v_new, _ = oracle_chunk_h(
+        zero_state, zero_v_new, zero_final = oracle_chunk_h(
             inputs["k"],
             inputs["w"],
             inputs["u"],
@@ -473,7 +482,22 @@ def run_chunk_h_probe(
         delta_v_new = float(
             (run_res.tensors["v_new"].double() - zero_v_new).abs().max().item()
         )
-        contrast_ok = delta_state > 1e-4 and delta_v_new > 1e-4
+        owned_idx = list(state_rows)
+        delta_final_state = float(
+            (
+                run_res.tensors["final_state"][owned_idx].double()
+                - zero_final[owned_idx]
+            )
+            .abs()
+            .max()
+            .item()
+        )
+        final_contrast_required = abs(g_scale) <= 0.05
+        contrast_ok = (
+            delta_state > 1e-4
+            and delta_v_new > 1e-4
+            and (not final_contrast_required or delta_final_state > 1e-4)
+        )
 
     all_passed = bool(m_state.passed and m_v_new.passed and m_final.passed and contrast_ok)
     exec_result = ExecutionResult(
@@ -493,7 +517,11 @@ def run_chunk_h_probe(
             "precision": "FP16_io_FP32_state",
             "quantization": "none_fp16_fp32",
             "resume": bool(resume),
-            "nonzero_state_contrast_ok": contrast_ok,
+            "g_scale": g_scale,
+            "nonzero_state_contrast_ok": contrast_ok if resume else None,
+            "nonzero_state_delta_max": delta_state,
+            "nonzero_v_new_delta_max": delta_v_new,
+            "nonzero_final_state_delta_max": delta_final_state,
             "work_dir": str(run_res.work_dir) if run_res.work_dir else None,
         },
         profile=ProfileTrace(
@@ -756,7 +784,27 @@ def run_short_conv_probe(
     exact_state_match = bool(
         (state_res.tensors["conv_state"][state_row] == oracle_pool[state_row]).all().item()
     )
-    passed = bool(m_y.passed and m_state.passed and exact_state_match)
+    contrast_ok = True
+    delta_first_tokens: float | None = None
+    if resume:
+        x_pad_zero_hist = inputs["x_pad"].clone()
+        x_pad_zero_hist[: k - 1] = 0
+        y_zero_hist, _ = oracle_short_conv(
+            x_pad_zero_hist,
+            inputs["w"],
+            state_row=state_row,
+            conv_state_pool=init_conv_state,
+            row_base=inputs["row_base"],
+        )
+        delta_first_tokens = float(
+            (conv_res.tensors["y"][: k - 1].double() - y_zero_hist[: k - 1])
+            .abs()
+            .max()
+            .item()
+        )
+        contrast_ok = delta_first_tokens > 1e-4
+
+    passed = bool(m_y.passed and m_state.passed and exact_state_match and contrast_ok)
 
     h2d_bytes = (
         _tensor_nbytes(inputs["x_pad"])
@@ -790,6 +838,8 @@ def run_short_conv_probe(
                 "weight_source": "synthetic_random",
                 "precision": "BF16_io_FP32_weight",
                 "exact_conv_state_match": exact_state_match,
+                "nonzero_history_contrast_ok": contrast_ok if resume else None,
+                "nonzero_history_delta_first_tokens": delta_first_tokens,
             },
         },
         metrics={
@@ -1021,7 +1071,21 @@ def run_gdn_probe_suite(
             build_dir=build_dir,
         )
     )
-    # 4. T=512 packed sequence boundary reset, starts=(0, 256), resume=True
+    # 4. T=256 low-decay multi-chunk recurrence, resume=True (verifies nonzero initial state
+    # shifts exiting `final_state` itself across multiple chunks)
+    cases.append(
+        run_chunk_h_probe(
+            mode=mode,
+            t=256,
+            resume=True,
+            g_scale=0.001,
+            device_id=device_id,
+            deps_dir=deps_dir,
+            evidence_dir=evidence_dir,
+            build_dir=build_dir,
+        )
+    )
+    # 5. T=512 packed sequence boundary reset, starts=(0, 256), resume=True
     cases.append(
         run_chunk_h_packed_reset_probe(
             mode=mode,

@@ -453,6 +453,8 @@ def test_npu_chunk_h_t128_and_t256_nonzero_state(tmp_path: Path) -> None:
     assert res_128.passed, res_128.error
     assert res_128.npu_status == "PASS"
     assert res_128.metrics["final_state"]["unowned_sentinel_ok"] is True
+    assert res_128.execution_result["metadata"]["nonzero_state_contrast_ok"] is True
+    assert res_128.execution_result["metadata"]["nonzero_state_delta_max"] > 1e-4
 
     res_256_nz = run_chunk_h_probe(
         mode="onboard",
@@ -464,6 +466,8 @@ def test_npu_chunk_h_t128_and_t256_nonzero_state(tmp_path: Path) -> None:
     assert res_256_nz.npu_status == "PASS"
     assert res_256_nz.metrics["final_state"]["frob"] <= 1e-3
     assert res_256_nz.metrics["final_state"]["unowned_sentinel_ok"] is True
+    assert res_256_nz.execution_result["metadata"]["nonzero_state_contrast_ok"] is True
+    assert res_256_nz.execution_result["metadata"]["nonzero_v_new_delta_max"] > 1e-4
 
     res_256_zero = run_chunk_h_probe(
         mode="onboard",
@@ -472,6 +476,39 @@ def test_npu_chunk_h_t128_and_t256_nonzero_state(tmp_path: Path) -> None:
         build_dir=build_dir,
     )
     assert res_256_zero.passed, res_256_zero.error
+
+
+@pytest.mark.npu
+@pytest.mark.probe
+@pytest.mark.skipif(
+    not os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip(),
+    reason="ASCEND_RT_VISIBLE_DEVICES not set (strict no-NPU isolation)",
+)
+def test_npu_chunk_h_t256_low_decay_final_state_nonzero_update(tmp_path: Path) -> None:
+    build_dir = tmp_path / "build_output"
+    res_low_nz = run_chunk_h_probe(
+        mode="onboard",
+        t=256,
+        resume=True,
+        g_scale=0.001,
+        build_dir=build_dir,
+    )
+    assert res_low_nz.passed, res_low_nz.error
+    assert res_low_nz.npu_status == "PASS"
+    assert res_low_nz.metrics["final_state"]["frob"] <= 1e-3
+    assert res_low_nz.metrics["final_state"]["unowned_sentinel_ok"] is True
+    assert res_low_nz.execution_result["metadata"]["nonzero_state_contrast_ok"] is True
+    assert res_low_nz.execution_result["metadata"]["nonzero_final_state_delta_max"] > 1e-4
+
+    res_low_zero = run_chunk_h_probe(
+        mode="onboard",
+        t=256,
+        resume=False,
+        g_scale=0.001,
+        build_dir=build_dir,
+    )
+    assert res_low_zero.passed, res_low_zero.error
+    assert res_low_zero.npu_status == "PASS"
 
 
 @pytest.mark.npu
@@ -510,6 +547,8 @@ def test_npu_short_conv_nonzero_history(tmp_path: Path) -> None:
     assert res_conv.npu_status == "PASS"
     assert res_conv.metrics["y"]["bf16_allclose_ok"] is True
     assert res_conv.metrics["conv_state"]["unowned_sentinel_ok"] is True
+    assert res_conv.execution_result["metadata"]["nonzero_history_contrast_ok"] is True
+    assert res_conv.execution_result["metadata"]["nonzero_history_delta_first_tokens"] > 1e-4
 
 
 @pytest.mark.npu
