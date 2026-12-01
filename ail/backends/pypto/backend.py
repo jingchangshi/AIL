@@ -69,6 +69,29 @@ def _is_raw_device_tensor(arg: object) -> bool:
     return cls.__name__ == "DeviceTensor" and "pypto.runtime" in cls.__module__
 
 
+def _has_overlapping_strides(shape: tuple[int, ...], strides: tuple[int, ...]) -> bool:
+    """Return True if distinct multi-indices in shape can alias the same storage slot."""
+    active = [(dim, abs(stride)) for dim, stride in zip(shape, strides, strict=True) if dim > 1]
+    if not active:
+        return False
+    if any(stride == 0 for _, stride in active):
+        return True
+    if len(active) == 1:
+        return False
+    active.sort(key=lambda item: item[1])
+    max_offset = 0
+    for dim, stride in active:
+        if stride <= max_offset:
+            if len(active) == 2:
+                d0, s0 = active[0]
+                d1, s1 = active[1]
+                g = math.gcd(s0, s1)
+                return (s1 // g) < d0 and (s0 // g) < d1
+            return True
+        max_offset += (dim - 1) * stride
+    return False
+
+
 class PyPTOBackend:
     """Ascend950 PyPTO compute backend implementing DeviceBackend."""
 
@@ -246,14 +269,19 @@ class PyPTOBackend:
     def _pass_context_for_runtime(self) -> Any:
         if self._runtime_name == "tensormap_and_ringbuffer":
             return nullcontext()
-        from pypto.passes import PassContext
-        from pypto.pypto_core.passes import RuntimeKind
+        from pypto.pypto_core.passes import PassContext, RuntimeKind
 
+        if self._target.backend_type == "ascend910":
+            if self._runtime_name == "host_build_graph":
+                return PassContext(instruments=[], runtime=RuntimeKind.HOST_BUILD_GRAPH)
+            raise CompilationError(
+                f"Runtime {self._runtime_name!r} is not supported on backend_type='ascend910'"
+            )
         mapping = {
             "percounter": RuntimeKind.HOST_BUILD_GRAPH,
             "host_build_graph": RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL,
         }
-        return PassContext(runtime=mapping[self._runtime_name])
+        return PassContext(instruments=[], runtime=mapping[self._runtime_name])
 
     def compile(
         self,
@@ -575,6 +603,10 @@ class PyPTOBackend:
             if isinstance(arg, (PyPTOBufferHandle, BufferHandle)):
                 buf_rec = self._require_live_buffer(arg)
                 if info is not None:
+                    if getattr(info, "shape", None) is None:
+                        raise UnsupportedShapeError(
+                            f"Parameter {info.name!r} is scalar, got {type(arg).__name__}"
+                        )
                     self._validate_param_shape_and_dtype(
                         info, buf_rec.handle.shape, buf_rec.handle.dtype
                     )
@@ -603,10 +635,40 @@ class PyPTOBackend:
                     info is None and outputs is not None and idx >= len(inputs)
                 )
                 is_output_slot = is_inout or is_out or (outputs is not None and idx >= len(inputs))
-                if is_output_slot and isinstance(arg, np.ndarray) and not arg.flags.writeable:
-                    raise UnsupportedShapeError(
-                        f"Output buffer {name!r} is a read-only numpy.ndarray"
-                    )
+                if is_output_slot:
+                    if isinstance(arg, np.ndarray):
+                        if not arg.flags.writeable:
+                            raise UnsupportedShapeError(
+                                f"Output buffer {name!r} is a read-only numpy.ndarray"
+                            )
+                        if arg.size > 1 and (
+                            0 in arg.strides
+                            or _has_overlapping_strides(tuple(arg.shape), tuple(arg.strides))
+                        ):
+                            raise UnsupportedShapeError(
+                                f"Output buffer {name!r} has 0-stride or overlapping strides"
+                            )
+                    elif isinstance(arg, torch.Tensor):
+                        if arg.requires_grad:
+                            raise UnsupportedShapeError(
+                                f"Output buffer {name!r} has requires_grad=True"
+                            )
+                        is_zero_t = getattr(arg, "_is_zerotensor", None)
+                        if callable(is_zero_t) and bool(is_zero_t()):
+                            raise UnsupportedShapeError(
+                                f"Output buffer {name!r} is an immutable ZeroTensor"
+                            )
+                        if arg.is_inference() and not torch.is_inference_mode_enabled():
+                            raise UnsupportedShapeError(
+                                f"Output buffer {name!r} is an inference tensor outside inference_mode"
+                            )
+                        if arg.numel() > 1 and (
+                            0 in arg.stride()
+                            or _has_overlapping_strides(tuple(arg.shape), tuple(arg.stride()))
+                        ):
+                            raise UnsupportedShapeError(
+                                f"Output buffer {name!r} has 0-stride or overlapping strides"
+                            )
                 host_t = to_host_torch_tensor(
                     arg,
                     expected_shape=exp_shape,
