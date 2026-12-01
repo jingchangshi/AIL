@@ -1,0 +1,13 @@
+# Copy to configs/p0_local.toml (gitignored) or export the corresponding env vars.
+# Never commit personal absolute paths or physical card assignments.
+
+[local]
+cann_setup = ""
+python = ""
+evidence_dir = ""
+deps_dir = ""
+ptoas_root = ""
+visible_devices = ""
+device_id = ""
+cmake_bin = ""
+build_jobs = ""

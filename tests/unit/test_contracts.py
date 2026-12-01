@@ -1,10 +1,11 @@
-"""CPU unit tests for AIL contracts and T0 boundary isolation."""
+"""CPU unit tests for AIL contracts, T0 boundary isolation, config, and doctor."""
 
 from __future__ import annotations
 
 import ast
 from dataclasses import FrozenInstanceError
 from pathlib import Path
+import re
 import pytest
 
 from ail.contracts import (
@@ -24,6 +25,13 @@ from ail.contracts import (
     ProgramSpec,
     UnsupportedShapeError,
 )
+from runners.config import load_runtime_config
+from runners.doctor import (
+    evaluate_dt_availability,
+    is_shadowed_by_cann,
+    parse_npu_inventory,
+    run_doctor,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FORBIDDEN_CONTRACT_IMPORTS = {
@@ -39,6 +47,21 @@ FORBIDDEN_CONTRACT_IMPORTS = {
     "triton",
     "ail.backends",
 }
+
+SAMPLE_NPU_SMI_PR_ONLY = """
++------------------------------------------------------------------------------------------------+
+| npu-smi 25.7.rc1                 Version: 25.7.rc1                                             |
++---------------------------+---------------+----------------------------------------------------+
+| NPU   Name                | Health        | Power(W)    Temp(C)           Hugepages-Usage(page)|
+| Chip                      | Bus-Id        | AICore(%)   Memory-Usage(MB)  HBM-Usage(MB)        |
++===========================+===============+====================================================+
+| 0     | Ascend950PR      | OK            | 90.0        61                0    / 0             |
+|       | 0000:0E:00.0     | 0             | 0    / 0          4000 / 65536                     |
++===========================+===============+====================================================+
+| 1     | Ascend950PR      | Alarm         | 75.0        58                0    / 0             |
+|       | 0000:55:00.0     | 0             | 0    / 0          2500 / 65536                     |
++===========================+===============+====================================================+
+"""
 
 
 @pytest.mark.cpu
@@ -199,3 +222,75 @@ def test_protocol_conformance_with_stubs() -> None:
     assert isinstance(StubBuffer(), BufferHandle)
     assert isinstance(StubProgram(), CompiledProgramHandle)
     assert isinstance(StubBackend(), DeviceBackend)
+
+
+@pytest.mark.cpu
+def test_config_loading_and_no_personal_paths() -> None:
+    cfg = load_runtime_config(
+        repo_root=REPO_ROOT,
+        environ={
+            "AIL_EVIDENCE_DIR": "/var/tmp/ail_ev",
+            "ASCEND_RT_VISIBLE_DEVICES": "0",
+        },
+    )
+    assert cfg.backend_type == "ascend950"
+    assert cfg.execution_mode == "onboard"
+    assert cfg.logical_device_id == 0
+    assert cfg.evidence_dir == Path("/var/tmp/ail_ev")
+    assert cfg.visible_devices == "0"
+
+    tracked_dirs = [
+        REPO_ROOT / "ail",
+        REPO_ROOT / "configs",
+        REPO_ROOT / "runners",
+        REPO_ROOT / "tests",
+    ]
+    tracked_files = [
+        REPO_ROOT / "Makefile",
+        REPO_ROOT / "pyproject.toml",
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "upstream.lock",
+    ]
+    for directory in tracked_dirs:
+        if directory.exists():
+            tracked_files.extend(
+                p
+                for p in directory.rglob("*")
+                if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+            )
+    personal_home_re = re.compile(r"/" + r"home/[A-Za-z0-9._-]+")
+    for file_path in tracked_files:
+        text = file_path.read_text(encoding="utf-8")
+        assert not personal_home_re.search(text), f"Personal home path found in {file_path}"
+
+
+@pytest.mark.cpu
+def test_cann_shadowing_detection() -> None:
+    cann_home = "/data/pri/9.3.0-weekly/cann-9.3.0"
+    cann_pypto = "/data/pri/9.3.0-weekly/cann-9.3.0/python/site-packages/pypto/__init__.py"
+    venv_pypto = "/opt/ail_deps/pypto/python/pypto/__init__.py"
+    assert is_shadowed_by_cann(cann_pypto, cann_home) is True
+    assert is_shadowed_by_cann(venv_pypto, cann_home) is False
+
+
+@pytest.mark.cpu
+def test_p0_dt_evaluation_and_doctor_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    devices = parse_npu_inventory(SAMPLE_NPU_SMI_PR_ONLY)
+    assert len(devices) == 2
+    dt_eval = evaluate_dt_availability(devices)
+    assert dt_eval.dt_count == 0
+    assert dt_eval.pr_count == 2
+    assert dt_eval.outcome == "NOT_RUN"
+    assert dt_eval.availability == "BLOCKED"
+
+    monkeypatch.setenv("PYTHONNOUSERSITE", "1")
+    monkeypatch.setenv("AIL_EVIDENCE_DIR", str(tmp_path))
+    rc = run_doctor(
+        ["--dt-only", "--evidence-dir", str(tmp_path)],
+        npu_smi_output=SAMPLE_NPU_SMI_PR_ONLY,
+    )
+    assert rc == 0
+    assert (tmp_path / "r0" / "doctor_latest.json").is_file()
+    dt_log = (tmp_path / "r0" / "dt_check.log").read_text(encoding="utf-8")
+    assert "Case ID: P0-DT" in dt_log
+    assert "NOT_RUN / BLOCKED" in dt_log

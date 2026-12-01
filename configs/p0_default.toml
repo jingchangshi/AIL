@@ -1,0 +1,23 @@
+[runtime]
+backend_type = "ascend950"
+execution_mode = "onboard"
+runtime_kind = "simpler"
+require_no_usersite = true
+cmake_bin_default = "/usr/bin/cmake"
+build_jobs_max = 12
+logical_device_id = 0
+
+[env_vars]
+cann_setup = "AIL_CANN_SETUP"
+python = "AIL_PYTHON"
+evidence_dir = "AIL_EVIDENCE_DIR"
+deps_dir = "AIL_DEPS_DIR"
+ptoas_root = "PTOAS_ROOT"
+visible_devices = "ASCEND_RT_VISIBLE_DEVICES"
+device_id = "AIL_DEVICE_ID"
+cmake_bin = "AIL_CMAKE_BIN"
+build_jobs = "AIL_BUILD_JOBS"
+
+[paths]
+upstream_lock = "upstream.lock"
+local_override = "configs/p0_local.toml"

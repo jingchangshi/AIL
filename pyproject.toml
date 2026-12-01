@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ail"
+version = "0.4.0.dev0"
+description = "Ascend Inference Lab (AIL) v0.4 P0 foundation"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+oracle = ["numpy>=2.0", "torch>=2.0"]
+
+[project.scripts]
+ail-doctor = "runners.doctor:main"
+ail-cli = "runners.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ail*", "runners*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra --strict-markers"
+markers = [
+    "cpu: CPU-only unit or golden tests (no NPU required)",
+    "npu: Real Ascend NPU device tests (requires authorized Card lease)",
+    "probe: Research probe tests (P0-DT, P0-MK0, P0-MK1, P0-GDN)",
+    "e2e: End-to-end acceptance tests",
+]

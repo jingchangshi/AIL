@@ -1,0 +1,45 @@
+# Python & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Isolated AIL workspace artifacts (never track inside repo)
+.ail_*
+.ail_venv/
+.ail_deps/
+.ail_evidence/
+.venv/
+venv/
+
+# Machine-local config overrides & env files
+configs/p0_local.toml
+configs/*.local.toml
+configs/*.local.json
+.env
+*.local.sh
+
+# NPU / PyPTO / Simpler / CANN runtime artifacts
+kernel_meta/
+fusion_result.json
+ascend_log/
+.pypto_cache/
+*.prof
+*.o
+*.so
+
+# Editor / OS
+.DS_Store
+*.swp
+*~
+
+# Tracked lockfile (override global *.lock ignores)
+!upstream.lock
