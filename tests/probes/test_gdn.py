@@ -369,6 +369,19 @@ def test_oracle_and_probe_reject_invalid_shapes() -> None:
 
 @pytest.mark.cpu
 @pytest.mark.probe
+def test_gdn_metrics_diff_thd_and_probe_g_scale_guards() -> None:
+    ones = torch.ones((4, 4), dtype=torch.float32)
+    for bad_thd in (0.0, -1e-3, float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="diff_thd"):
+            evaluate_gdn_metrics(ones, ones, diff_thd=bad_thd)  # type: ignore[arg-type]
+
+    for bad_scale in (float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="g_scale"):
+            run_chunk_h_probe(mode="compile_only", t=128, g_scale=bad_scale)  # type: ignore[arg-type]
+
+
+@pytest.mark.cpu
+@pytest.mark.probe
 def test_a5_compile_only_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ok, reason = _can_compile_a5()
     if not ok:

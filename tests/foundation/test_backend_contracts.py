@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ctypes
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 from typing import Any
 import warnings
@@ -21,6 +23,7 @@ from ail.backends.pypto.dtypes import (
 from ail.backends.pypto.kernels import (
     make_bf16_gemm_aligned_kernel,
     make_bf16_gemm_boundary_kernel,
+    make_timeout_fault_kernel,
     make_vec_add_kernel,
 )
 from ail.contracts.backend import (
@@ -669,10 +672,10 @@ def test_empty_shape_bucket_reset_buffer_validation_and_scalar_ndarray(tmp_path:
         b.register(prog_scalar)
         out_s = torch.zeros(4, 4)
         with pytest.raises(UnsupportedShapeError, match="scalar"):
-            b.run(prog_scalar, [torch.ones(4, 4)], [out_s, torch.tensor([2], dtype=torch.int32)])
+            b.run(prog_scalar, [torch.ones(4, 4), torch.tensor([2], dtype=torch.int32)], [out_s])
         with pytest.raises(UnsupportedShapeError, match="scalar"):
-            b.run(prog_scalar, [torch.ones(4, 4)], [out_s, np.array([2], dtype=np.int32)])
-        b.run(prog_scalar, [torch.ones(4, 4)], [out_s, 2])
+            b.run(prog_scalar, [torch.ones(4, 4), np.array([2], dtype=np.int32)], [out_s])
+        b.run(prog_scalar, [torch.ones(4, 4), 2], [out_s])
         torch.testing.assert_close(out_s, torch.full((4, 4), 3.0))
     finally:
         b.close()
@@ -736,13 +739,13 @@ def test_scalar_buffer_handle_and_aliased_grad_output_rejected_without_poisoning
         out_s = torch.zeros(4, 4)
         calls_before = len(worker.run_calls)
         with pytest.raises(UnsupportedShapeError, match="scalar"):
-            b.run(prog_scalar, [torch.ones(4, 4)], [out_s, scalar_buf])
+            b.run(prog_scalar, [torch.ones(4, 4), scalar_buf], [out_s])
         with pytest.raises(UnsupportedShapeError, match="scalar"):
             b.run(prog_scalar, [torch.ones(4, 4), out_s, scalar_buf])
         assert len(worker.run_calls) == calls_before
         assert b.stats()["poisoned"] is False
 
-        b.run(prog_scalar, [torch.ones(4, 4)], [out_s, 3])
+        b.run(prog_scalar, [torch.ones(4, 4), 3], [out_s])
         torch.testing.assert_close(out_s, torch.full((4, 4), 4.0))
 
         # 2. Out & InOut reject 0-stride, overlapping-stride, and requires_grad tensors upfront
@@ -818,3 +821,164 @@ def test_scalar_buffer_handle_and_aliased_grad_output_rejected_without_poisoning
         np.testing.assert_allclose(out_neg, np.full((4, 4), 7.0, dtype=np.float32))
     finally:
         b.close()
+
+
+@pytest.mark.cpu
+def test_real_timeout_kernel_scalar_validation_no_poison_and_positional_out(tmp_path: Path) -> None:
+    from pypto.ir.compiled_program import _coerce_args
+
+    class _CoercingWorker(_FakeWorker):
+        def run(self, compiled: Any, *args: Any) -> Any:
+            self.run_calls.append(args)
+            p_infos, out_idx, ret_types = compiled._get_metadata()
+            coerced, _ = _coerce_args(
+                args,
+                list(p_infos),
+                list(out_idx),
+                list(ret_types),
+                caller_name="timeout_fault_kernel",
+            )
+            coerced[1].copy_(coerced[0])
+            return None
+
+    worker = _CoercingWorker()
+    b = PyPTOBackend(compile_root=tmp_path, worker_factory=lambda _t, _r: worker)
+    try:
+        a = torch.full((16, 16), 2.5, dtype=torch.float32)
+        out = torch.zeros((16, 16), dtype=torch.float32)
+        prog = b.compile(
+            ProgramSpec("timeout_tier5", "timeout_fault_kernel", "fp32", (16, 16)),
+            make_timeout_fault_kernel(16, 16),
+            (a, out, 1),
+            eager_assemble=False,
+        )
+        res_buf = b.alloc_buffer(
+            BufferSpec((16, 16), "fp32", "state"),
+            init_data=torch.full((16, 16), 9.0, dtype=torch.float32),
+        )
+
+        # Invalid scalar arguments must raise UnsupportedShapeError BEFORE worker dispatch/poisoning
+        calls_before = len(worker.run_calls)
+        invalid_scalars: list[Any] = [
+            "bad_str",
+            1.5,
+            None,
+            True,
+            2**31,
+            -(2**31) - 1,
+            ctypes.c_float(1.0),
+        ]
+        for bad_scalar in invalid_scalars:
+            with pytest.raises(UnsupportedShapeError):
+                b.run(prog, [a, bad_scalar], outputs=[out])
+            with pytest.raises(UnsupportedShapeError):
+                b.run(prog, [a, bad_scalar])
+            with pytest.raises(UnsupportedShapeError):
+                b.run(prog, [a, out, bad_scalar])
+
+        assert len(worker.run_calls) == calls_before
+        assert b.stats()["poisoned"] is False
+        assert res_buf.is_valid is True
+        torch.testing.assert_close(b.copy_d2h(res_buf), torch.full((16, 16), 9.0))
+
+        # Mismatched inputs/outputs counts raise UnsupportedShapeError without poisoning
+        for bad_inputs, bad_outputs in (
+            ([a, 1], []),
+            ([a, 1], [out, out]),
+            ([a], [out]),
+        ):
+            with pytest.raises(UnsupportedShapeError):
+                b.run(prog, bad_inputs, outputs=bad_outputs)
+        assert len(worker.run_calls) == calls_before
+        assert b.stats()["poisoned"] is False
+
+        # Valid explicit outputs=[out] maps non-Out inputs [a, 1] and Out [out] positionally
+        res = b.run(prog, [a, 1], outputs=[out])
+        assert len(worker.run_calls) == calls_before + 1
+        assert b.stats()["poisoned"] is False
+        torch.testing.assert_close(out, a)
+        torch.testing.assert_close(res.outputs["out"], a)
+    finally:
+        b.close()
+
+
+@pytest.mark.cpu
+def test_scalar_float_bool_and_dynamic_dim_host_array_validation(tmp_path: Path) -> None:
+    class _DynFakeWorker(_FakeWorker):
+        def run(self, compiled: _FakeCompiledProgram, *args: Any) -> Any:
+            self.run_calls.append(args)
+            args[1].copy_(args[0])
+            return None
+
+    worker = _DynFakeWorker()
+    b = PyPTOBackend(compile_root=tmp_path, worker_factory=lambda _t, _r: worker)
+    try:
+        class _FakeJITDynFloatBool:
+            def compile(self, *sample_args: Any, config: Any = None) -> _FakeCompiledProgram:
+                infos = (
+                    _FakeParamInfo("x", "In", (-1, 16), "fp32"),
+                    _FakeParamInfo("out", "Out", (-1, 16), "fp32"),
+                    _FakeParamInfo("scale", "In", None, "fp32"),
+                    _FakeParamInfo("flag", "In", None, "bool"),
+                )
+                return _FakeCompiledProgram(str(tmp_path / "compiled_dyn"), infos, (1,))
+
+        prog = b.compile(
+            ProgramSpec("p_dyn_fb", "dyn_kernel", "fp32", ()),
+            _FakeJITDynFloatBool(),
+            (torch.zeros(4, 16), torch.zeros(4, 16), 1.0, True),
+        )
+        x_ok = torch.ones((4, 16), dtype=torch.float32)
+        out_ok = torch.zeros((4, 16), dtype=torch.float32)
+        calls_before = len(worker.run_calls)
+
+        # Dynamic-dim HostArray rank and static-dim validation
+        with pytest.raises(UnsupportedShapeError, match="rank"):
+            b.run(prog, [torch.ones((2, 16, 1)), 1.0, True], outputs=[out_ok])
+        with pytest.raises(UnsupportedShapeError, match="shape"):
+            b.run(prog, [torch.ones((4, 8)), 1.0, True], outputs=[out_ok])
+
+        # Float scalar rejects bool, non-numeric, NaN, Inf, and fp32 overflow
+        for bad_f in (True, "1.0", None, float("nan"), float("inf"), float("-inf"), 1e40):
+            with pytest.raises(UnsupportedShapeError):
+                b.run(prog, [x_ok, bad_f, True], outputs=[out_ok])
+
+        # Bool scalar rejects non-bool values
+        for bad_b in (1, 0, "true", None, 1.5):
+            with pytest.raises(UnsupportedShapeError):
+                b.run(prog, [x_ok, 1.0, bad_b], outputs=[out_ok])
+
+        assert len(worker.run_calls) == calls_before
+        assert b.stats()["poisoned"] is False
+
+        b.run(prog, [x_ok, 1.5, False], outputs=[out_ok])
+        torch.testing.assert_close(out_ok, x_ok)
+    finally:
+        b.close()
+
+
+@pytest.mark.cpu
+def test_failed_backend_init_cleans_up_temp_build_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AIL_EVIDENCE_DIR", raising=False)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    def _boom_factory(_t: BackendTarget, _r: str) -> Any:
+        raise RuntimeError("worker init failed")
+
+    with pytest.raises(BackendError, match="Failed to initialize worker"):
+        PyPTOBackend(compile_root=None, worker_factory=_boom_factory)
+    assert list(tmp_path.glob("ail_pypto_build_*")) == []
+
+    import pypto.runtime as pypto_runtime
+
+    def _boom_chip_worker(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("chip worker init failed")
+
+    monkeypatch.setattr(pypto_runtime, "ChipWorker", _boom_chip_worker)
+    with pytest.raises(BackendError, match="Failed to initialize PyPTO ChipWorker"):
+        PyPTOBackend(compile_root=None, worker_factory=None)
+    assert list(tmp_path.glob("ail_pypto_build_*")) == []
