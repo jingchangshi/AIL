@@ -12,6 +12,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -244,6 +245,12 @@ def run_chunk_h_probe(
 ) -> GdnProbeCaseResult:
     """Run pinned ``chunk_h.gdn_chunk_h_final_test`` in compile_only or Card 2 onboard mode."""
     configure_cpu_threads()
+    if (
+        isinstance(g_scale, bool)
+        or not isinstance(g_scale, (int, float))
+        or not math.isfinite(g_scale)
+    ):
+        raise ValueError(f"g_scale must be a finite real number, got {g_scale!r}")
     _validate_chunk_h_contract(
         t, QWEN3_8_GDN_H, QWEN3_8_GDN_HG, QWEN3_8_GDN_D,
         starts, owner_starts, state_rows, pool_rows,

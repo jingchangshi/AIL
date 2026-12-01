@@ -795,6 +795,13 @@ def evaluate_gdn_metrics(
     bf16_max_error_ratio: float | None = None,
 ) -> GdnComparisonMetrics:
     """Evaluate Frobenius relative error, ratio_reldiff, max abs diff, and sentinel invariance."""
+    if (
+        isinstance(diff_thd, bool)
+        or not isinstance(diff_thd, (int, float))
+        or not math.isfinite(diff_thd)
+        or diff_thd <= 0.0
+    ):
+        raise ValueError(f"diff_thd must be a positive finite float, got {diff_thd!r}")
     if tuple(actual.shape) != tuple(expected.shape):
         return GdnComparisonMetrics(
             passed=False,

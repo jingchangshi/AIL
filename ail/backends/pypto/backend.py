@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
+import ctypes
 import math
 import os
 from pathlib import Path
@@ -55,6 +56,59 @@ _RUNTIME_ALIASES: dict[str, str] = {
     "percounter": "percounter",
     "host_build_graph": "host_build_graph",
 }
+
+_SCALAR_INT_BOUNDS: dict[str, tuple[int, int]] = {
+    "int8": (-128, 127),
+    "int16": (-32768, 32767),
+    "int32": (-2147483648, 2147483647),
+    "int64": (-9223372036854775808, 9223372036854775807),
+    "index": (-9223372036854775808, 9223372036854775807),
+    "uint8": (0, 255),
+    "uint16": (0, 65535),
+    "uint32": (0, 4294967295),
+    "uint64": (0, 18446744073709551615),
+}
+
+_SCALAR_FLOAT_TYPES: frozenset[str] = frozenset({
+    "fp16",
+    "float16",
+    "fp32",
+    "float32",
+    "fp64",
+    "float64",
+    "bf16",
+    "bfloat16",
+})
+
+_SCALAR_CTYPE_MAP: dict[str, type[ctypes._SimpleCData[Any]]] = {
+    "fp16": ctypes.c_float,
+    "float16": ctypes.c_float,
+    "fp32": ctypes.c_float,
+    "float32": ctypes.c_float,
+    "fp64": ctypes.c_double,
+    "float64": ctypes.c_double,
+    "bf16": ctypes.c_float,
+    "bfloat16": ctypes.c_float,
+    "int8": ctypes.c_int8,
+    "int16": ctypes.c_int16,
+    "int32": ctypes.c_int32,
+    "int64": ctypes.c_int64,
+    "index": ctypes.c_int64,
+    "uint8": ctypes.c_uint8,
+    "uint16": ctypes.c_uint16,
+    "uint32": ctypes.c_uint32,
+    "uint64": ctypes.c_uint64,
+    "bool": ctypes.c_bool,
+}
+
+
+def _is_pure_out_param(idx: int, info: Any, output_indices: set[int]) -> bool:
+    direction = str(getattr(info, "direction", ""))
+    if direction.endswith("InOut") or direction == "InOut":
+        return False
+    if direction.endswith("Out") or direction == "Out":
+        return True
+    return idx in output_indices
 
 
 def _resolve_runtime_name(runtime_kind: str) -> str:
@@ -173,11 +227,16 @@ class PyPTOBackend:
                 self._worker = worker_factory(self._target, self._runtime_name)
             except Exception as exc:
                 self._closed = True
+                self._cleanup_owned_compile_root()
                 raise BackendError(f"Failed to initialize worker: {exc}") from exc
         else:
             self._worker = self._init_chip_worker()
 
         self._refresh_dlopen_counts()
+
+    def _cleanup_owned_compile_root(self) -> None:
+        if self._owns_compile_root and self._compile_root.exists():
+            shutil.rmtree(self._compile_root, ignore_errors=True)
 
     def _make_run_config(self, *, save_kernels_dir: str | None = None) -> Any:
         from pypto.backend import BackendType
@@ -215,6 +274,7 @@ class PyPTOBackend:
             )
         except Exception as exc:
             self._closed = True
+            self._cleanup_owned_compile_root()
             raise BackendError(f"Failed to initialize PyPTO ChipWorker: {exc}") from exc
 
     def _refresh_dlopen_counts(self) -> None:
@@ -586,6 +646,74 @@ class PyPTOBackend:
                     f"Parameter {info.name!r} expects dtype {exp_torch}, got {act_torch}"
                 )
 
+    def _validate_scalar_arg(self, info: Any, arg: Any) -> Any:
+        if isinstance(arg, (torch.Tensor, np.ndarray)):
+            raise UnsupportedShapeError(
+                f"Parameter {info.name!r} is scalar, got {type(arg).__name__}"
+            )
+        raw_dtype = getattr(info, "dtype", None)
+        if raw_dtype is None:
+            return arg
+        dtype_key = str(raw_dtype).strip().lower()
+        expected_ctype = _SCALAR_CTYPE_MAP.get(dtype_key)
+        if expected_ctype is None:
+            raise UnsupportedShapeError(
+                f"Unsupported scalar dtype {raw_dtype!r} for parameter {info.name!r}"
+            )
+        if isinstance(arg, ctypes._SimpleCData):
+            if not isinstance(arg, expected_ctype):
+                raise UnsupportedShapeError(
+                    f"Parameter {info.name!r} expects {expected_ctype.__name__} "
+                    f"for scalar dtype {dtype_key}, got {type(arg).__name__}"
+                )
+            if dtype_key in _SCALAR_FLOAT_TYPES and not math.isfinite(float(arg.value)):
+                raise UnsupportedShapeError(
+                    f"Parameter {info.name!r} requires finite float scalar, got {arg.value!r}"
+                )
+            return arg
+        if dtype_key == "bool":
+            if not isinstance(arg, (bool, np.bool_)):
+                raise UnsupportedShapeError(
+                    f"Parameter {info.name!r} expects bool scalar, got {type(arg).__name__}"
+                )
+            return bool(arg)
+        if dtype_key in _SCALAR_INT_BOUNDS:
+            if isinstance(arg, (bool, np.bool_)) or not isinstance(arg, (int, np.integer)):
+                raise UnsupportedShapeError(
+                    f"Parameter {info.name!r} expects integer scalar ({dtype_key}), "
+                    f"got {type(arg).__name__}"
+                )
+            val = int(arg)
+            lo, hi = _SCALAR_INT_BOUNDS[dtype_key]
+            if val < lo or val > hi:
+                raise UnsupportedShapeError(
+                    f"Parameter {info.name!r} scalar value {val} out of range [{lo}, {hi}] "
+                    f"for {dtype_key}"
+                )
+            return val
+        if isinstance(arg, (bool, np.bool_)) or not isinstance(
+            arg, (int, float, np.integer, np.floating)
+        ):
+            raise UnsupportedShapeError(
+                f"Parameter {info.name!r} expects float scalar ({dtype_key}), "
+                f"got {type(arg).__name__}"
+            )
+        try:
+            fval = float(arg)
+        except OverflowError as exc:
+            raise UnsupportedShapeError(
+                f"Parameter {info.name!r} float scalar overflow: {arg!r}"
+            ) from exc
+        if not math.isfinite(fval):
+            raise UnsupportedShapeError(
+                f"Parameter {info.name!r} requires finite float scalar, got {arg!r}"
+            )
+        if expected_ctype is ctypes.c_float and not math.isfinite(float(ctypes.c_float(fval).value)):
+            raise UnsupportedShapeError(
+                f"Parameter {info.name!r} scalar value {arg!r} overflows {dtype_key}"
+            )
+        return fval if isinstance(arg, np.floating) else arg
+
     def run(
         self,
         program: CompiledProgramHandle,
@@ -593,25 +721,52 @@ class PyPTOBackend:
         outputs: Sequence[BufferHandle | HostArray] | None = None,
     ) -> ExecutionResult:
         rec = self._require_program(program)
-        combined = list(inputs) + (list(outputs) if outputs is not None else [])
         param_infos = rec.param_infos
         output_indices = set(rec.output_indices)
 
         return_style = False
-        expected_infos: list[Any] = list(param_infos)
+        combined: list[Any]
+        expected_infos: list[Any]
         if param_infos:
             n_params = len(param_infos)
-            n_inputs = n_params - len(output_indices)
-            if outputs is None and output_indices and len(combined) == n_inputs:
-                return_style = True
-                expected_infos = [
-                    info for idx, info in enumerate(param_infos) if idx not in output_indices
-                ]
-            elif len(combined) != n_params:
-                raise UnsupportedShapeError(
-                    f"Program {rec.handle.program_id!r} expects {n_params} arguments "
-                    f"(or {n_inputs} inputs for return style), got {len(combined)}"
-                )
+            if outputs is not None:
+                out_positions: list[int] = []
+                in_positions: list[int] = []
+                for idx, p_info in enumerate(param_infos):
+                    if _is_pure_out_param(idx, p_info, output_indices):
+                        out_positions.append(idx)
+                    else:
+                        in_positions.append(idx)
+                if len(inputs) != len(in_positions) or len(outputs) != len(out_positions):
+                    raise UnsupportedShapeError(
+                        f"Program {rec.handle.program_id!r} expects {len(in_positions)} inputs "
+                        f"and {len(out_positions)} outputs, got {len(inputs)} inputs and "
+                        f"{len(outputs)} outputs"
+                    )
+                combined = [None] * n_params
+                for pos, val in zip(in_positions, inputs, strict=True):
+                    combined[pos] = val
+                for pos, val in zip(out_positions, outputs, strict=True):
+                    combined[pos] = val
+                expected_infos = list(param_infos)
+            else:
+                n_inputs = n_params - len(output_indices)
+                combined = list(inputs)
+                if output_indices and len(combined) == n_inputs:
+                    return_style = True
+                    expected_infos = [
+                        info for idx, info in enumerate(param_infos) if idx not in output_indices
+                    ]
+                elif len(combined) == n_params:
+                    expected_infos = list(param_infos)
+                else:
+                    raise UnsupportedShapeError(
+                        f"Program {rec.handle.program_id!r} expects {n_params} arguments "
+                        f"(or {n_inputs} inputs for return style), got {len(combined)}"
+                    )
+        else:
+            combined = list(inputs) + (list(outputs) if outputs is not None else [])
+            expected_infos = []
 
         dispatched_args: list[Any] = []
         resident_dts: list[Any] = []
@@ -641,28 +796,43 @@ class PyPTOBackend:
                 dispatched_args.append(buf_rec.device_tensor)
                 resident_dts.append(buf_rec.device_tensor)
             elif info is not None and getattr(info, "shape", None) is None:
-                if isinstance(arg, (torch.Tensor, np.ndarray)):
-                    raise UnsupportedShapeError(
-                        f"Parameter {info.name!r} is scalar, got {type(arg).__name__}"
-                    )
-                dispatched_args.append(arg)
+                dispatched_args.append(self._validate_scalar_arg(info, arg))
             else:
                 exp_shape: tuple[int, ...] | None = None
                 exp_dtype: str | None = None
+                raw_shape = getattr(info, "shape", None) if info is not None else None
                 if info is not None:
-                    raw_shape = getattr(info, "shape", None)
                     if raw_shape is not None and all(d >= 0 for d in raw_shape):
                         exp_shape = tuple(raw_shape)
                     raw_dtype = getattr(info, "dtype", None)
                     if raw_dtype is not None:
                         exp_dtype = normalize_dtype_name(str(raw_dtype))
+                if (
+                    info is not None
+                    and raw_shape is not None
+                    and exp_shape is None
+                    and isinstance(arg, (torch.Tensor, np.ndarray))
+                ):
+                    arg_shape = tuple(arg.shape)
+                    if len(raw_shape) != len(arg_shape):
+                        raise UnsupportedShapeError(
+                            f"Parameter {info.name!r} expects rank {len(raw_shape)} "
+                            f"(shape {tuple(raw_shape)}), got {arg_shape}"
+                        )
+                    for exp_d, act_d in zip(raw_shape, arg_shape, strict=True):
+                        if exp_d >= 0 and exp_d != act_d:
+                            raise UnsupportedShapeError(
+                                f"Parameter {info.name!r} expects shape {tuple(raw_shape)}, "
+                                f"got {arg_shape}"
+                            )
                 direction = str(getattr(info, "direction", "")) if info is not None else ""
                 name = str(getattr(info, "name", f"arg_{idx}")) if info is not None else f"arg_{idx}"
                 is_inout = direction.endswith("InOut") or direction == "InOut"
-                is_out = direction.endswith("Out") or direction == "Out" or (
-                    info is None and outputs is not None and idx >= len(inputs)
+                is_out = (
+                    (not is_inout and (direction.endswith("Out") or direction == "Out"))
+                    or (info is None and outputs is not None and idx >= len(inputs))
                 )
-                is_output_slot = is_inout or is_out or (outputs is not None and idx >= len(inputs))
+                is_output_slot = is_inout or is_out
                 if is_output_slot:
                     if isinstance(arg, np.ndarray):
                         if not arg.flags.writeable:
@@ -825,8 +995,7 @@ class PyPTOBackend:
                 self._worker.close()
         finally:
             self._closed = True
-            if self._owns_compile_root and self._compile_root.exists():
-                shutil.rmtree(self._compile_root, ignore_errors=True)
+            self._cleanup_owned_compile_root()
 
 
 __all__ = ["PyPTOBackend"]
