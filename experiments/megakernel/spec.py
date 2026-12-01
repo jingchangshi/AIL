@@ -12,6 +12,7 @@ independent CPU oracle.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import math
 
 import torch
 
@@ -70,8 +71,12 @@ class MK1ProblemSpec:
                 raise ValueError(
                     f"{tile_name}={tile_val} must be a multiple of A5 fractal alignment (16)"
                 )
-        if self.input_scale <= 0.0:
-            raise ValueError(f"input_scale must be > 0, got {self.input_scale!r}")
+        if (
+            isinstance(self.input_scale, bool)
+            or not math.isfinite(self.input_scale)
+            or self.input_scale <= 0.0
+        ):
+            raise ValueError(f"input_scale must be finite and > 0, got {self.input_scale!r}")
 
     @property
     def num_m_tiles(self) -> int:

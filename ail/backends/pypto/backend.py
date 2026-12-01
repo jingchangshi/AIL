@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 import math
@@ -67,6 +68,33 @@ def _resolve_runtime_name(runtime_kind: str) -> str:
 def _is_raw_device_tensor(arg: object) -> bool:
     cls = type(arg)
     return cls.__name__ == "DeviceTensor" and "pypto.runtime" in cls.__module__
+
+
+def _read_compiled_runtime_name(compiled: object, compile_dir: str, fallback: str) -> str:
+    """Read runtime_name from generated kernel_config.py without triggering assembly."""
+    kernel_config_path = Path(compile_dir) / "kernel_config.py"
+    if kernel_config_path.is_file():
+        try:
+            tree = ast.parse(
+                kernel_config_path.read_text(encoding="utf-8"),
+                filename=str(kernel_config_path),
+            )
+            for node in tree.body:
+                if isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name) and target.id == "RUNTIME_CONFIG":
+                            val = ast.literal_eval(node.value)
+                            if isinstance(val, dict):
+                                rt = val.get("runtime")
+                                if isinstance(rt, str) and rt.strip():
+                                    return rt.strip()
+        except (OSError, SyntaxError, ValueError):
+            pass
+    if not isinstance(getattr(type(compiled), "runtime_name", None), property):
+        rt_attr = getattr(compiled, "runtime_name", None)
+        if isinstance(rt_attr, str) and rt_attr.strip():
+            return rt_attr.strip()
+    return fallback
 
 
 def _has_overlapping_strides(shape: tuple[int, ...], strides: tuple[int, ...]) -> bool:
@@ -337,7 +365,7 @@ class PyPTOBackend:
 
             compile_dir = str(getattr(compiled, "output_dir", out_dir))
             platform = str(getattr(compiled, "platform", "a5"))
-            runtime_name = str(getattr(compiled, "runtime_name", self._runtime_name))
+            runtime_name = _read_compiled_runtime_name(compiled, compile_dir, self._runtime_name)
             if eager_assemble and hasattr(compiled, "chip_callable"):
                 _ = compiled.chip_callable
 

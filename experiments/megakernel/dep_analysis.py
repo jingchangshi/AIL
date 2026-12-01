@@ -387,7 +387,7 @@ def compute_effective_wait_edges(
                 if acc.direction in ("Input", "InOut"):
                     # Lookup overlapping producers in TensorMap (RAW & WAW for InOut)
                     for prod_id, prod_reg in tensormap_entries:
-                        if check_tensor_region_overlap(acc.region, prod_reg) != "NO_OVERLAP":
+                        if check_tensor_region_overlap(prod_reg, acc.region) != "NO_OVERLAP":
                             deps.add(prod_id)
                 if acc.direction in ("OutputExisting", "InOut"):
                     # Note: TensorMap inserts/replaces writer; does NOT check prior pure readers (no WAR).
@@ -395,7 +395,7 @@ def compute_effective_wait_edges(
                         tensormap_entries = [
                             (pid, preg)
                             for pid, preg in tensormap_entries
-                            if check_tensor_region_overlap(acc.region, preg) != "COVERED"
+                            if check_tensor_region_overlap(preg, acc.region) != "COVERED"
                         ]
                     tensormap_entries.append((task.task_id, acc.region))
         wait_map[task.task_id] = deps
