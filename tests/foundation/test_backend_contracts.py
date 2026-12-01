@@ -700,6 +700,7 @@ def test_compile_percounter_and_host_build_graph_real_pass_context(tmp_path: Pat
                 ProgramSpec(f"add_{rk}", "vec_add_kernel", "fp32", (16, 16)),
                 kernel,
                 sample,
+                eager_assemble=False,
             )
             assert prog.execution_path == expected_path
         finally:

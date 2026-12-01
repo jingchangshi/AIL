@@ -26,11 +26,14 @@ import torch
 
 from experiments.megakernel.dep_analysis import (
     ForwardProgressSpec,
+    TaskNode,
+    TensorAccess,
     TensorRegion,
     analyze_all_variants,
     analyze_intra_kernel_reduction,
     build_mk1_dag,
     check_tensor_region_overlap,
+    compute_effective_wait_edges,
     verify_dag_synchronization,
 )
 from experiments.megakernel.mk0_inspect import (
@@ -89,6 +92,9 @@ def test_spec_golden_oracle_determinism_and_tiles() -> None:
         MK1ProblemSpec(m=250)
     with pytest.raises(ValueError, match="fractal"):
         MK1ProblemSpec(m=240, tile_m=24)
+    for bad_scale in (0.0, -0.25, float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="input_scale"):
+            MK1ProblemSpec(input_scale=bad_scale)  # type: ignore[arg-type]
 
 
 @pytest.mark.cpu
@@ -210,6 +216,71 @@ def test_dep_analysis_raw_war_waw_and_completeness() -> None:
     ok_tmr, issues_tmr = tmr_deadlock.evaluate()
     assert ok_tmr is False
     assert "FANOUT_SCOPE_BIT" in issues_tmr[0]
+
+
+@pytest.mark.cpu
+@pytest.mark.probe
+def test_dep_analysis_asymmetric_inout_covered_retirement() -> None:
+    """InOut retires prior TensorMap entry iff InOut region covers entry (Simpler tensormap.h)."""
+    full_reg = TensorRegion.row_major_view("Z", (256, 256), (0, 0), (256, 256), dtype_bytes=4)
+    sub_reg = TensorRegion.row_major_view("Z", (256, 256), (0, 0), (64, 64), dtype_bytes=4)
+    other_sub = TensorRegion.row_major_view("Z", (256, 256), (64, 64), (64, 64), dtype_bytes=4)
+
+    # 1. Sub-tile InOut must NOT retire a full-tensor producer entry
+    tasks_sub_inout = [
+        TaskNode(
+            task_id="t_full_prod",
+            stage="gemm",
+            tile_idx=None,
+            scope_mode="AUTO",
+            accesses=(TensorAccess(full_reg, "OutputExisting"),),
+        ),
+        TaskNode(
+            task_id="t_sub_inout",
+            stage="silu",
+            tile_idx=(0, 0),
+            scope_mode="AUTO",
+            accesses=(TensorAccess(sub_reg, "InOut"),),
+        ),
+        TaskNode(
+            task_id="t_other_read",
+            stage="mul",
+            tile_idx=(1, 1),
+            scope_mode="AUTO",
+            accesses=(TensorAccess(other_sub, "Input"),),
+        ),
+    ]
+    waits_sub = compute_effective_wait_edges(tasks_sub_inout)
+    assert waits_sub["t_sub_inout"] == {"t_full_prod"}
+    assert waits_sub["t_other_read"] == {"t_full_prod"}
+
+    # 2. Full-tensor InOut DOES retire a prior sub-tile producer entry
+    tasks_full_inout = [
+        TaskNode(
+            task_id="t_sub_prod",
+            stage="gemm",
+            tile_idx=(0, 0),
+            scope_mode="AUTO",
+            accesses=(TensorAccess(sub_reg, "OutputExisting"),),
+        ),
+        TaskNode(
+            task_id="t_full_inout",
+            stage="silu",
+            tile_idx=None,
+            scope_mode="AUTO",
+            accesses=(TensorAccess(full_reg, "InOut"),),
+        ),
+        TaskNode(
+            task_id="t_sub_read",
+            stage="mul",
+            tile_idx=(0, 0),
+            scope_mode="AUTO",
+            accesses=(TensorAccess(sub_reg, "Input"),),
+        ),
+    ]
+    waits_full = compute_effective_wait_edges(tasks_full_inout)
+    assert waits_full["t_full_inout"] == {"t_sub_prod"}
+    assert waits_full["t_sub_read"] == {"t_full_inout"}
 
 
 @pytest.mark.cpu

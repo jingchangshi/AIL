@@ -270,6 +270,8 @@ def test_t2_r1_05_add_malformed_callable_raises_compilation_error(
             not_a_pypto_kernel,
             (a, b, out_sample),
         )
+    assert backend1.stats().get("poisoned", False) is False
+    backend1.close()
 
     backend2 = make_pypto_backend()
     kernel = build_pypto_add_kernel(64, 64, "fp32")

@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
 
 import pytest
 import torch
@@ -18,10 +24,12 @@ from ail.contracts import (
     ProgramSpec,
 )
 from tests.e2e.conftest import (
+    REPO_ROOT,
     assert_close_to_oracle,
     build_pypto_add_kernel,
     build_pypto_composite_kernel,
     build_pypto_state_accum_kernel,
+    build_sanitized_subprocess_env,
     cpu_add_oracle,
     cpu_composite_cube_vector_oracle,
     extract_primary_output,
@@ -54,6 +62,41 @@ def _trigger_controlled_device_failure(backend: DeviceBackend) -> None:
     # Trigger out-of-bounds/runtime fault via invalid negative/huge runtime scalar or device fault
     with pytest.raises(BackendError):
         backend.run(prog, [a, 10**9])
+
+
+def _run_r4_subprocess(tmp_path: Path, script: str, *, name: str) -> dict[str, Any]:
+    """Run an opaque-box R4 fault-isolation step in a child process (Simpler TeardownProof)."""
+    visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip()
+    if not visible:
+        pytest.skip("ASCEND_RT_VISIBLE_DEVICES is empty; NPU execution skipped.")
+
+    ev_dir = tmp_path / f"ev_{name}"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    env = build_sanitized_subprocess_env(
+        ev_dir,
+        visible_devices=visible,
+        extra_env={
+            "SIMPLER_SCHEDULER_TIMEOUT_MS": "2000",
+            "SIMPLER_OP_EXECUTE_TIMEOUT_US": "3000000",
+            "SIMPLER_STREAM_SYNC_TIMEOUT_MS": "6000",
+        },
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"R4 child subprocess {name!r} failed (rc={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    lines = [line for line in proc.stdout.strip().splitlines() if line.strip()]
+    assert lines, f"R4 child subprocess {name!r} produced no JSON output"
+    return dict(json.loads(lines[-1]))
 
 
 # ---------------------------------------------------------------------------
@@ -376,56 +419,78 @@ def test_t2_r4_04_foreign_backend_handle_rejected(
     make_pypto_backend: Callable[..., DeviceBackend],
 ) -> None:
     """T2-R4-04: Handle allocated by backend1 is rejected by backend2 with InvalidBufferHandleError."""
-    b1 = make_pypto_backend()
-    b2 = make_pypto_backend()
-
     x = make_seeded_tensor((64, 64), torch.float32, seed=454)
     out_sample = torch.zeros((64, 64), dtype=torch.float32)
+
+    b1 = make_pypto_backend()
     h_b1 = b1.alloc_buffer(BufferSpec((64, 64), "fp32", "weight"), init_data=x)
+    assert h_b1.is_valid is True
+    b1.close()
+
+    b2 = make_pypto_backend()
     prog2 = b2.compile(
         ProgramSpec("e2e-r4-foreign", "vec_add", "fp32", (64, 64)),
         build_pypto_add_kernel(64, 64, "fp32"),
         (x, x, out_sample),
     )
-
-    with pytest.raises(InvalidBufferHandleError):
-        b2.run(prog2, [x, h_b1])
-    with pytest.raises(InvalidBufferHandleError):
-        b2.copy_d2h(h_b1)
-    with pytest.raises(InvalidBufferHandleError):
-        b2.free_buffer(h_b1)
-    assert h_b1.is_valid is True
+    h_b2 = b2.alloc_buffer(BufferSpec((64, 64), "fp32", "weight"), init_data=x)
+    try:
+        with pytest.raises(InvalidBufferHandleError, match="Foreign"):
+            b2.run(prog2, [x, h_b1])
+        with pytest.raises(InvalidBufferHandleError, match="Foreign"):
+            b2.copy_d2h(h_b1)
+        with pytest.raises(InvalidBufferHandleError, match="Foreign"):
+            b2.free_buffer(h_b1)
+        assert h_b2.is_valid is True
+        assert torch.equal(torch.as_tensor(b2.copy_d2h(h_b2)), x)
+    finally:
+        b2.free_buffer(h_b2)
 
 
 @pytest.mark.e2e
 @pytest.mark.npu
-def test_t2_r4_05_post_failure_device_poisoned_error_and_close(
-    make_pypto_backend: Callable[..., DeviceBackend],
-) -> None:
+def test_t2_r4_05_post_failure_device_poisoned_error_and_close(tmp_path: Path) -> None:
     """T2-R4-05: Device failure poisons backend; subsequent calls raise DevicePoisonedError."""
-    backend = make_pypto_backend()
-    x = make_seeded_tensor((64, 64), torch.float32, seed=455)
-    out_sample = torch.zeros((64, 64), dtype=torch.float32)
+    script = """
+import json
+import torch
+from ail.contracts import BackendTarget, BufferSpec, DevicePoisonedError, ProgramSpec
+from tests.e2e.conftest import build_pypto_add_kernel, make_seeded_tensor, resolve_pypto_backend
+from tests.e2e.test_r4_residency_and_lifecycle import _trigger_controlled_device_failure
 
-    healthy_prog = backend.compile(
-        ProgramSpec("e2e-r4-healthy-before-poison", "vec_add", "fp32", (64, 64)),
-        build_pypto_add_kernel(64, 64, "fp32"),
-        (x, x, out_sample),
-    )
-    buf = backend.alloc_buffer(BufferSpec((64, 64), "fp32", "state"), init_data=x)
+backend = resolve_pypto_backend(BackendTarget("ascend950", "onboard", "simpler", 0))
+x = make_seeded_tensor((64, 64), torch.float32, seed=455)
+out_sample = torch.zeros((64, 64), dtype=torch.float32)
 
-    _trigger_controlled_device_failure(backend)
-    assert backend.stats().get("poisoned") is True
+healthy_prog = backend.compile(
+    ProgramSpec("e2e-r4-healthy-before-poison", "vec_add", "fp32", (64, 64)),
+    build_pypto_add_kernel(64, 64, "fp32"),
+    (x, x, out_sample),
+)
+buf = backend.alloc_buffer(BufferSpec((64, 64), "fp32", "state"), init_data=x)
 
-    with pytest.raises(DevicePoisonedError):
-        backend.run(healthy_prog, [x, buf])
-    with pytest.raises(DevicePoisonedError):
-        backend.alloc_buffer(BufferSpec((64, 64), "fp32", "io"))
-    with pytest.raises(DevicePoisonedError):
-        backend.copy_h2d(buf, x)
-    with pytest.raises(DevicePoisonedError):
-        backend.reset_buffer(buf, 0.0)
-    backend.close()
+_trigger_controlled_device_failure(backend)
+assert backend.stats().get("poisoned") is True
+
+for op in (
+    lambda: backend.run(healthy_prog, [x, buf]),
+    lambda: backend.alloc_buffer(BufferSpec((64, 64), "fp32", "io")),
+    lambda: backend.copy_h2d(buf, x),
+    lambda: backend.reset_buffer(buf, 0.0),
+):
+    try:
+        op()
+    except DevicePoisonedError:
+        pass
+    else:
+        raise AssertionError("Expected DevicePoisonedError")
+
+backend.close()
+print(json.dumps({"poisoned": True, "closed_cleanly": True}))
+"""
+    res = _run_r4_subprocess(tmp_path, script, name="t2_r4_05")
+    assert res["poisoned"] is True
+    assert res["closed_cleanly"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -488,13 +553,18 @@ def test_t3_r3_x_r4_composite_cube_vector_two_slot_residency(
 @pytest.mark.e2e
 @pytest.mark.npu
 def test_t3_r4_x_t0_invalid_handle_and_poisoned_inherit_ail_error(
+    tmp_path: Path,
     make_pypto_backend: Callable[..., DeviceBackend],
 ) -> None:
     """T3 (R4 x T0): All R4 handle/poison exceptions satisfy BackendError -> AILError contract."""
-    b1 = make_pypto_backend()
-    b2 = make_pypto_backend()
-
     x = make_seeded_tensor((64, 64), torch.float32, seed=470)
+
+    b2 = make_pypto_backend()
+    h2 = b2.alloc_buffer(BufferSpec((64, 64), "fp32", "state"), init_data=x)
+    assert h2.is_valid is True
+    b2.close()
+
+    b1 = make_pypto_backend()
     h1 = b1.alloc_buffer(BufferSpec((64, 64), "fp32", "state"), init_data=x)
     b1.free_buffer(h1)
 
@@ -503,16 +573,33 @@ def test_t3_r4_x_t0_invalid_handle_and_poisoned_inherit_ail_error(
     assert isinstance(exc_freed.value, BackendError)
     assert isinstance(exc_freed.value, AILError)
 
-    h2 = b2.alloc_buffer(BufferSpec((64, 64), "fp32", "state"), init_data=x)
-    with pytest.raises(InvalidBufferHandleError) as exc_foreign:
+    with pytest.raises(InvalidBufferHandleError, match="Foreign") as exc_foreign:
         b1.copy_d2h(h2)
+    assert isinstance(exc_foreign.value, BackendError)
     assert isinstance(exc_foreign.value, AILError)
+    b1.close()
 
-    _trigger_controlled_device_failure(b1)
-    with pytest.raises(DevicePoisonedError) as exc_poison:
-        b1.alloc_buffer(BufferSpec((64, 64), "fp32", "io"))
-    assert isinstance(exc_poison.value, BackendError)
-    assert isinstance(exc_poison.value, AILError)
+    script = """
+import json
+from ail.contracts import AILError, BackendError, BackendTarget, BufferSpec, DevicePoisonedError
+from tests.e2e.conftest import resolve_pypto_backend
+from tests.e2e.test_r4_residency_and_lifecycle import _trigger_controlled_device_failure
+
+b1 = resolve_pypto_backend(BackendTarget("ascend950", "onboard", "simpler", 0))
+_trigger_controlled_device_failure(b1)
+try:
+    b1.alloc_buffer(BufferSpec((64, 64), "fp32", "io"))
+except DevicePoisonedError as exc:
+    assert isinstance(exc, BackendError)
+    assert isinstance(exc, AILError)
+else:
+    raise AssertionError("Expected DevicePoisonedError")
+b1.close()
+print(json.dumps({"poison_inherits_ail": True, "closed_cleanly": True}))
+"""
+    res = _run_r4_subprocess(tmp_path, script, name="t3_r4_x_t0")
+    assert res["poison_inherits_ail"] is True
+    assert res["closed_cleanly"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -589,32 +676,60 @@ def test_t4_s3_multi_slot_concurrent_session_isolation_and_reset(
 @pytest.mark.e2e
 @pytest.mark.npu
 def test_t4_s4_device_failure_poisoning_handle_safety_and_recovery(
+    tmp_path: Path,
     make_pypto_backend: Callable[..., DeviceBackend],
 ) -> None:
     """T4-S4: Healthy step -> freed/ABA safety -> device failure -> poisoned -> close -> fresh recovery."""
-    b_bad = make_pypto_backend()
+    script = """
+import json
+import torch
+from ail.contracts import BackendTarget, BufferSpec, DevicePoisonedError, InvalidBufferHandleError, ProgramSpec
+from tests.e2e.conftest import assert_close_to_oracle, build_pypto_add_kernel, make_seeded_tensor, resolve_pypto_backend
+from tests.e2e.test_r4_residency_and_lifecycle import _trigger_controlled_device_failure
+
+b_bad = resolve_pypto_backend(BackendTarget("ascend950", "onboard", "simpler", 0))
+x = make_seeded_tensor((64, 64), torch.float32, seed=490)
+y = make_seeded_tensor((64, 64), torch.float32, seed=491)
+out_sample = torch.zeros((64, 64), dtype=torch.float32)
+
+prog = b_bad.compile(
+    ProgramSpec("e2e-s4-add", "vec_add", "fp32", (64, 64)),
+    build_pypto_add_kernel(64, 64, "fp32"),
+    (x, y, out_sample),
+)
+h1 = b_bad.alloc_buffer(BufferSpec((64, 64), "fp32", "weight"), init_data=x)
+b_bad.free_buffer(h1)
+h2 = b_bad.alloc_buffer(BufferSpec((64, 64), "fp32", "weight"), init_data=y)
+
+try:
+    b_bad.run(prog, [x, h1])
+except InvalidBufferHandleError:
+    pass
+else:
+    raise AssertionError("Expected InvalidBufferHandleError for freed handle h1")
+
+assert_close_to_oracle(b_bad.copy_d2h(h2), y, rtol=1e-5, atol=1e-5)
+
+_trigger_controlled_device_failure(b_bad)
+assert b_bad.stats().get("poisoned") is True
+try:
+    b_bad.run(prog, [x, h2])
+except DevicePoisonedError:
+    pass
+else:
+    raise AssertionError("Expected DevicePoisonedError after device failure")
+
+b_bad.close()
+print(json.dumps({"aba_ok": True, "poisoned": True, "closed_cleanly": True}))
+"""
+    res_child = _run_r4_subprocess(tmp_path, script, name="t4_s4")
+    assert res_child["aba_ok"] is True
+    assert res_child["poisoned"] is True
+    assert res_child["closed_cleanly"] is True
+
     x = make_seeded_tensor((64, 64), torch.float32, seed=490)
     y = make_seeded_tensor((64, 64), torch.float32, seed=491)
     out_sample = torch.zeros((64, 64), dtype=torch.float32)
-
-    prog = b_bad.compile(
-        ProgramSpec("e2e-s4-add", "vec_add", "fp32", (64, 64)),
-        build_pypto_add_kernel(64, 64, "fp32"),
-        (x, y, out_sample),
-    )
-    h1 = b_bad.alloc_buffer(BufferSpec((64, 64), "fp32", "weight"), init_data=x)
-    b_bad.free_buffer(h1)
-    h2 = b_bad.alloc_buffer(BufferSpec((64, 64), "fp32", "weight"), init_data=y)
-
-    with pytest.raises(InvalidBufferHandleError):
-        b_bad.run(prog, [x, h1])
-    assert_close_to_oracle(b_bad.copy_d2h(h2), y, rtol=1e-5, atol=1e-5)
-
-    _trigger_controlled_device_failure(b_bad)
-    assert b_bad.stats().get("poisoned") is True
-    with pytest.raises(DevicePoisonedError):
-        b_bad.run(prog, [x, h2])
-    b_bad.close()
 
     b_fresh = make_pypto_backend()
     prog_fresh = b_fresh.compile(
