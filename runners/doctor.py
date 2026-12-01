@@ -186,14 +186,25 @@ def _read_cgroup_memory_limit_gib() -> float | None:
     return None
 
 
-def _check_cann_toolchain(cfg: RuntimeConfig) -> CheckResult:
+def _check_cann_toolchain(cfg: RuntimeConfig, *, strict_npu: bool = False) -> CheckResult:
     ascend_home = os.environ.get("ASCEND_HOME_PATH")
     issues: list[str] = []
     warnings: list[str] = []
     meta: dict[str, object] = {}
 
+    if cfg.cann_setup is not None and not Path(cfg.cann_setup).is_file():
+        msg = f"AIL_CANN_SETUP file does not exist: {cfg.cann_setup}"
+        if strict_npu:
+            issues.append(msg)
+        else:
+            warnings.append(msg)
+
     if not ascend_home:
-        warnings.append("ASCEND_HOME_PATH is not set (CANN set_env.sh not sourced)")
+        msg = "ASCEND_HOME_PATH is not set (CANN set_env.sh not sourced)"
+        if strict_npu:
+            issues.append(msg)
+        else:
+            warnings.append(msg)
     else:
         ascend_path = Path(ascend_home)
         meta["ascend_home_path"] = str(ascend_path)
@@ -214,11 +225,23 @@ def _check_cann_toolchain(cfg: RuntimeConfig) -> CheckResult:
     if rc == 0:
         meta["cmake_version"] = cmake_out.splitlines()[0]
     else:
-        warnings.append(f"cmake check failed ({cmake_path}): {cmake_out}")
+        msg = f"cmake check failed ({cmake_path}): {cmake_out}"
+        if strict_npu:
+            issues.append(msg)
+        else:
+            warnings.append(msg)
 
     ptoas_exe = _find_ptoas_exe(cfg.ptoas_root)
     if ptoas_exe is None:
-        warnings.append("PTOAS executable not found (set PTOAS_ROOT)")
+        msg = (
+            f"PTOAS executable not found under PTOAS_ROOT={cfg.ptoas_root}"
+            if cfg.ptoas_root is not None
+            else "PTOAS executable not found (set PTOAS_ROOT)"
+        )
+        if strict_npu:
+            issues.append(msg)
+        else:
+            warnings.append(msg)
     else:
         rc, ptoas_out = _run_cmd([str(ptoas_exe), "--version"])
         meta["ptoas_exe"] = str(ptoas_exe)
@@ -233,7 +256,7 @@ def _check_cann_toolchain(cfg: RuntimeConfig) -> CheckResult:
     if mem_gib is not None:
         meta["cgroup_memory_max_gib"] = mem_gib
 
-    if issues:
+    if issues or (strict_npu and warnings):
         status: CheckStatus = "FAIL"
         detail = "; ".join(issues + warnings)
     elif warnings:
@@ -251,31 +274,28 @@ def _check_hw_native_stack(cfg: RuntimeConfig, *, strict_npu: bool) -> CheckResu
     warnings: list[str] = []
     meta: dict[str, object] = {}
 
-    try:
-        pypto_mod = importlib.import_module("pypto")
-        pypto_file = getattr(pypto_mod, "__file__", None)
-        meta["pypto_file"] = pypto_file
-        if is_shadowed_by_cann(pypto_file, ascend_home):
-            issues.append(
-                f"pypto is shadowed by CANN site-packages ({pypto_file}); "
-                "re-prepend venv purelib to PYTHONPATH after sourcing set_env.sh"
-            )
-    except ImportError as exc:
-        msg = f"pypto import failed: {exc}"
-        if strict_npu:
-            issues.append(msg)
-        else:
-            warnings.append(msg)
-
-    try:
-        simpler_mod = importlib.import_module("simpler")
-        meta["simpler_file"] = getattr(simpler_mod, "__file__", None)
-    except ImportError as exc:
-        msg = f"simpler import failed: {exc}"
-        if strict_npu:
-            issues.append(msg)
-        else:
-            warnings.append(msg)
+    for mod_name in ("pypto", "simpler", "ptoas"):
+        try:
+            mod = importlib.import_module(mod_name)
+            mod_file = getattr(mod, "__file__", None)
+            if mod_file is None:
+                mod_path = getattr(mod, "__path__", None)
+                if mod_path:
+                    mod_file = next(iter(mod_path), None)
+            meta[f"{mod_name}_file"] = mod_file
+            if is_shadowed_by_cann(mod_file, ascend_home):
+                issues.append(
+                    f"{mod_name} is shadowed by CANN site-packages ({mod_file}); "
+                    "re-prepend venv purelib to PYTHONPATH after sourcing set_env.sh"
+                )
+        except OSError as exc:
+            issues.append(f"{mod_name} load failed (OSError): {exc}")
+        except ImportError as exc:
+            msg = f"{mod_name} import failed: {exc}"
+            if strict_npu:
+                issues.append(msg)
+            else:
+                warnings.append(msg)
 
     if cfg.deps_dir is not None and cfg.upstream_lock_path.is_file():
         with cfg.upstream_lock_path.open("rb") as handle:
@@ -310,7 +330,7 @@ def _check_hw_native_stack(cfg: RuntimeConfig, *, strict_npu: bool) -> CheckResu
         detail = "; ".join(warnings)
     else:
         status = "PASS"
-        detail = "hw-native-sys pypto & simpler resolved without CANN shadowing"
+        detail = "hw-native-sys pypto, simpler & ptoas resolved without CANN shadowing"
     return CheckResult(name="hw_native_stack", status=status, detail=detail, metadata=meta)
 
 
@@ -353,6 +373,9 @@ def _check_npu_and_dt(
     warnings: list[str] = []
 
     visible_raw = cfg.visible_devices
+    if cfg.logical_device_id < 0:
+        issues.append(f"logical_device_id must be >= 0, got {cfg.logical_device_id}")
+
     if not visible_raw:
         msg = "ASCEND_RT_VISIBLE_DEVICES is not set"
         if strict_npu:
@@ -361,13 +384,26 @@ def _check_npu_and_dt(
             warnings.append(msg)
     else:
         requested_ids = [item.strip() for item in visible_raw.split(",") if item.strip()]
-        by_id = {str(dev.npu_id): dev for dev in devices}
-        for req_id in requested_ids:
-            dev = by_id.get(req_id)
-            if dev is None:
-                issues.append(f"Visible device ID {req_id} not found in npu-smi info")
-            elif dev.health.upper() != "OK":
-                issues.append(f"Visible device ID {req_id} health is {dev.health!r} (expected OK)")
+        if not requested_ids:
+            issues.append(
+                f"ASCEND_RT_VISIBLE_DEVICES={visible_raw!r} parsed to zero device tokens"
+            )
+        else:
+            if cfg.logical_device_id >= len(requested_ids):
+                issues.append(
+                    f"logical_device_id={cfg.logical_device_id} out of range for "
+                    f"ASCEND_RT_VISIBLE_DEVICES={visible_raw!r} "
+                    f"(visible_count={len(requested_ids)})"
+                )
+            by_id = {str(dev.npu_id): dev for dev in devices}
+            for req_id in requested_ids:
+                dev = by_id.get(req_id)
+                if dev is None:
+                    issues.append(f"Visible device ID {req_id} not found in npu-smi info")
+                elif dev.health.upper() != "OK":
+                    issues.append(
+                        f"Visible device ID {req_id} health is {dev.health!r} (expected OK)"
+                    )
 
     unhealthy_others = [
         f"card {d.npu_id} ({d.health})" for d in devices if d.health.upper() != "OK"
@@ -472,17 +508,18 @@ def run_doctor(
     args = parser.parse_args(argv)
 
     cfg = load_runtime_config(args.config)
+    strict_npu = bool(args.strict_npu or os.environ.get("AIL_STRICT_NPU", "").strip() == "1")
     evidence_dir = Path(args.evidence_dir) if args.evidence_dir else cfg.evidence_dir
 
     results: list[CheckResult] = []
     if not args.dt_only:
         results.append(_check_python_isolation(cfg))
-        results.append(_check_cann_toolchain(cfg))
-        results.append(_check_hw_native_stack(cfg, strict_npu=args.strict_npu))
+        results.append(_check_cann_toolchain(cfg, strict_npu=strict_npu))
+        results.append(_check_hw_native_stack(cfg, strict_npu=strict_npu))
 
     npu_check, dt_eval, smi_out = _check_npu_and_dt(
         cfg,
-        strict_npu=args.strict_npu,
+        strict_npu=strict_npu,
         npu_smi_output=npu_smi_output,
     )
     results.append(npu_check)

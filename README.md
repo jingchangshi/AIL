@@ -35,13 +35,17 @@ export PTOAS_ROOT="$AIL_VENV_DIR"
 
 # Source CANN and re-prepend venv purelib so CANN pypto (0.3.0) does not shadow hw-native-sys/pypto
 source "$AIL_CANN_SETUP"
+export PATH="$AIL_VENV_DIR/bin:$PATH"
 export PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])'):${PYTHONPATH:-}"
 
+# Note: on CANN 9.3.0 (V100R001C13B066), simpler requires a 1-line compatibility patch
+# documented in upstream.lock (`namespace ccu = hcomm::ccu;` in
+# `$AIL_DEPS_DIR/pypto/runtime/src/a5/platform/onboard/host/ccu_domain_registration_hcomm.cpp:29`).
 CMAKE_BUILD_PARALLEL_LEVEL=8 \
 SKBUILD_CMAKE_DEFINE="PYPTO_DEBUG_INFO_LEVEL=1;PYPTO_EXTERNAL_BUILD_JOBS=2" \
-python -m pip install --no-build-isolation -e "$AIL_DEPS_DIR/pypto"
+python -m pip install --no-build-isolation --no-deps -e "$AIL_DEPS_DIR/pypto"
 
-python -m pip install --no-build-isolation \
+python -m pip install --no-build-isolation --no-deps \
   --config-settings="build.targets=build_package_a5" \
   -e "$AIL_DEPS_DIR/pypto/runtime"
 ```

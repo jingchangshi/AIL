@@ -66,8 +66,11 @@ def main(argv: list[str] | None = None) -> int:
         return run_doctor(doc_args)
 
     if args.command == "run-unit":
+        cfg = load_runtime_config()
+        unit_dir = cfg.repo_root / "tests" / "unit"
         completed = subprocess.run(
-            [sys.executable, "-m", "pytest", "tests/unit", "-m", "not npu and not e2e"],
+            [sys.executable, "-m", "pytest", str(unit_dir), "-m", "not npu and not e2e"],
+            cwd=str(cfg.repo_root),
             check=False,
         )
         return completed.returncode

@@ -18,7 +18,10 @@ define RUN_WITH_ENV
 		source "$(AIL_CANN_SETUP)"
 		set -u
 	fi
+	VENV_BIN="$$(dirname "$(AIL_PYTHON)")"
+	if [ "$$VENV_BIN" = "." ]; then VENV_BIN="$$(dirname "$$(command -v "$(AIL_PYTHON)")")"; fi
 	VENV_SITE="$$($(AIL_PYTHON) -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+	export PATH="$$VENV_BIN:$$PATH"
 	export PYTHONPATH="$(CURDIR):$$VENV_SITE$${PYTHONPATH:+:$$PYTHONPATH}"
 	export PYTHONNOUSERSITE=1
 	if [ -n "$(AIL_EVIDENCE_DIR)" ]; then export AIL_EVIDENCE_DIR="$(AIL_EVIDENCE_DIR)"; fi

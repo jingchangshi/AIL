@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import ast
 from dataclasses import FrozenInstanceError
+import importlib
 from pathlib import Path
 import re
+import subprocess
+import sys
+from types import SimpleNamespace
+
 import pytest
 
 from ail.contracts import (
@@ -25,8 +30,12 @@ from ail.contracts import (
     ProgramSpec,
     UnsupportedShapeError,
 )
+from runners import cli as runners_cli
 from runners.config import load_runtime_config
 from runners.doctor import (
+    _check_cann_toolchain,
+    _check_hw_native_stack,
+    _check_npu_and_dt,
     evaluate_dt_availability,
     is_shadowed_by_cann,
     parse_npu_inventory,
@@ -294,3 +303,225 @@ def test_p0_dt_evaluation_and_doctor_evidence(tmp_path: Path, monkeypatch: pytes
     dt_log = (tmp_path / "r0" / "dt_check.log").read_text(encoding="utf-8")
     assert "Case ID: P0-DT" in dt_log
     assert "NOT_RUN / BLOCKED" in dt_log
+
+
+@pytest.mark.cpu
+def test_contract_rejects_bool_for_integer_fields() -> None:
+    with pytest.raises(ValueError, match="device_id"):
+        BackendTarget("ascend950", "onboard", "simpler", True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="device_id"):
+        BackendTarget("ascend950", "onboard", "simpler", False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="shape_bucket"):
+        ProgramSpec("p1", "vec_add", "fp32", (True, 16))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="shape"):
+        BufferSpec((False, 16), "bf16", "io")  # type: ignore[arg-type]
+
+
+@pytest.mark.cpu
+def test_doctor_hw_stack_catches_oserror_and_all_cann_shadowing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = load_runtime_config(repo_root=REPO_ROOT, environ={})
+    cann_home = "/data/pri/9.3.0-weekly/cann-9.3.0"
+    monkeypatch.setenv("ASCEND_HOME_PATH", cann_home)
+
+    def raise_oserror(name: str) -> object:
+        if name == "pypto":
+            raise OSError("libprofapi.so: cannot open shared object file")
+        return SimpleNamespace(__file__=f"/opt/venv/{name}/__init__.py")
+
+    monkeypatch.setattr(importlib, "import_module", raise_oserror)
+    res_os = _check_hw_native_stack(cfg, strict_npu=False)
+    assert res_os.status == "FAIL"
+    assert "libprofapi.so" in res_os.detail
+
+    for shadowed_mod in ("pypto", "simpler", "ptoas"):
+        def fake_import(name: str, target: str = shadowed_mod) -> object:
+            if name == target:
+                return SimpleNamespace(
+                    __file__=f"{cann_home}/python/site-packages/{name}/__init__.py"
+                )
+            return SimpleNamespace(__file__=f"/opt/venv/{name}/__init__.py")
+
+        monkeypatch.setattr(importlib, "import_module", fake_import)
+        res = _check_hw_native_stack(cfg, strict_npu=True)
+        assert res.status == "FAIL"
+        assert f"{shadowed_mod} is shadowed by CANN site-packages" in res.detail
+
+
+@pytest.mark.cpu
+def test_doctor_strict_npu_cann_and_visible_devices(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ASCEND_HOME_PATH", raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("PYTHONNOUSERSITE", "1")
+    cfg = load_runtime_config(
+        repo_root=REPO_ROOT,
+        environ={"ASCEND_RT_VISIBLE_DEVICES": "0"},
+    )
+
+    warn_res = _check_cann_toolchain(cfg, strict_npu=False)
+    assert warn_res.status == "WARN"
+    fail_res = _check_cann_toolchain(cfg, strict_npu=True)
+    assert fail_res.status == "FAIL"
+    assert "ASCEND_HOME_PATH" in fail_res.detail
+    assert "PTOAS executable not found" in fail_res.detail
+
+    # Missing ASCEND_RT_VISIBLE_DEVICES tokens (e.g. ",") must FAIL
+    cfg_empty_tokens = load_runtime_config(
+        repo_root=REPO_ROOT,
+        environ={"ASCEND_RT_VISIBLE_DEVICES": ","},
+    )
+    res_empty, _, _ = _check_npu_and_dt(
+        cfg_empty_tokens,
+        strict_npu=True,
+        npu_smi_output=SAMPLE_NPU_SMI_PR_ONLY,
+    )
+    assert res_empty.status == "FAIL"
+    assert "zero device tokens" in res_empty.detail
+
+    # Out-of-range logical_device_id against visible device list must FAIL
+    cfg_oob = load_runtime_config(
+        repo_root=REPO_ROOT,
+        environ={"ASCEND_RT_VISIBLE_DEVICES": "0", "AIL_DEVICE_ID": "1"},
+    )
+    res_oob, _, _ = _check_npu_and_dt(
+        cfg_oob,
+        strict_npu=True,
+        npu_smi_output=SAMPLE_NPU_SMI_PR_ONLY,
+    )
+    assert res_oob.status == "FAIL"
+    assert "out of range" in res_oob.detail
+
+    # CLI with AIL_STRICT_NPU=1 and missing CANN/PTOAS must return nonzero
+    monkeypatch.setenv("AIL_STRICT_NPU", "1")
+    monkeypatch.delenv("PTOAS_ROOT", raising=False)
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("AIL_EVIDENCE_DIR", str(tmp_path))
+    rc = run_doctor(["--json"], npu_smi_output=SAMPLE_NPU_SMI_PR_ONLY)
+    assert rc == 1
+
+
+@pytest.mark.cpu
+def test_config_toml_ints_bounds_missing_file_and_cmake_redaction(
+    tmp_path: Path,
+) -> None:
+    local_cfg = tmp_path / "local.toml"
+    local_cfg.write_text(
+        "[local]\ndevice_id = 3\nbuild_jobs = 5\n",
+        encoding="utf-8",
+    )
+    cfg = load_runtime_config(
+        repo_root=REPO_ROOT,
+        environ={"AIL_CONFIG_FILE": str(local_cfg)},
+    )
+    assert cfg.logical_device_id == 3
+    assert cfg.build_jobs == 5
+
+    # Reject bool in TOML [local]
+    bool_cfg = tmp_path / "bool.toml"
+    bool_cfg.write_text("[local]\ndevice_id = true\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="bool"):
+        load_runtime_config(repo_root=REPO_ROOT, environ={"AIL_CONFIG_FILE": str(bool_cfg)})
+
+    bool_jobs_cfg = tmp_path / "bool_jobs.toml"
+    bool_jobs_cfg.write_text("[local]\nbuild_jobs = false\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="bool"):
+        load_runtime_config(repo_root=REPO_ROOT, environ={"AIL_CONFIG_FILE": str(bool_jobs_cfg)})
+
+    # build_jobs clamping & < 1 error
+    clamped = load_runtime_config(repo_root=REPO_ROOT, environ={"AIL_BUILD_JOBS": "999"})
+    assert clamped.build_jobs == clamped.build_jobs_max == 12
+    with pytest.raises(ValueError, match="build_jobs"):
+        load_runtime_config(repo_root=REPO_ROOT, environ={"AIL_BUILD_JOBS": "0"})
+
+    # Explicit nonexistent AIL_CONFIG_FILE raises FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        load_runtime_config(
+            repo_root=REPO_ROOT,
+            environ={"AIL_CONFIG_FILE": str(tmp_path / "missing.toml")},
+        )
+
+    # Sanitize cmake_bin containing user home directory without leaking personal paths
+    fake_cmake = "/".join(["", "home", "testuser", "tools", "cmake"])
+    cfg_cmake = load_runtime_config(
+        repo_root=REPO_ROOT,
+        environ={"AIL_CMAKE_BIN": fake_cmake},
+    )
+    sanitized = cfg_cmake.to_sanitized_dict()
+    assert "testuser" not in str(sanitized["cmake_bin"])
+    assert ("/" + "home/") not in str(sanitized["cmake_bin"])
+
+    home_cmake = str(Path.home() / "tools" / "cmake")
+    cfg_home_cmake = load_runtime_config(
+        repo_root=REPO_ROOT,
+        environ={"AIL_CMAKE_BIN": home_cmake},
+    )
+    sanitized_home = cfg_home_cmake.to_sanitized_dict()
+    assert str(sanitized_home["cmake_bin"]).startswith("<home>/")
+
+
+@pytest.mark.cpu
+def test_makefile_run_with_env_prepends_venv_bin_before_cann(tmp_path: Path) -> None:
+    cann_bin = tmp_path / "cann" / "bin"
+    venv_bin = tmp_path / "venv" / "bin"
+    cann_bin.mkdir(parents=True)
+    venv_bin.mkdir(parents=True)
+
+    cann_ptoas = cann_bin / "ptoas"
+    cann_ptoas.write_text("#!/bin/sh\necho 0.76\n", encoding="utf-8")
+    cann_ptoas.chmod(0o755)
+
+    venv_ptoas = venv_bin / "ptoas"
+    venv_ptoas.write_text("#!/bin/sh\necho 0.79\n", encoding="utf-8")
+    venv_ptoas.chmod(0o755)
+
+    # Symlink real python interpreter into fake venv_bin so sysconfig works
+    fake_py = venv_bin / "python"
+    fake_py.symlink_to(sys.executable)
+
+    cann_setup = tmp_path / "set_env.sh"
+    cann_setup.write_text(f'export PATH="{cann_bin}:$PATH"\n', encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            "make",
+            "-s",
+            "--no-print-directory",
+            "-C",
+            str(REPO_ROOT),
+            f"AIL_PYTHON={fake_py}",
+            f"AIL_CANN_SETUP={cann_setup}",
+            "--eval=check-ptoas-path:\n\t@$(RUN_WITH_ENV)\n\tcommand -v ptoas",
+            "check-ptoas-path",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert str(venv_ptoas) in proc.stdout.splitlines()
+
+
+@pytest.mark.cpu
+def test_cli_run_unit_uses_repo_root_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded: dict[str, object] = {}
+
+    def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        recorded["cmd"] = cmd
+        recorded["cwd"] = kwargs.get("cwd")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(runners_cli.subprocess, "run", fake_run)
+    monkeypatch.chdir(tmp_path)
+    rc = runners_cli.main(["run-unit"])
+    assert rc == 0
+    assert recorded["cwd"] == str(REPO_ROOT)
+    cmd_list = recorded["cmd"]
+    assert isinstance(cmd_list, list)
+    assert str(REPO_ROOT / "tests" / "unit") in cmd_list

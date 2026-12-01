@@ -38,7 +38,7 @@ class RuntimeConfig:
             "execution_mode": self.execution_mode,
             "runtime_kind": self.runtime_kind,
             "require_no_usersite": self.require_no_usersite,
-            "cmake_bin": self.cmake_bin,
+            "cmake_bin": _sanitize_bin_path(self.cmake_bin),
             "build_jobs_max": self.build_jobs_max,
             "build_jobs": self.build_jobs,
             "logical_device_id": self.logical_device_id,
@@ -64,11 +64,37 @@ def _find_repo_root(start: Path | None = None) -> Path:
     return Path.cwd().resolve()
 
 
+def _sanitize_bin_path(value: str) -> str:
+    norm = value.replace("\\", "/")
+    home_str = str(Path.home()).replace("\\", "/").rstrip("/")
+    if home_str and (norm == home_str or norm.startswith(home_str + "/")):
+        rel = norm[len(home_str) :].lstrip("/")
+        return f"<home>/{rel}" if rel else "<home>"
+    if "/home/" in norm:
+        return Path(norm).name or "<redacted>"
+    return value
+
+
 def _as_optional_str(value: object) -> str | None:
     if isinstance(value, str):
         stripped = value.strip()
         return stripped if stripped else None
     return None
+
+
+def _parse_optional_int(value: object, *, field_name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be an integer, got bool ({value!r})")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        return int(stripped)
+    raise ValueError(f"{field_name} must be an integer, got {type(value).__name__}")
 
 
 def _read_toml_table(path: Path) -> dict[str, object]:
@@ -114,6 +140,8 @@ def load_runtime_config(
         override_path = root / override_path
 
     local_tbl: dict[str, object] = {}
+    if override_env_path is not None and not override_path.is_file():
+        raise FileNotFoundError(f"AIL_CONFIG_FILE does not exist: {override_path}")
     if override_path.exists():
         override_data = _read_toml_table(override_path)
         local_tbl = _get_subtable(override_data, "local")
@@ -126,17 +154,35 @@ def load_runtime_config(
                 return from_env
         return _as_optional_str(local_tbl.get(local_key))
 
-    build_jobs_max = int(str(runtime_tbl.get("build_jobs_max", 12)))
-    raw_jobs = resolve_env("build_jobs", "build_jobs")
-    build_jobs = int(raw_jobs) if raw_jobs is not None else build_jobs_max
-    if build_jobs <= 0:
-        raise ValueError(f"build_jobs must be > 0, got {build_jobs}")
+    def resolve_int(env_key_name: str, local_key: str) -> int | None:
+        env_var = str(env_tbl.get(env_key_name, ""))
+        if env_var:
+            from_env = _as_optional_str(env.get(env_var))
+            if from_env is not None:
+                return _parse_optional_int(from_env, field_name=env_var)
+        return _parse_optional_int(local_tbl.get(local_key), field_name=f"[local].{local_key}")
 
-    raw_device_id = resolve_env("device_id", "device_id")
+    parsed_max = _parse_optional_int(
+        runtime_tbl.get("build_jobs_max"), field_name="[runtime].build_jobs_max"
+    )
+    build_jobs_max = 12 if parsed_max is None else parsed_max
+    if build_jobs_max < 1:
+        raise ValueError(f"build_jobs_max must be >= 1, got {build_jobs_max}")
+
+    raw_jobs = resolve_int("build_jobs", "build_jobs")
+    build_jobs = raw_jobs if raw_jobs is not None else build_jobs_max
+    if build_jobs < 1:
+        raise ValueError(f"build_jobs must be >= 1, got {build_jobs}")
+    build_jobs = min(build_jobs, build_jobs_max)
+
+    raw_device_id = resolve_int("device_id", "device_id")
+    default_device_id = _parse_optional_int(
+        runtime_tbl.get("logical_device_id"), field_name="[runtime].logical_device_id"
+    )
     logical_device_id = (
-        int(raw_device_id)
+        raw_device_id
         if raw_device_id is not None
-        else int(str(runtime_tbl.get("logical_device_id", 0)))
+        else (0 if default_device_id is None else default_device_id)
     )
     if logical_device_id < 0:
         raise ValueError(f"logical_device_id must be >= 0, got {logical_device_id}")

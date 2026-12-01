@@ -30,8 +30,12 @@ class BackendTarget:
             )
         if not self.runtime_kind.strip():
             raise ValueError("runtime_kind must be non-empty")
-        if self.device_id < 0:
-            raise ValueError(f"device_id must be >= 0, got {self.device_id}")
+        if (
+            isinstance(self.device_id, bool)
+            or not isinstance(self.device_id, int)
+            or self.device_id < 0
+        ):
+            raise ValueError(f"device_id must be a non-negative int, got {self.device_id!r}")
 
 
 @dataclass(frozen=True)
@@ -51,8 +55,11 @@ class ProgramSpec:
             raise ValueError("kernel_name must be non-empty")
         if not self.dtype.strip():
             raise ValueError("dtype must be non-empty")
-        if any(dim <= 0 for dim in self.shape_bucket):
-            raise ValueError(f"shape_bucket dimensions must be > 0, got {self.shape_bucket!r}")
+        if any(
+            isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0
+            for dim in self.shape_bucket
+        ):
+            raise ValueError(f"shape_bucket dimensions must be > 0 ints, got {self.shape_bucket!r}")
 
 
 @dataclass(frozen=True)
@@ -65,8 +72,10 @@ class BufferSpec:
     zero_init: bool = False
 
     def __post_init__(self) -> None:
-        if not self.shape or any(dim <= 0 for dim in self.shape):
-            raise ValueError(f"shape must be non-empty with dims > 0, got {self.shape!r}")
+        if not self.shape or any(
+            isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0 for dim in self.shape
+        ):
+            raise ValueError(f"shape must be non-empty with dims > 0 ints, got {self.shape!r}")
         if not self.dtype.strip():
             raise ValueError("dtype must be non-empty")
         if self.role not in ("weight", "state", "io"):
