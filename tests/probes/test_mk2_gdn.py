@@ -97,6 +97,18 @@ def test_mk2_gdn_decode_dag_variants_and_buffers() -> None:
     assert auto_tiled.task_count == 118
     assert manual_fine.task_count == 118
 
+    assert (standalone.aic_task_count, standalone.aiv_task_count, standalone.mix_task_count) == (4, 4, 1)
+    assert (auto_coarse.aic_task_count, auto_coarse.aiv_task_count, auto_coarse.mix_task_count) == (4, 4, 1)
+    assert (manual_coarse.aic_task_count, manual_coarse.aiv_task_count, manual_coarse.mix_task_count) == (4, 4, 1)
+    assert (auto_tiled.aic_task_count, auto_tiled.aiv_task_count, auto_tiled.mix_task_count) == (34, 74, 10)
+    assert (manual_fine.aic_task_count, manual_fine.aiv_task_count, manual_fine.mix_task_count) == (34, 74, 10)
+
+    assert auto_coarse.hazard_count == 12
+    assert auto_tiled.hazard_count == 360
+    assert manual_fine.hazard_count == 360
+    assert manual_coarse.explicit_edge_count == 9
+    assert manual_fine.explicit_edge_count == 264
+
     for dag in (standalone, auto_coarse, auto_tiled, manual_coarse, manual_fine):
         assert dag.verification.is_valid, dag.verification
         assert dag.verification.missing_raw == ()
@@ -199,6 +211,7 @@ def test_mk2_gdn_cpu_codegen_all_variants_and_runtimes(
                 if variant in ("manual_coarse", "manual_fine"):
                     assert orch["has_manual_scope"] is True
                     assert orch["set_dependencies_count"] >= 5
+                    assert orch["rt_submit_dummy_count"] == 0
                 else:
                     assert orch["has_auto_scope"] is True
                     assert orch["has_manual_scope"] is False
@@ -239,7 +252,11 @@ def test_mk2_run_cli_cpu_only(tmp_path: Path) -> None:
     assert rc == 0
     assert json_out.is_file()
     assert (ev_dir / "mk2_report.json").is_file()
-    assert (ev_dir / "mk2_report.md").is_file()
+    md_path = ev_dir / "mk2_report.md"
+    assert md_path.is_file()
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "Tasks (AIC/AIV/MIX)" in md_text
+    assert "Hazards / ExplicitDeps" in md_text
 
     payload = json.loads(json_out.read_text(encoding="utf-8"))
     assert payload["mode"] == "cpu_only"
@@ -247,6 +264,7 @@ def test_mk2_run_cli_cpu_only(tmp_path: Path) -> None:
     assert payload["passed"] is True
     assert len(payload["runs"]) == 13
     assert all(r["status"] == "PASS" for r in payload["runs"])
+    assert all(r["explicit_edge_count"] >= 0 for r in payload["runs"])
     assert len(payload["mk2_r5_research_questions"]) >= 4
 
 
