@@ -16,7 +16,6 @@ oracle = ["numpy>=2.0", "torch>=2.0"]
 
 [project.scripts]
 ail-doctor = "runners.doctor:main"
-ail-cli = "runners.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

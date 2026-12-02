@@ -138,7 +138,7 @@ def sanitized_env(tmp_path: Path) -> dict[str, str]:
 def run_cli_subprocess(
     tmp_path: Path,
 ) -> Callable[..., CliRunOutcome]:
-    """Run a Python module (e.g. runners.cli / runners.doctor) in the active worktree."""
+    """Run a Python module (e.g. runners.doctor) in the active worktree."""
 
     def _run(
         module_name: str,

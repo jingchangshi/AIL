@@ -30,7 +30,6 @@ from ail.contracts import (
     ProgramSpec,
     UnsupportedShapeError,
 )
-from runners import cli as runners_cli
 from runners.config import load_runtime_config
 from runners.doctor import (
     _check_cann_toolchain,
@@ -464,64 +463,92 @@ def test_config_toml_ints_bounds_missing_file_and_cmake_redaction(
 
 
 @pytest.mark.cpu
-def test_makefile_run_with_env_prepends_venv_bin_before_cann(tmp_path: Path) -> None:
-    cann_bin = tmp_path / "cann" / "bin"
-    venv_bin = tmp_path / "venv" / "bin"
-    cann_bin.mkdir(parents=True)
-    venv_bin.mkdir(parents=True)
+def test_makefile_delegates_npu_targets_to_agent_gates_and_keeps_cpu_offline() -> None:
+    makefile_text = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    assert "RUN_WITH_ENV" not in makefile_text
+    assert "AIL_CANN_SETUP" not in makefile_text
 
-    cann_ptoas = cann_bin / "ptoas"
-    cann_ptoas.write_text("#!/bin/sh\necho 0.76\n", encoding="utf-8")
-    cann_ptoas.chmod(0o755)
+    # Local offline targets stay runnable without AgentGates.
+    for target, expected_snippet in (
+        ("test-cpu", "tests/unit"),
+        ("doctor", "runners.doctor"),
+    ):
+        proc = subprocess.run(
+            ["make", "-n", "-C", str(REPO_ROOT), f"AIL_PYTHON={sys.executable}", target],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert expected_snippet in proc.stdout
+        assert "agent_gates" not in proc.stdout
 
-    venv_ptoas = venv_bin / "ptoas"
-    venv_ptoas.write_text("#!/bin/sh\necho 0.79\n", encoding="utf-8")
-    venv_ptoas.chmod(0o755)
+    # Engineering / NPU / probe targets delegate to external AgentGates ail-npu.
+    for target, gate_id in (
+        ("gate-cpu", "ail-npu-cpu"),
+        ("gate-build", "ail-npu-build"),
+        ("test-npu", "ail-npu-device"),
+        ("test-e2e", "ail-npu-e2e"),
+        ("bench-mk", "ail-npu-megakernel"),
+        ("probe-gdn", "ail-npu-gdn"),
+    ):
+        proc = subprocess.run(
+            [
+                "make",
+                "-n",
+                "-C",
+                str(REPO_ROOT),
+                "AGENT_GATES_ROOT=/opt/ag",
+                "AGENT_GATES_PYTHON=/opt/ag/.venv/bin/python",
+                "AIL_EVIDENCE_ROOT=/tmp/ev",
+                "AIL_NPU_DEVICE_ID=2",
+                target,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "agent_gates" in proc.stdout
+        assert "--adapter ail-npu" in proc.stdout
+        assert gate_id in proc.stdout
 
-    # Symlink real python interpreter into fake venv_bin so sysconfig works
-    fake_py = venv_bin / "python"
-    fake_py.symlink_to(sys.executable)
-
-    cann_setup = tmp_path / "set_env.sh"
-    cann_setup.write_text(f'export PATH="{cann_bin}:$PATH"\n', encoding="utf-8")
-
-    proc = subprocess.run(
+    pool_proc = subprocess.run(
         [
             "make",
-            "-s",
-            "--no-print-directory",
+            "-n",
             "-C",
             str(REPO_ROOT),
-            f"AIL_PYTHON={fake_py}",
-            f"AIL_CANN_SETUP={cann_setup}",
-            "--eval=check-ptoas-path:\n\t@$(RUN_WITH_ENV)\n\tcommand -v ptoas",
-            "check-ptoas-path",
+            "AGENT_GATES_ROOT=/opt/ag",
+            "AGENT_GATES_PYTHON=/opt/ag/.venv/bin/python",
+            "AIL_NPU_DEVICE_POOL=2",
+            "gate-pool",
         ],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, proc.stderr
-    assert str(venv_ptoas) in proc.stdout.splitlines()
+    assert pool_proc.returncode == 0, pool_proc.stderr
+    assert "run-pool" in pool_proc.stdout
+    assert "--adapter ail-npu" in pool_proc.stdout
 
 
 @pytest.mark.cpu
-def test_cli_run_unit_uses_repo_root_cwd(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    recorded: dict[str, object] = {}
+def test_ail_zero_agent_gates_and_runners_coupling_and_cli_retired() -> None:
+    assert not (REPO_ROOT / "runners" / "cli.py").exists()
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert "ail-cli" not in pyproject_text
+    assert 'ail-doctor = "runners.doctor:main"' in pyproject_text
 
-    def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        recorded["cmd"] = cmd
-        recorded["cwd"] = kwargs.get("cwd")
-        return SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(runners_cli.subprocess, "run", fake_run)
-    monkeypatch.chdir(tmp_path)
-    rc = runners_cli.main(["run-unit"])
-    assert rc == 0
-    assert recorded["cwd"] == str(REPO_ROOT)
-    cmd_list = recorded["cmd"]
-    assert isinstance(cmd_list, list)
-    assert str(REPO_ROOT / "tests" / "unit") in cmd_list
+    forbidden_top = {"runners", "agent_gates", "AgentGates"}
+    for py_file in (REPO_ROOT / "ail").rglob("*.py"):
+        text = py_file.read_text(encoding="utf-8")
+        assert "AgentGates" not in text, f"AgentGates reference found in {py_file}"
+        assert "agent_gates" not in text, f"agent_gates reference found in {py_file}"
+        tree = ast.parse(text, filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in forbidden_top
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0] not in forbidden_top

@@ -1461,34 +1461,52 @@ def test_t3_r0_x_p0mk1_make_bench_mk_isolated_evidence_and_clean_tree(
     repo_root: Path,
     tmp_path: Path,
 ) -> None:
-    """T3 (R0 x P0-MK1): Makefile bench-mk uses PYTHONNOUSERSITE=1, AIL_EVIDENCE_DIR, and keeps repo clean."""
+    """T3 (R0 x P0-MK1): Makefile bench-mk delegates to AgentGates and CPU MK0/MK1 stays isolated."""
+    dry_proc = subprocess.run(
+        [
+            "make",
+            "-n",
+            "-C",
+            str(repo_root),
+            f"AGENT_GATES_PYTHON={sys.executable}",
+            "bench-mk",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry_proc.returncode == 0, dry_proc.stderr
+    assert "agent_gates" in dry_proc.stdout
+    assert "ail-npu-megakernel" in dry_proc.stdout
+
     ev_dir = tmp_path / "bench_mk_ev"
     ev_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env["PYTHONNOUSERSITE"] = "1"
     env["AIL_EVIDENCE_DIR"] = str(ev_dir)
     env["ASCEND_RT_VISIBLE_DEVICES"] = ""
+    py_bin = str(Path(sys.executable).parent)
+    env["PATH"] = f"{py_bin}:{env.get('PATH', '')}" if env.get("PATH") else py_bin
 
     proc = subprocess.run(
         [
-            "make",
-            "-s",
-            "-C",
-            str(repo_root),
-            f"AIL_PYTHON={sys.executable}",
-            f"AIL_EVIDENCE_DIR={ev_dir}",
-            "bench-mk",
+            sys.executable,
+            "-m",
+            "pytest",
+            "tests/probes/test_mk0_mk1.py",
+            "-m",
+            "cpu",
+            "-o",
+            f"cache_dir={tmp_path / 'pytest_cache'}",
+            f"--basetemp={tmp_path / 'pytest_tmp'}",
         ],
+        cwd=str(repo_root),
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    if not (repo_root / "experiments" / "megakernel").exists() and not (
-        repo_root / "tests" / "probes" / "test_mk0_mk1.py"
-    ).exists():
-        assert "SKIP" in proc.stdout
 
 
 # ---------------------------------------------------------------------------

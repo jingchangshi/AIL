@@ -1,4 +1,4 @@
-"""E2E tests for R0 (Env, upstream.lock, Config, Doctor, CLI, Makefile) and P0-DT."""
+"""E2E tests for R0 (Env, upstream.lock, Config, Doctor, Makefile) and P0-DT."""
 
 from __future__ import annotations
 
@@ -128,10 +128,13 @@ def test_t1_r0_02_load_runtime_config_defaults_and_toml(
 def test_t1_r0_03_cli_config_subprocess_sanitized_json(
     run_cli_subprocess: Callable[..., CliRunOutcome],
 ) -> None:
-    """T1-R0-03: Subprocess runners.cli config emits valid sanitized JSON."""
-    res = run_cli_subprocess("runners.cli", ["config"])
+    """T1-R0-03: Subprocess runners.doctor --cpu-only --json and config emit valid sanitized JSON."""
+    res = run_cli_subprocess("runners.doctor", ["--cpu-only", "--json"])
     assert res.returncode == 0, res.stderr
-    payload = json.loads(res.stdout)
+    report = json.loads(res.stdout)
+    assert report["mode"] == "cpu_only"
+    assert report["overall_status"] == "PASS"
+    payload = report["config"]
     assert payload["backend_type"] == "ascend950"
     assert payload["execution_mode"] == "onboard"
     assert payload["runtime_kind"] == "simpler"
@@ -139,7 +142,22 @@ def test_t1_r0_03_cli_config_subprocess_sanitized_json(
     assert payload["evidence_dir_configured"] is True
     assert payload["upstream_lock_exists"] is True
     personal_re = re.compile(r"/" + r"home/[A-Za-z0-9._-]+")
-    assert not personal_re.search(res.stdout), "Personal home path leaked in CLI config output"
+    assert not personal_re.search(json.dumps(payload)), "Personal home path leaked in doctor config output"
+
+    cfg_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json; from runners.config import load_runtime_config; "
+            "print(json.dumps(load_runtime_config().to_sanitized_dict()))",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cfg_proc.returncode == 0, cfg_proc.stderr
+    assert not personal_re.search(cfg_proc.stdout), "Personal home path leaked in sanitized config output"
 
 
 @pytest.mark.e2e
@@ -151,8 +169,8 @@ def test_t1_r0_04_doctor_json_and_evidence_artifacts(
 ) -> None:
     """T1-R0-04: Doctor --json writes doctor_latest.json, timestamped JSON, and dt_check.log."""
     sub_res = run_cli_subprocess(
-        "runners.cli",
-        ["doctor", "--json", "--evidence-dir", str(tmp_path / "cli_ev")],
+        "runners.doctor",
+        ["--json", "--evidence-dir", str(tmp_path / "cli_ev")],
     )
     assert sub_res.returncode == 0, sub_res.stderr
     parsed = json.loads(sub_res.stdout)
@@ -180,73 +198,65 @@ def test_t1_r0_04_doctor_json_and_evidence_artifacts(
 @pytest.mark.cpu
 def test_t1_r0_05_makefile_targets_and_env_ordering(
     repo_root: Path,
-    tmp_path: Path,
 ) -> None:
-    """T1-R0-05: Makefile test-npu/bench-mk skip cleanly pre-integration & RUN_WITH_ENV prioritizes venv."""
-    cann_bin = tmp_path / "cann" / "bin"
-    cann_site = tmp_path / "cann" / "python" / "site-packages"
-    venv_bin = tmp_path / "venv" / "bin"
-    cann_bin.mkdir(parents=True)
-    cann_site.mkdir(parents=True)
-    venv_bin.mkdir(parents=True)
-
-    (cann_bin / "ptoas").write_text("#!/bin/sh\necho 0.76\n", encoding="utf-8")
-    (cann_bin / "ptoas").chmod(0o755)
-    (venv_bin / "ptoas").write_text("#!/bin/sh\necho 0.79\n", encoding="utf-8")
-    (venv_bin / "ptoas").chmod(0o755)
-    fake_py = venv_bin / "python"
-    fake_py.symlink_to(sys.executable)
-
-    cann_setup = tmp_path / "set_env.sh"
-    cann_setup.write_text(
-        f'export PATH="{cann_bin}:$PATH"\nexport PYTHONPATH="{cann_site}:${{PYTHONPATH:-}}"\n',
-        encoding="utf-8",
+    """T1-R0-05: Makefile keeps test-cpu/doctor offline and delegates NPU/probe targets to AgentGates."""
+    cpu_dry = subprocess.run(
+        ["make", "-n", "-C", str(repo_root), f"AIL_PYTHON={sys.executable}", "test-cpu"],
+        capture_output=True,
+        text=True,
+        check=False,
     )
+    assert cpu_dry.returncode == 0, cpu_dry.stderr
+    assert "pytest" in cpu_dry.stdout
+    assert "agent_gates" not in cpu_dry.stdout
 
-    proc = subprocess.run(
+    doc_dry = subprocess.run(
         [
             "make",
-            "-s",
-            "--no-print-directory",
+            "-n",
             "-C",
             str(repo_root),
-            f"AIL_PYTHON={fake_py}",
-            f"AIL_CANN_SETUP={cann_setup}",
-            "--eval=e2e-check-env:\n\t@$(RUN_WITH_ENV)\n\tcommand -v ptoas\n\tprintf '%s\\n' \"$$PYTHONPATH\"",
-            "e2e-check-env",
+            f"AIL_PYTHON={sys.executable}",
+            "AIL_CPU_ONLY=1",
+            "doctor",
         ],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, proc.stderr
-    lines = proc.stdout.splitlines()
-    assert lines[0] == str(venv_bin / "ptoas")
-    pp_parts = lines[1].split(":")
-    assert pp_parts[0] == str(repo_root)
-    assert pp_parts.index(str(cann_site)) > 1
+    assert doc_dry.returncode == 0, doc_dry.stderr
+    assert "runners.doctor" in doc_dry.stdout
+    assert "--cpu-only" in doc_dry.stdout
+    assert "agent_gates" not in doc_dry.stdout
 
-    if not (repo_root / "tests" / "foundation").exists():
-        skip_npu = subprocess.run(
-            ["make", "-s", "-C", str(repo_root), f"AIL_PYTHON={sys.executable}", "test-npu"],
+    for target, gate_id in (
+        ("test-npu", "ail-npu-device"),
+        ("test-e2e", "ail-npu-e2e"),
+        ("bench-mk", "ail-npu-megakernel"),
+        ("probe-gdn", "ail-npu-gdn"),
+    ):
+        gate_dry = subprocess.run(
+            [
+                "make",
+                "-n",
+                "-C",
+                str(repo_root),
+                "AGENT_GATES_ROOT=/opt/agent-gates",
+                f"AGENT_GATES_PYTHON={sys.executable}",
+                "AIL_EVIDENCE_ROOT=/tmp/ev_root",
+                "AIL_NPU_DEVICE_ID=2",
+                target,
+            ],
             capture_output=True,
             text=True,
             check=False,
         )
-        assert skip_npu.returncode == 0
-        assert "SKIP" in skip_npu.stdout
-
-    if not (repo_root / "experiments" / "megakernel").exists() and not (
-        repo_root / "tests" / "probes" / "test_mk0_mk1.py"
-    ).exists():
-        skip_mk = subprocess.run(
-            ["make", "-s", "-C", str(repo_root), f"AIL_PYTHON={sys.executable}", "bench-mk"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert skip_mk.returncode == 0
-        assert "SKIP" in skip_mk.stdout
+        assert gate_dry.returncode == 0, gate_dry.stderr
+        assert "agent_gates" in gate_dry.stdout
+        assert "--adapter ail-npu" in gate_dry.stdout
+        assert gate_id in gate_dry.stdout
+        assert "--evidence-root" in gate_dry.stdout
+        assert "--device-id" in gate_dry.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -426,14 +436,29 @@ def test_t2_r0_05_strict_npu_failures_and_test_npu_exit_code(
     assert run_doctor(["--json"], npu_smi_output=SAMPLE_NPU_SMI_PR_ONLY) == 1
 
     if (repo_root / "tests" / "foundation").is_dir():
-        proc = subprocess.run(
-            ["make", "-s", "-C", str(repo_root), f"AIL_PYTHON={sys.executable}", "test-npu"],
-            env={k: v for k, v in os.environ.items() if k not in ("AIL_CANN_SETUP", "ASCEND_RT_VISIBLE_DEVICES")},
+        dry_proc = subprocess.run(
+            ["make", "-n", "-C", str(repo_root), "test-npu"],
             capture_output=True,
             text=True,
             check=False,
         )
-        assert proc.returncode == 2
+        assert dry_proc.returncode == 0, dry_proc.stderr
+        assert "ail-npu-device" in dry_proc.stdout
+
+        missing_ag = subprocess.run(
+            [
+                "make",
+                "-s",
+                "-C",
+                str(repo_root),
+                f"AGENT_GATES_PYTHON={tmp_path / 'missing_python'}",
+                "test-npu",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert missing_ag.returncode != 0
 
 
 # ---------------------------------------------------------------------------
@@ -489,11 +514,11 @@ def test_t1_p0dt_04_cli_check_dt_writes_probe_log(
     run_cli_subprocess: Callable[..., CliRunOutcome],
     tmp_path: Path,
 ) -> None:
-    """T1-P0DT-04: ail-cli check-dt runs without NPU and writes probe dt_check.log."""
+    """T1-P0DT-04: runners.doctor --dt-only runs without NPU and writes probe dt_check.log."""
     ev_dir = tmp_path / "dt_cli_ev"
     res = run_cli_subprocess(
-        "runners.cli",
-        ["check-dt", "--evidence-dir", str(ev_dir)],
+        "runners.doctor",
+        ["--dt-only", "--evidence-dir", str(ev_dir)],
     )
     assert res.returncode == 0, res.stderr
     assert "[P0-DT]" in res.stdout
@@ -654,9 +679,10 @@ def test_t3_r0_x_t0_config_populates_valid_backend_target(
     assert target.runtime_kind == "simpler"
     assert target.device_id == 0
 
-    cli_res = run_cli_subprocess("runners.cli", ["config"], visible_devices="2")
+    cli_res = run_cli_subprocess("runners.doctor", ["--cpu-only", "--json"], visible_devices="2")
     assert cli_res.returncode == 0
-    cli_json = json.loads(cli_res.stdout)
+    cli_report = json.loads(cli_res.stdout)
+    cli_json = cli_report["config"]
     assert cli_json["backend_type"] == target.backend_type
     assert cli_json["logical_device_id"] == target.device_id
 
