@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gc
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 from typing import Any
+import weakref
 
 import pytest
 import torch
@@ -23,7 +25,18 @@ from ail.backends.pypto.gdn_block import (
     make_in_proj_ab_kernel,
     make_out_proj_kernel,
 )
-from ail.backends.pypto.gdn_runner import PyPTOGdnRunner
+from ail.backends.pypto.gdn_decode import (
+    _COMPILED_PROGRAM_CACHE as _DECODE_PROGRAM_CACHE,
+    PyPTOGdnDecode,
+)
+from ail.backends.pypto.gdn_prefill import (
+    _COMPILED_PROGRAM_CACHE as _PREFILL_PROGRAM_CACHE,
+    PyPTOGdnPrefill,
+)
+from ail.backends.pypto.gdn_runner import (
+    _RUNNER_PROGRAM_CACHE,
+    PyPTOGdnRunner,
+)
 from ail.contracts.backend import BackendTarget, BufferSpec, ExecutionResult, ProgramSpec
 from ail.contracts.errors import (
     CompilationError,
@@ -307,6 +320,10 @@ def test_p1_gdn_block_tiling_and_contract_validation() -> None:
     with pytest.raises(UnsupportedShapeError):
         make_gated_rmsnorm_kernel(1, 6, 4)
     with pytest.raises(UnsupportedShapeError):
+        make_gated_rmsnorm_kernel(1, 8, 8)
+    with pytest.raises(UnsupportedShapeError):
+        make_gated_rmsnorm_kernel(1, 8, 24)
+    with pytest.raises(UnsupportedShapeError):
         make_gated_rmsnorm_kernel(0, 6, 16)
     with pytest.raises(UnsupportedShapeError):
         make_gated_rmsnorm_kernel(1, 6, 16, eps=0.0)
@@ -526,22 +543,269 @@ def test_p1_runner_unmerged_core_guard_raises_explicit_error(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    cfg = make_test_gdn_config()
-    weights = make_synthetic_gdn_weights(cfg, seed=19)
+    cfg_small = make_test_gdn_config()
+    weights_small = make_synthetic_gdn_weights(cfg_small, seed=18)
+    cfg_full = make_test_gdn_config(
+        hidden_size=256,
+        num_value_heads=16,
+        num_key_heads=8,
+        key_head_dim=32,
+        value_head_dim=32,
+        conv_kernel_dim=4,
+        chunk_size=16,
+    )
+    weights_full = make_synthetic_gdn_weights(cfg_full, seed=19)
     backend = _make_cpu_contract_backend(monkeypatch, tmp_path)
-    runner = PyPTOGdnRunner(backend, cfg, weights)
-    runner._prefill_core = None
-    runner._decode_core = None
+    runner_small = PyPTOGdnRunner(backend, cfg_small, weights_small)
+    runner_full = PyPTOGdnRunner(backend, cfg_full, weights_full)
+    runner_full._prefill_core = None
+    runner_full._decode_core = None
+    try:
+        sid_small = runner_small.alloc_slot(0)
+        with pytest.raises(UnsupportedShapeError, match="linear_value_head_dim"):
+            runner_small.prepare_prefill(4)
+        with pytest.raises(UnsupportedShapeError, match="linear_value_head_dim"):
+            runner_small.prefill(sid_small, _make_x(4, cfg_small.hidden_size, seed=1))
+
+        sid_full = runner_full.alloc_slot(0)
+        with pytest.raises(CompilationError, match="PyPTOGdnPrefill"):
+            runner_full.prefill(sid_full, _make_x(4, cfg_full.hidden_size, seed=1))
+        runner_full.reset_slot(sid_full)
+        with pytest.raises(CompilationError, match="PyPTOGdnDecode"):
+            runner_full.decode_step(sid_full, _make_x(1, cfg_full.hidden_size, seed=2))
+    finally:
+        runner_small.close()
+        runner_full.close()
+        backend.close()
+
+
+@pytest.mark.cpu
+def test_p1_runner_core_out_dtype_fp32_and_core_validation_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg = make_test_gdn_config(
+        hidden_size=256,
+        num_value_heads=16,
+        num_key_heads=8,
+        key_head_dim=32,
+        value_head_dim=32,
+        conv_kernel_dim=4,
+        chunk_size=16,
+    )
+    weights = make_synthetic_gdn_weights(cfg, seed=123)
+    backend = _make_cpu_contract_backend(monkeypatch, tmp_path)
+
+    # Mismatched caller-injected core out_dtype must fail fast.
+    with pytest.raises(UnsupportedShapeError, match="decode_core.out_dtype"):
+        PyPTOGdnRunner(
+            backend,
+            cfg,
+            weights,
+            core_out_dtype="fp32",
+            decode_core=PyPTOGdnDecode(backend, cfg, out_dtype="bf16"),
+        )
+    with pytest.raises(UnsupportedShapeError, match="prefill_core.out_dtype"):
+        PyPTOGdnRunner(
+            backend,
+            cfg,
+            weights,
+            core_out_dtype="bf16",
+            prefill_core=PyPTOGdnPrefill(backend, cfg, out_dtype="fp32"),
+        )
+
+    # Infer core_out_dtype='fp32' from injected prefill_core when core_out_dtype=None.
+    inferred_runner = PyPTOGdnRunner(
+        backend,
+        cfg,
+        weights,
+        prefill_core=PyPTOGdnPrefill(backend, cfg, out_dtype="fp32"),
+    )
+    assert inferred_runner.core_out_dtype == "fp32"
+    assert inferred_runner._decode_core.out_dtype == "fp32"
+    inferred_runner.close()
+
+    # Explicit core_out_dtype='fp32' forwards out_dtype='fp32' to both cores and prepare_prefill().
+    runner = PyPTOGdnRunner(backend, cfg, weights, core_out_dtype="fp32")
+    assert runner.core_out_dtype == "fp32"
+    assert runner._prefill_core.out_dtype == "fp32"
+    assert runner._decode_core.out_dtype == "fp32"
+
+    runner.prepare_prefill(16)
+    assert (16, "fp32", True) in runner._prefill_core._delta_programs
+    assert (16, "bf16", True) not in runner._prefill_core._delta_programs
+    runner.prepare_decode()
+    assert runner._decode_core.decode_program is not None
+
+    def fake_run(prog: Any, inputs: Any, outputs: Any = None) -> ExecutionResult:
+        pid = prog.program_id
+        if "in_proj_qkv" in pid or "in_proj_z" in pid or "in_proj_a" in pid or "in_proj_b" in pid:
+            x_h = backend.copy_d2h(inputs[0])
+            w_h = backend.copy_d2h(inputs[1])
+            backend.copy_h2d(outputs[0], golden_linear(x_h, w_h, torch.float64).to(torch.bfloat16))
+        elif "conv_norm_gate" in pid:
+            qkv_t = backend.copy_d2h(inputs[0])
+            a_t = backend.copy_d2h(inputs[1])
+            b_t = backend.copy_d2h(inputs[2])
+            cw_t = backend.copy_d2h(inputs[3])
+            al_t = backend.copy_d2h(inputs[4])
+            dt_t = backend.copy_d2h(inputs[5])
+            cs_t = backend.copy_d2h(inputs[6])
+            t_cur = qkv_t.shape[0]
+            qkv_c, next_cs = short_conv_prefill(
+                qkv_t, cw_t, initial_conv_state=cs_t, compute_dtype=torch.float64
+            )
+            q_r, k_r, v_r = torch.split(qkv_c, [cfg.key_width, cfg.key_width, cfg.value_width], dim=-1)
+            q, k, beta, g = qk_norm_and_gates(
+                q_r.reshape(t_cur, cfg.linear_num_key_heads, cfg.linear_key_head_dim),
+                k_r.reshape(t_cur, cfg.linear_num_key_heads, cfg.linear_key_head_dim),
+                a_t,
+                b_t,
+                al_t,
+                dt_t,
+                eps=cfg.rms_norm_eps,
+                compute_dtype=torch.float64,
+            )
+            t_pad = outputs[0].shape[0]
+            q_pad = torch.zeros((t_pad, cfg.linear_num_key_heads, cfg.linear_key_head_dim), dtype=torch.float16)
+            k_pad = torch.zeros_like(q_pad)
+            v_pad = torch.zeros((t_pad, cfg.linear_num_value_heads, cfg.linear_value_head_dim), dtype=torch.float16)
+            beta_pad = torch.zeros((cfg.linear_num_value_heads, t_pad), dtype=torch.float32)
+            g_pad = torch.zeros((t_pad, cfg.linear_num_value_heads), dtype=torch.float32)
+            q_pad[:t_cur] = q.to(torch.float16)
+            k_pad[:t_cur] = k.to(torch.float16)
+            v_pad[:t_cur] = v_r.reshape(t_cur, cfg.linear_num_value_heads, cfg.linear_value_head_dim).to(torch.float16)
+            beta_pad[:, :t_cur] = beta.t().float()
+            g_pad[:t_cur] = g.float()
+            backend.copy_h2d(inputs[6], next_cs.float())
+            backend.copy_h2d(outputs[0], q_pad)
+            backend.copy_h2d(outputs[1], k_pad)
+            backend.copy_h2d(outputs[2], v_pad)
+            backend.copy_h2d(outputs[3], beta_pad)
+            backend.copy_h2d(outputs[4], g_pad)
+        elif "delta_rule" in pid:
+            q_pad = backend.copy_d2h(inputs[0])
+            k_pad = backend.copy_d2h(inputs[1])
+            v_pad = backend.copy_d2h(inputs[2])
+            beta_pad = backend.copy_d2h(inputs[3])
+            g_pad = backend.copy_d2h(inputs[4])
+            rs_t = backend.copy_d2h(inputs[9])
+            t_cur = outputs[0].shape[0]
+            o, next_rs = delta_rule_prefill_chunked(
+                q_pad[:t_cur],
+                k_pad[:t_cur],
+                v_pad[:t_cur],
+                beta_pad[:, :t_cur].t(),
+                g_pad[:t_cur],
+                chunk_size=cfg.chunk_size,
+                initial_state=rs_t,
+                compute_dtype=torch.float64,
+            )
+            backend.copy_h2d(inputs[9], next_rs.float())
+            backend.copy_h2d(outputs[0], o.reshape(t_cur, cfg.value_width).to(torch.float32))
+        elif "gdn_decode_step" in pid:
+            qkv_t = backend.copy_d2h(inputs[0])
+            a_t = backend.copy_d2h(inputs[1])
+            b_t = backend.copy_d2h(inputs[2])
+            cw_t = backend.copy_d2h(inputs[3])
+            al_t = backend.copy_d2h(inputs[4])
+            dt_t = backend.copy_d2h(inputs[5])
+            cs_t = backend.copy_d2h(inputs[6])
+            rs_t = backend.copy_d2h(inputs[7])
+            qkv_c, next_cs = short_conv_decode_step(qkv_t, cw_t, cs_t, compute_dtype=torch.float64)
+            q_r, k_r, v_r = torch.split(qkv_c, [cfg.key_width, cfg.key_width, cfg.value_width], dim=-1)
+            q, k, beta, g = qk_norm_and_gates(
+                q_r.reshape(1, cfg.linear_num_key_heads, cfg.linear_key_head_dim),
+                k_r.reshape(1, cfg.linear_num_key_heads, cfg.linear_key_head_dim),
+                a_t,
+                b_t,
+                al_t,
+                dt_t,
+                eps=cfg.rms_norm_eps,
+                compute_dtype=torch.float64,
+            )
+            o, next_rs = delta_rule_decode_step(
+                q,
+                k,
+                v_r.reshape(1, cfg.linear_num_value_heads, cfg.linear_value_head_dim),
+                beta,
+                g,
+                rs_t,
+                compute_dtype=torch.float64,
+            )
+            backend.copy_h2d(inputs[6], next_cs.float())
+            backend.copy_h2d(inputs[7], next_rs.float())
+            backend.copy_h2d(outputs[0], o.reshape(1, cfg.value_width).to(torch.float32))
+        elif "gated_rmsnorm" in pid:
+            o = backend.copy_d2h(inputs[0])
+            assert o.dtype == torch.float32
+            z = backend.copy_d2h(inputs[1])
+            nw = backend.copy_d2h(inputs[2])
+            y = golden_gated_rmsnorm(
+                o.reshape(-1, cfg.linear_num_value_heads, cfg.linear_value_head_dim),
+                z.reshape(-1, cfg.linear_num_value_heads, cfg.linear_value_head_dim),
+                nw,
+                eps=cfg.rms_norm_eps,
+                compute_dtype=torch.float64,
+            )
+            backend.copy_h2d(outputs[0], y.reshape(-1, cfg.value_width).to(torch.bfloat16))
+        elif "out_proj" in pid:
+            y_h = backend.copy_d2h(inputs[0])
+            w_h = backend.copy_d2h(inputs[1])
+            backend.copy_h2d(outputs[0], golden_linear(y_h, w_h, torch.float64).to(torch.bfloat16))
+        return ExecutionResult({}, 0.1, None, 0, 0)
+
+    monkeypatch.setattr(backend, "run", fake_run)
     try:
         sid = runner.alloc_slot(0)
-        with pytest.raises(CompilationError, match="PyPTOGdnPrefill"):
-            runner.prefill(sid, _make_x(4, cfg.hidden_size, seed=1))
-        runner.reset_slot(sid)
-        with pytest.raises(CompilationError, match="PyPTOGdnDecode"):
-            runner.decode_step(sid, _make_x(1, cfg.hidden_size, seed=2))
+        x_p = _make_x(5, cfg.hidden_size, seed=211)
+        x_d = _make_x(1, cfg.hidden_size, seed=212)
+        out_p, _ = runner.prefill(sid, x_p)
+        out_d, _ = runner.decode_step(sid, x_d)
+        snap = runner.get_slot_state(sid)
+
+        ref_state = GdnRequestState.zeros(cfg, slot_id=0)
+        ref_p, ref_state = gdn_block_prefill(x_p, weights, cfg, ref_state, compute_dtype=torch.float64)
+        ref_d, ref_state = gdn_block_decode_step(x_d, weights, cfg, ref_state, compute_dtype=torch.float64)
+        assert evaluate_block_metrics(out_p, ref_p, rtol=3e-2, atol=3e-2, min_cos_sim=0.995, max_rel_l2=3e-2)["passed"]
+        assert evaluate_block_metrics(out_d, ref_d, rtol=3e-2, atol=3e-2, min_cos_sim=0.995, max_rel_l2=3e-2)["passed"]
+        assert evaluate_block_metrics(snap.recurrent_state, ref_state.recurrent_state.float(), rtol=3e-2, atol=3e-2, min_cos_sim=0.995, max_rel_l2=3e-2)["passed"]
     finally:
         runner.close()
         backend.close()
+
+
+@pytest.mark.cpu
+def test_p1_program_cache_weak_value_allows_backend_gc(
+    tmp_path: Path,
+) -> None:
+    cfg = make_test_gdn_config(
+        hidden_size=256,
+        num_value_heads=16,
+        num_key_heads=8,
+        key_head_dim=32,
+        value_head_dim=32,
+        conv_kernel_dim=4,
+        chunk_size=16,
+    )
+    weights = make_synthetic_gdn_weights(cfg, seed=311)
+    weak_backends: list[weakref.ref[PyPTOBackend]] = []
+    for idx in range(4):
+        with pytest.MonkeyPatch.context() as mp:
+            b = _make_cpu_contract_backend(mp, tmp_path / f"gc_{idx}")
+            weak_backends.append(weakref.ref(b))
+            r = PyPTOGdnRunner(b, cfg, weights)
+            r.prepare_prefill(16)
+            r.prepare_decode()
+            assert b in _PREFILL_PROGRAM_CACHE
+            assert b in _DECODE_PROGRAM_CACHE
+            assert b in _RUNNER_PROGRAM_CACHE
+            r.close()
+            b.close()
+            del r, b
+    gc.collect()
+    alive = sum(1 for ref in weak_backends if ref() is not None)
+    assert alive == 0, f"Expected all closed backends to be GC'd, {alive} still alive"
 
 
 # ---------------------------------------------------------------------------
@@ -871,12 +1135,181 @@ def test_npu_p1_real_layer0_projections_norm_and_residency(tmp_path: Path) -> No
     )
 
 
+@pytest.fixture(scope="module")
+def e2e_report() -> dict[str, Any]:
+    """Collect and persist full-block E2E NPU metrics to p1_full_block_e2e_report.json."""
+    ev_dir = _resolve_evidence_dir()
+    report_path = ev_dir / "p1_full_block_e2e_report.json"
+    data: dict[str, Any] = {
+        "requirement": "P1-R3_R4_R5_Full_GDN_Block_E2E",
+        "thresholds": {
+            "rtol": 3e-2,
+            "atol": 3e-2,
+            "min_cos_sim": 0.995,
+            "max_rel_l2": 3e-2,
+            "nan_count": 0,
+            "inf_count": 0,
+        },
+        "cases": {},
+    }
+    try:
+        yield data
+    finally:
+        if data["cases"]:
+            all_passed = all(bool(v.get("passed", False)) for v in data["cases"].values())
+            data["all_passed"] = all_passed
+            report_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _flush_e2e_report(data: dict[str, Any]) -> None:
+    ev_dir = _resolve_evidence_dir()
+    report_path = ev_dir / "p1_full_block_e2e_report.json"
+    if data["cases"]:
+        data["all_passed"] = all(bool(v.get("passed", False)) for v in data["cases"].values())
+        report_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def npu_e2e_backend() -> PyPTOBackend:
+    """Module-scoped Ascend950 PR backend shared by P1.3 Phase 2 E2E tests."""
+    ev_dir = _resolve_evidence_dir()
+    backend = _make_npu_backend(ev_dir)
+    try:
+        yield backend
+    finally:
+        backend.close()
+
+
+def _make_nonzero_state(
+    cfg: Any,
+    *,
+    slot_id: int = 0,
+    seed: int = 42,
+    conv_scale: float = 0.1,
+    rec_scale: float = 0.02,
+) -> GdnRequestState:
+    state = GdnRequestState.zeros(cfg, slot_id=slot_id, conv_dtype=torch.float32, recurrent_dtype=torch.float32)
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    state.conv_state.copy_((torch.randn(state.spec.conv_shape, generator=gen) * conv_scale).to(torch.float32))
+    state.recurrent_state.copy_(
+        (torch.randn(state.spec.recurrent_shape, generator=gen) * rec_scale).to(torch.float32)
+    )
+    return state
+
+
+def _run_prefill_and_decode_trajectory(
+    runner: PyPTOGdnRunner,
+    slot_id: int,
+    weights: Any,
+    cfg: Any,
+    x_prefill: torch.Tensor,
+    x_decodes: torch.Tensor,
+    initial_state: GdnRequestState,
+    *,
+    rtol: float = 3e-2,
+    atol: float = 3e-2,
+    min_cos_sim: float = 0.995,
+    max_rel_l2: float = 3e-2,
+) -> dict[str, Any]:
+    ref_state = initial_state.clone()
+    gold_prefill, ref_state = gdn_block_prefill(
+        x_prefill, weights, cfg, ref_state, compute_dtype=torch.float64
+    )
+    gold_decodes: list[torch.Tensor] = []
+    for step_idx in range(x_decodes.shape[0]):
+        gold_d, ref_state = gdn_block_decode_step(
+            x_decodes[step_idx : step_idx + 1], weights, cfg, ref_state, compute_dtype=torch.float64
+        )
+        gold_decodes.append(gold_d)
+
+    out_prefill, prefill_res = runner.prefill(slot_id, x_prefill)
+    prefill_metrics = evaluate_block_metrics(
+        out_prefill,
+        gold_prefill,
+        rtol=rtol,
+        atol=atol,
+        min_cos_sim=min_cos_sim,
+        max_rel_l2=max_rel_l2,
+    )
+
+    decode_trajectory: list[dict[str, Any]] = []
+    decode_outputs: list[torch.Tensor] = []
+    first_mismatch_step: int | None = None
+    for step_idx in range(x_decodes.shape[0]):
+        out_d, dec_res = runner.decode_step(slot_id, x_decodes[step_idx : step_idx + 1])
+        decode_outputs.append(out_d)
+        step_m = evaluate_block_metrics(
+            out_d,
+            gold_decodes[step_idx],
+            rtol=rtol,
+            atol=atol,
+            min_cos_sim=min_cos_sim,
+            max_rel_l2=max_rel_l2,
+        )
+        step_m["step"] = step_idx
+        step_m["seq_pos"] = dec_res.metadata["seq_pos"]
+        step_m["copy_bytes_h2d"] = dec_res.copy_bytes_h2d
+        step_m["copy_bytes_d2h"] = dec_res.copy_bytes_d2h
+        step_m["aicpu_dlopen_count"] = dec_res.metadata["aicpu_dlopen_count"]
+        step_m["host_dlopen_count"] = dec_res.metadata["host_dlopen_count"]
+        if not step_m["passed"] and first_mismatch_step is None:
+            first_mismatch_step = step_idx
+        decode_trajectory.append(step_m)
+
+    # Explicit test-only D2H observation of resident slot state
+    final_snap = runner.get_slot_state(slot_id)
+    conv_metrics = evaluate_block_metrics(
+        final_snap.conv_state,
+        ref_state.conv_state.float(),
+        rtol=rtol,
+        atol=atol,
+        min_cos_sim=min_cos_sim,
+        max_rel_l2=max_rel_l2,
+    )
+    rec_metrics = evaluate_block_metrics(
+        final_snap.recurrent_state,
+        ref_state.recurrent_state.float(),
+        rtol=rtol,
+        atol=atol,
+        min_cos_sim=min_cos_sim,
+        max_rel_l2=max_rel_l2,
+    )
+
+    all_steps_passed = all(s["passed"] for s in decode_trajectory)
+    worst_step = max(decode_trajectory, key=lambda s: s["relative_l2_error"]) if decode_trajectory else None
+    passed = prefill_metrics["passed"] and all_steps_passed and conv_metrics["passed"] and rec_metrics["passed"]
+    return {
+        "passed": passed,
+        "prefill_len": int(x_prefill.shape[0]),
+        "decode_steps": int(x_decodes.shape[0]),
+        "core_out_dtype": runner.core_out_dtype,
+        "prefill_out": prefill_metrics,
+        "prefill_copy_bytes_h2d": prefill_res.copy_bytes_h2d,
+        "prefill_copy_bytes_d2h": prefill_res.copy_bytes_d2h,
+        "first_mismatch_step": first_mismatch_step,
+        "worst_decode_step": worst_step,
+        "decode_trajectory": decode_trajectory,
+        "final_conv_state": conv_metrics,
+        "final_recurrent_state": rec_metrics,
+        "_raw_prefill_out": out_prefill,
+        "_raw_decode_outs": decode_outputs,
+        "_raw_final_snap": final_snap,
+    }
+
+
+def _strip_raw(case_dict: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in case_dict.items() if not k.startswith("_")}
+
+
 @pytest.mark.npu
 @pytest.mark.skipif(
     not os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip(),
     reason="ASCEND_RT_VISIBLE_DEVICES not set (strict no-NPU isolation)",
 )
-def test_npu_p1_runner_slot_isolation_reset_and_poison_recovery(tmp_path: Path) -> None:
+def test_npu_p1_runner_slot_isolation_reset_and_poison_recovery(
+    tmp_path: Path,
+    e2e_report: dict[str, Any],
+) -> None:
     ev_dir = _resolve_evidence_dir(tmp_path)
     cfg = make_test_gdn_config()
     weights = make_synthetic_gdn_weights(cfg, seed=99)
@@ -945,3 +1378,473 @@ def test_npu_p1_runner_slot_isolation_reset_and_poison_recovery(tmp_path: Path) 
     finally:
         rec_runner.close()
         rec_backend.close()
+
+    e2e_report["cases"]["poison_recovery"] = {
+        "passed": True,
+        "poison_info": poison_info,
+    }
+    _flush_e2e_report(e2e_report)
+
+
+@pytest.mark.npu
+@pytest.mark.skipif(
+    not os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip(),
+    reason="ASCEND_RT_VISIBLE_DEVICES not set (strict no-NPU isolation)",
+)
+def test_npu_p1_e2e_small_full_block_and_fp32_core_out(
+    npu_e2e_backend: PyPTOBackend,
+    e2e_report: dict[str, Any],
+) -> None:
+    cfg = make_test_gdn_config(
+        hidden_size=256,
+        num_value_heads=16,
+        num_key_heads=8,
+        key_head_dim=32,
+        value_head_dim=32,
+        conv_kernel_dim=4,
+        chunk_size=16,
+    )
+    weights = make_synthetic_gdn_weights(cfg, seed=202601)
+
+    # 1. core_out_dtype="fp32" end-to-end (prepare_prefill + prefill + 8 decode steps, nonzero state)
+    runner_f32 = PyPTOGdnRunner(npu_e2e_backend, cfg, weights, core_out_dtype="fp32")
+    try:
+        runner_f32.prepare_prefill(19)
+        assert (19, "fp32", True) in runner_f32._prefill_core._delta_programs
+        runner_f32.prepare_decode()
+        init_nz = _make_nonzero_state(cfg, slot_id=0, seed=4101)
+        sid = runner_f32.alloc_slot(0, initial_state=init_nz)
+        res_f32 = _run_prefill_and_decode_trajectory(
+            runner_f32,
+            sid,
+            weights,
+            cfg,
+            _make_x(19, cfg.hidden_size, seed=4102),
+            _make_x(8, cfg.hidden_size, seed=4103),
+            init_nz,
+        )
+        e2e_report["cases"]["small_fp32_core_t19_nz_decode8"] = _strip_raw(res_f32)
+        assert res_f32["passed"], f"small_fp32_core failed: {_strip_raw(res_f32)}"
+    finally:
+        runner_f32.close()
+
+    # 2. core_out_dtype="bf16": Prefill(T=64) vs Prefill(T=60) + 4*Decode(1) consistency
+    runner_bf16 = PyPTOGdnRunner(npu_e2e_backend, cfg, weights, core_out_dtype="bf16")
+    try:
+        x_all = _make_x(64, cfg.hidden_size, seed=4201)
+        init_a = _make_nonzero_state(cfg, slot_id=0, seed=4202)
+        init_b = init_a.clone()
+        init_b.slot_id = 1
+        s_full = runner_bf16.alloc_slot(0, initial_state=init_a)
+        s_split = runner_bf16.alloc_slot(1, initial_state=init_b)
+
+        res_full = _run_prefill_and_decode_trajectory(
+            runner_bf16, s_full, weights, cfg, x_all, torch.empty((0, cfg.hidden_size), dtype=torch.bfloat16), init_a
+        )
+        res_split = _run_prefill_and_decode_trajectory(
+            runner_bf16, s_split, weights, cfg, x_all[:60], x_all[60:64], init_b
+        )
+        stitched_tail = torch.cat(res_split["_raw_decode_outs"], dim=0)
+        tail_consistency = evaluate_block_metrics(
+            stitched_tail, res_full["_raw_prefill_out"][60:64], rtol=3e-2, atol=3e-2, min_cos_sim=0.995, max_rel_l2=3e-2
+        )
+        conv_consistency = evaluate_block_metrics(
+            res_split["_raw_final_snap"].conv_state,
+            res_full["_raw_final_snap"].conv_state,
+            rtol=3e-2,
+            atol=3e-2,
+            min_cos_sim=0.995,
+            max_rel_l2=3e-2,
+        )
+        rec_consistency = evaluate_block_metrics(
+            res_split["_raw_final_snap"].recurrent_state,
+            res_full["_raw_final_snap"].recurrent_state,
+            rtol=3e-2,
+            atol=3e-2,
+            min_cos_sim=0.995,
+            max_rel_l2=3e-2,
+        )
+        cons_passed = (
+            res_full["passed"]
+            and res_split["passed"]
+            and tail_consistency["passed"]
+            and conv_consistency["passed"]
+            and rec_consistency["passed"]
+        )
+        e2e_report["cases"]["small_bf16_prefill64_vs_prefill60_decode4"] = {
+            "passed": cons_passed,
+            "prefill_64": _strip_raw(res_full),
+            "prefill_60_decode_4": _strip_raw(res_split),
+            "tail_output_consistency": tail_consistency,
+            "final_conv_state_consistency": conv_consistency,
+            "final_recurrent_state_consistency": rec_consistency,
+        }
+        assert cons_passed, "small_bf16 Prefill(64) vs Prefill(60)+4*Decode(1) consistency failed"
+    finally:
+        runner_bf16.close()
+        _flush_e2e_report(e2e_report)
+
+
+@pytest.mark.npu
+@pytest.mark.skipif(
+    not os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip(),
+    reason="ASCEND_RT_VISIBLE_DEVICES not set (strict no-NPU isolation)",
+)
+def test_npu_p1_e2e_random_27b_prefill_decode_and_consistency(
+    npu_e2e_backend: PyPTOBackend,
+    e2e_report: dict[str, Any],
+) -> None:
+    cfg = QWEN3_8_27B_GDN_CONFIG
+    weights = make_synthetic_gdn_weights(cfg, seed=27001)
+    runner = PyPTOGdnRunner(npu_e2e_backend, cfg, weights)
+    try:
+        # 1. Zero initial state, non-aligned T=19 prefill + 2 decode steps
+        init_zero = GdnRequestState.zeros(cfg, slot_id=0)
+        s0 = runner.alloc_slot(0, initial_state=init_zero)
+        res_t19 = _run_prefill_and_decode_trajectory(
+            runner,
+            s0,
+            weights,
+            cfg,
+            _make_x(19, cfg.hidden_size, seed=27101),
+            _make_x(2, cfg.hidden_size, seed=27102),
+            init_zero,
+        )
+        e2e_report["cases"]["random_27b_t19_zero_decode2"] = _strip_raw(res_t19)
+        assert res_t19["passed"], f"random_27b T=19+2 decode failed: {_strip_raw(res_t19)}"
+
+        # 2. Prefill(T=64) vs Prefill(T=60) + 4*Decode(1) on random 27B dimensions
+        x_all = _make_x(64, cfg.hidden_size, seed=27201)
+        init_a = _make_nonzero_state(cfg, slot_id=1, seed=27202)
+        init_b = init_a.clone()
+        init_b.slot_id = 2
+        s_full = runner.alloc_slot(1, initial_state=init_a)
+        s_split = runner.alloc_slot(2, initial_state=init_b)
+
+        res_full = _run_prefill_and_decode_trajectory(
+            runner, s_full, weights, cfg, x_all, torch.empty((0, cfg.hidden_size), dtype=torch.bfloat16), init_a
+        )
+        res_split = _run_prefill_and_decode_trajectory(
+            runner, s_split, weights, cfg, x_all[:60], x_all[60:64], init_b
+        )
+        stitched_tail = torch.cat(res_split["_raw_decode_outs"], dim=0)
+        tail_consistency = evaluate_block_metrics(
+            stitched_tail, res_full["_raw_prefill_out"][60:64], rtol=3e-2, atol=3e-2, min_cos_sim=0.995, max_rel_l2=3e-2
+        )
+        conv_consistency = evaluate_block_metrics(
+            res_split["_raw_final_snap"].conv_state,
+            res_full["_raw_final_snap"].conv_state,
+            rtol=3e-2,
+            atol=3e-2,
+            min_cos_sim=0.995,
+            max_rel_l2=3e-2,
+        )
+        rec_consistency = evaluate_block_metrics(
+            res_split["_raw_final_snap"].recurrent_state,
+            res_full["_raw_final_snap"].recurrent_state,
+            rtol=3e-2,
+            atol=3e-2,
+            min_cos_sim=0.995,
+            max_rel_l2=3e-2,
+        )
+        cons_passed = (
+            res_full["passed"]
+            and res_split["passed"]
+            and tail_consistency["passed"]
+            and conv_consistency["passed"]
+            and rec_consistency["passed"]
+        )
+        e2e_report["cases"]["random_27b_prefill64_vs_prefill60_decode4"] = {
+            "passed": cons_passed,
+            "prefill_64": _strip_raw(res_full),
+            "prefill_60_decode_4": _strip_raw(res_split),
+            "tail_output_consistency": tail_consistency,
+            "final_conv_state_consistency": conv_consistency,
+            "final_recurrent_state_consistency": rec_consistency,
+        }
+        assert cons_passed, "random_27b Prefill(64) vs Prefill(60)+4*Decode(1) consistency failed"
+    finally:
+        runner.close()
+        _flush_e2e_report(e2e_report)
+
+
+@pytest.mark.npu
+@pytest.mark.skipif(
+    not os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip(),
+    reason="ASCEND_RT_VISIBLE_DEVICES not set (strict no-NPU isolation)",
+)
+def test_npu_p1_e2e_real_layer0_full_block_prefill_decode_32(
+    npu_e2e_backend: PyPTOBackend,
+    e2e_report: dict[str, Any],
+) -> None:
+    pt_path, manifest_path = _resolve_real_layer0_paths()
+    if not pt_path.is_file() or not manifest_path.is_file():
+        pytest.skip(f"Real Layer 0 slice not present at {pt_path}")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert hashlib.sha256(pt_path.read_bytes()).hexdigest() == manifest["outputSha256"]
+
+    cfg = QWEN3_8_27B_GDN_CONFIG
+    weights = load_gdn_layer_weights(pt_path, cfg, strict_bf16=True)
+    runner = PyPTOGdnRunner(npu_e2e_backend, cfg, weights)
+    try:
+        assert runner.init_weight_h2d_bytes == 231_752_128
+        e2e_report["weight_repo"] = manifest["repo"]
+        e2e_report["weight_revision"] = manifest["revision"]
+        e2e_report["weight_sha256"] = manifest["outputSha256"]
+        e2e_report["init_weight_h2d_bytes"] = runner.init_weight_h2d_bytes
+
+        # A. Zero initial state, aligned T=128 prefill + 2 decode steps
+        init_zero = GdnRequestState.zeros(cfg, slot_id=0)
+        s_a = runner.alloc_slot(0, initial_state=init_zero)
+        res_a = _run_prefill_and_decode_trajectory(
+            runner,
+            s_a,
+            weights,
+            cfg,
+            _make_x(128, cfg.hidden_size, seed=5101),
+            _make_x(2, cfg.hidden_size, seed=5102),
+            init_zero,
+        )
+        e2e_report["cases"]["real_layer0_t128_zero_decode2"] = _strip_raw(res_a)
+        assert res_a["passed"], f"real_layer0 T=128+2 decode failed: {_strip_raw(res_a)}"
+
+        # B. Nonzero initial state, non-aligned T=19 prefill + 8 decode steps
+        init_b = _make_nonzero_state(cfg, slot_id=1, seed=5201)
+        s_b = runner.alloc_slot(1, initial_state=init_b)
+        res_b = _run_prefill_and_decode_trajectory(
+            runner,
+            s_b,
+            weights,
+            cfg,
+            _make_x(19, cfg.hidden_size, seed=5202),
+            _make_x(8, cfg.hidden_size, seed=5203),
+            init_b,
+        )
+        e2e_report["cases"]["real_layer0_t19_nz_decode8"] = _strip_raw(res_b)
+        assert res_b["passed"], f"real_layer0 T=19+8 decode failed: {_strip_raw(res_b)}"
+
+        # C. Nonzero initial state, non-aligned T=130 (multi-chunk + tail) + 32 continuous decode steps
+        init_c = _make_nonzero_state(cfg, slot_id=2, seed=5301)
+        s_c = runner.alloc_slot(2, initial_state=init_c)
+        res_c = _run_prefill_and_decode_trajectory(
+            runner,
+            s_c,
+            weights,
+            cfg,
+            _make_x(130, cfg.hidden_size, seed=5302),
+            _make_x(32, cfg.hidden_size, seed=5303),
+            init_c,
+        )
+        e2e_report["cases"]["real_layer0_t130_nz_decode32"] = _strip_raw(res_c)
+        assert res_c["passed"], f"real_layer0 T=130+32 decode failed: {_strip_raw(res_c)}"
+
+        # D. Steady-state residency proof: zero full weight H2D and zero full state H2D/D2H during prefill/decode
+        runner.prepare_prefill(19)
+        runner.prepare_decode()
+        s_res = runner.alloc_slot(3, initial_state=_make_nonzero_state(cfg, slot_id=3, seed=5401))
+        x_p_dev = npu_e2e_backend.alloc_buffer(
+            BufferSpec((19, cfg.hidden_size), "bf16", "io"),
+            init_data=_make_x(19, cfg.hidden_size, seed=5402),
+        )
+        x_d_dev = npu_e2e_backend.alloc_buffer(
+            BufferSpec((1, cfg.hidden_size), "bf16", "io"),
+            init_data=_make_x(1, cfg.hidden_size, seed=5403),
+        )
+        try:
+            st_pre_p = npu_e2e_backend.stats()
+            _, p_exec = runner.prefill(s_res, x_p_dev, return_device_buffer=True)
+            st_post_p = npu_e2e_backend.stats()
+            assert p_exec.copy_bytes_h2d == 0
+            assert p_exec.copy_bytes_d2h == 0
+            assert st_post_p["h2d_bytes"] == st_pre_p["h2d_bytes"]
+            assert st_post_p["d2h_bytes"] == st_pre_p["d2h_bytes"]
+
+            dlopen_base = int(st_post_p["aicpu_dlopen_count"])
+            decode_h2d_deltas: list[int] = []
+            decode_d2h_deltas: list[int] = []
+            decode_aicpu_deltas: list[int] = []
+            decode_host_dlopen: list[int] = []
+            for _ in range(4):
+                st_b = npu_e2e_backend.stats()
+                _, d_exec = runner.decode_step(s_res, x_d_dev, return_device_buffer=True)
+                st_a = npu_e2e_backend.stats()
+                decode_h2d_deltas.append(int(st_a["h2d_bytes"]) - int(st_b["h2d_bytes"]))
+                decode_d2h_deltas.append(int(st_a["d2h_bytes"]) - int(st_b["d2h_bytes"]))
+                decode_aicpu_deltas.append(int(st_a["aicpu_dlopen_count"]) - dlopen_base)
+                decode_host_dlopen.append(int(st_a["host_dlopen_count"]))
+                assert d_exec.copy_bytes_h2d == 0
+                assert d_exec.copy_bytes_d2h == 0
+                assert st_a["h2d_bytes"] == st_b["h2d_bytes"]
+                assert st_a["d2h_bytes"] == st_b["d2h_bytes"]
+                assert int(st_a["aicpu_dlopen_count"]) == dlopen_base
+                assert int(st_a["host_dlopen_count"]) == 0
+
+            # Explicit test-observation D2H snapshot (distinct from steady-state decode execution)
+            st_obs_b = npu_e2e_backend.stats()
+            _ = runner.get_slot_state(s_res)
+            st_obs_a = npu_e2e_backend.stats()
+            obs_d2h_bytes = int(st_obs_a["d2h_bytes"]) - int(st_obs_b["d2h_bytes"])
+            expected_state_bytes = (
+                cfg.conv_state_rows * cfg.qkv_width
+                + cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim
+            ) * 4
+            assert obs_d2h_bytes == expected_state_bytes
+
+            e2e_report["cases"]["residency_proof"] = {
+                "passed": True,
+                "init_weight_h2d_bytes": runner.init_weight_h2d_bytes,
+                "steady_state_prefill_h2d_bytes": 0,
+                "steady_state_prefill_d2h_bytes": 0,
+                "steady_state_decode_h2d_bytes": decode_h2d_deltas,
+                "steady_state_decode_d2h_bytes": decode_d2h_deltas,
+                "decode_aicpu_dlopen_delta": decode_aicpu_deltas,
+                "decode_host_dlopen_count": decode_host_dlopen,
+                "test_observation_d2h_bytes": obs_d2h_bytes,
+            }
+        finally:
+            npu_e2e_backend.free_buffer(x_p_dev)
+            npu_e2e_backend.free_buffer(x_d_dev)
+    finally:
+        runner.close()
+        _flush_e2e_report(e2e_report)
+
+
+@pytest.mark.npu
+@pytest.mark.skipif(
+    not os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip(),
+    reason="ASCEND_RT_VISIBLE_DEVICES not set (strict no-NPU isolation)",
+)
+def test_npu_p1_e2e_real_layer0_dual_slot_and_reset(
+    npu_e2e_backend: PyPTOBackend,
+    e2e_report: dict[str, Any],
+) -> None:
+    pt_path, _ = _resolve_real_layer0_paths()
+    if not pt_path.is_file():
+        pytest.skip(f"Real Layer 0 slice not present at {pt_path}")
+
+    cfg = QWEN3_8_27B_GDN_CONFIG
+    weights = load_gdn_layer_weights(pt_path, cfg, strict_bf16=True)
+    runner = PyPTOGdnRunner(npu_e2e_backend, cfg, weights)
+    try:
+        init0 = _make_nonzero_state(cfg, slot_id=0, seed=6101)
+        init1 = _make_nonzero_state(cfg, slot_id=1, seed=6201)
+        s0 = runner.alloc_slot(0, initial_state=init0)
+        s1 = runner.alloc_slot(1, initial_state=init1)
+
+        x0_p = _make_x(19, cfg.hidden_size, seed=6102)
+        x0_d = _make_x(4, cfg.hidden_size, seed=6103)
+        x1_p = _make_x(64, cfg.hidden_size, seed=6202)
+        x1_d = _make_x(4, cfg.hidden_size, seed=6203)
+
+        # Independent golden trajectories for slot 0 and slot 1
+        ref0 = init0.clone()
+        gold0_p, ref0 = gdn_block_prefill(x0_p, weights, cfg, ref0, compute_dtype=torch.float64)
+        gold0_ds = []
+        for i in range(4):
+            gd, ref0 = gdn_block_decode_step(x0_d[i : i + 1], weights, cfg, ref0, compute_dtype=torch.float64)
+            gold0_ds.append(gd)
+
+        ref1 = init1.clone()
+        gold1_p, ref1 = gdn_block_prefill(x1_p, weights, cfg, ref1, compute_dtype=torch.float64)
+        gold1_ds = []
+        for i in range(4):
+            gd, ref1 = gdn_block_decode_step(x1_d[i : i + 1], weights, cfg, ref1, compute_dtype=torch.float64)
+            gold1_ds.append(gd)
+
+        # Interleaved dual-slot execution: slot 0 prefill -> slot 1 prefill -> alternating decode steps
+        out0_p, _ = runner.prefill(s0, x0_p)
+        out1_p, _ = runner.prefill(s1, x1_p)
+        m0_p = evaluate_block_metrics(out0_p, gold0_p, rtol=3e-2, atol=3e-2, min_cos_sim=0.995, max_rel_l2=3e-2)
+        m1_p = evaluate_block_metrics(out1_p, gold1_p, rtol=3e-2, atol=3e-2, min_cos_sim=0.995, max_rel_l2=3e-2)
+        assert m0_p["passed"] and m1_p["passed"]
+
+        slot0_dec_m = []
+        slot1_dec_m = []
+        for i in range(4):
+            o0, _ = runner.decode_step(s0, x0_d[i : i + 1])
+            o1, _ = runner.decode_step(s1, x1_d[i : i + 1])
+            m0 = evaluate_block_metrics(o0, gold0_ds[i], rtol=3e-2, atol=3e-2, min_cos_sim=0.995, max_rel_l2=3e-2)
+            m1 = evaluate_block_metrics(o1, gold1_ds[i], rtol=3e-2, atol=3e-2, min_cos_sim=0.995, max_rel_l2=3e-2)
+            assert m0["passed"] and m1["passed"]
+            slot0_dec_m.append(m0)
+            slot1_dec_m.append(m1)
+
+        snap0 = runner.get_slot_state(s0)
+        snap1 = runner.get_slot_state(s1)
+        m0_c = evaluate_block_metrics(snap0.conv_state, ref0.conv_state.float(), rtol=3e-2, atol=3e-2, min_cos_sim=0.995, max_rel_l2=3e-2)
+        m0_r = evaluate_block_metrics(snap0.recurrent_state, ref0.recurrent_state.float(), rtol=3e-2, atol=3e-2, min_cos_sim=0.995, max_rel_l2=3e-2)
+        m1_c = evaluate_block_metrics(snap1.conv_state, ref1.conv_state.float(), rtol=3e-2, atol=3e-2, min_cos_sim=0.995, max_rel_l2=3e-2)
+        m1_r = evaluate_block_metrics(snap1.recurrent_state, ref1.recurrent_state.float(), rtol=3e-2, atol=3e-2, min_cos_sim=0.995, max_rel_l2=3e-2)
+        assert m0_c["passed"] and m0_r["passed"] and m1_c["passed"] and m1_r["passed"]
+
+        # Reset slot 0 -> zeros, slot 1 state untouched
+        runner.reset_slot(s0)
+        snap0_cleared = runner.get_slot_state(s0)
+        snap1_post_reset = runner.get_slot_state(s1)
+        assert runner.slot_metadata(s0)["seq_pos"] == 0
+        assert float(snap0_cleared.conv_state.abs().max()) == 0.0
+        assert float(snap0_cleared.recurrent_state.abs().max()) == 0.0
+        torch.testing.assert_close(snap1_post_reset.conv_state, snap1.conv_state, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(snap1_post_reset.recurrent_state, snap1.recurrent_state, rtol=0.0, atol=0.0)
+
+        # Rerun slot 0 from zero state & verify against golden + fresh slot run
+        res0_rerun = _run_prefill_and_decode_trajectory(
+            runner,
+            s0,
+            weights,
+            cfg,
+            x0_p,
+            x0_d[:2],
+            GdnRequestState.zeros(cfg, slot_id=0),
+        )
+        assert res0_rerun["passed"]
+
+        s_fresh = runner.alloc_slot(2)
+        res_fresh = _run_prefill_and_decode_trajectory(
+            runner,
+            s_fresh,
+            weights,
+            cfg,
+            x0_p,
+            x0_d[:2],
+            GdnRequestState.zeros(cfg, slot_id=2),
+        )
+        assert res_fresh["passed"]
+        torch.testing.assert_close(
+            res0_rerun["_raw_prefill_out"].float(), res_fresh["_raw_prefill_out"].float(), rtol=0.0, atol=0.0
+        )
+        torch.testing.assert_close(
+            res0_rerun["_raw_final_snap"].recurrent_state,
+            res_fresh["_raw_final_snap"].recurrent_state,
+            rtol=0.0,
+            atol=0.0,
+        )
+
+        # Exception invalidation on slot 0 leaves slot 1 valid and usable
+        with pytest.raises(UnsupportedShapeError):
+            runner.decode_step(s0, torch.zeros((2, cfg.hidden_size), dtype=torch.bfloat16))
+        assert runner.slot_metadata(s0)["is_valid"] is False
+        with pytest.raises(RuntimeError, match="invalidated"):
+            runner.decode_step(s0, x0_d[0:1])
+        assert runner.slot_metadata(s1)["is_valid"] is True
+        o1_extra, _ = runner.decode_step(s1, x1_d[0:1])
+        assert tuple(o1_extra.shape) == (1, cfg.hidden_size)
+        runner.reset_slot(s0)
+        assert runner.slot_metadata(s0)["is_valid"] is True
+
+        e2e_report["cases"]["real_layer0_dual_slot_interleaved"] = {
+            "passed": True,
+            "slot0_prefill": m0_p,
+            "slot0_decodes": slot0_dec_m,
+            "slot0_final_conv": m0_c,
+            "slot0_final_rec": m0_r,
+            "slot1_prefill": m1_p,
+            "slot1_decodes": slot1_dec_m,
+            "slot1_final_conv": m1_c,
+            "slot1_final_rec": m1_r,
+        }
+        e2e_report["cases"]["real_layer0_reset_rerun"] = _strip_raw(res0_rerun)
+    finally:
+        runner.close()
+        _flush_e2e_report(e2e_report)
