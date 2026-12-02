@@ -95,6 +95,13 @@ def _validate_gdn_a5_config(cfg: Qwen38GdnConfig) -> None:
         raise UnsupportedShapeError(
             f"linear_conv_kernel_dim must be >= 2, got {cfg.linear_conv_kernel_dim}"
         )
+    if (
+        isinstance(cfg.rms_norm_eps, bool)
+        or not isinstance(cfg.rms_norm_eps, (int, float))
+        or not math.isfinite(float(cfg.rms_norm_eps))
+        or float(cfg.rms_norm_eps) <= 0.0
+    ):
+        raise UnsupportedShapeError(f"rms_norm_eps must be finite and > 0, got {cfg.rms_norm_eps!r}")
 
 
 def _backend_runtime_name(backend: PyPTOBackend) -> str:
@@ -1107,10 +1114,16 @@ class PyPTOGdnPrefill:
     ) -> CompiledProgramHandle:
         backend_cache = _COMPILED_PROGRAM_CACHE.setdefault(self._backend, {})
         cached = backend_cache.get(spec.program_id)
-        if cached is not None and cached.is_registered:
-            return cached
-        handle = self._backend.compile(spec, build_fn(), build_samples())
-        self._backend.register(handle)
+        if cached is not None:
+            if cached.is_registered:
+                return cached
+            try:
+                return self._backend.register(cached)
+            except CompilationError as exc:
+                if "Unknown compiled program" not in str(exc):
+                    raise
+        prog = self._backend.compile(spec, build_fn(), build_samples())
+        handle = self._backend.register(prog)
         backend_cache[spec.program_id] = handle
         return handle
 

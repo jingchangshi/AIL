@@ -377,6 +377,19 @@ def test_p1_prefill_contract_guards_and_fp16_io_delta_disclosure(tmp_path: Path)
             PyPTOGdnPrefill(backend, QWEN3_8_27B_GDN_CONFIG, out_dtype="int8")
         with pytest.raises(UnsupportedShapeError, match="32"):
             PyPTOGdnPrefill(backend, make_test_gdn_config(key_head_dim=16, value_head_dim=16))
+        for bad_eps in (float("nan"), float("inf")):
+            bad_eps_cfg = replace(QWEN3_8_27B_GDN_CONFIG, rms_norm_eps=bad_eps)
+            with pytest.raises(UnsupportedShapeError, match="rms_norm_eps"):
+                PyPTOGdnPrefill(backend, bad_eps_cfg)
+            with pytest.raises(UnsupportedShapeError, match="rms_norm_eps"):
+                build_conv_norm_gate_program(bad_eps_cfg, 128)
+        for bad_eps in (0.0, -1e-6, float("-inf"), True):
+            bad_eps_cfg = replace(QWEN3_8_27B_GDN_CONFIG)
+            object.__setattr__(bad_eps_cfg, "rms_norm_eps", bad_eps)
+            with pytest.raises(UnsupportedShapeError, match="rms_norm_eps"):
+                PyPTOGdnPrefill(backend, bad_eps_cfg)
+            with pytest.raises(UnsupportedShapeError, match="rms_norm_eps"):
+                build_conv_norm_gate_program(bad_eps_cfg, 128)
 
         prefill = PyPTOGdnPrefill(backend, QWEN3_8_27B_GDN_CONFIG)
         assert prefill.out_dtype == "bf16"
@@ -746,20 +759,35 @@ def test_p1_prefill_dual_instance_shared_backend_and_eps_key(
         assert r1._conv_programs[seq_len].is_registered is True
         assert r3._conv_programs[seq_len].is_registered is True
 
+        assert r1._conv_programs[seq_len] is r2._conv_programs[seq_len]
+        orig_conv_handle = r1._conv_programs[seq_len]
         backend.unregister(r1._conv_programs[seq_len])
         assert worker.unregister_calls == 1
         assert not r1._conv_programs[seq_len].is_registered
+        assert not r2._conv_programs[seq_len].is_registered
 
         r2.prepare(seq_len)
-        assert compile_calls == 4
+        assert compile_calls == 3
         assert worker.register_calls == 4
+        assert r2._conv_programs[seq_len] is orig_conv_handle
+        assert r1._conv_programs[seq_len] is orig_conv_handle
+        assert r1._conv_programs[seq_len].is_registered is True
         assert r2._conv_programs[seq_len].is_registered is True
 
         r1.prepare(seq_len)
-        assert compile_calls == 4
+        assert compile_calls == 3
         assert worker.register_calls == 4
-        assert r1._conv_programs[seq_len].is_registered is True
-        assert r1._conv_programs[seq_len] is r2._conv_programs[seq_len]
+        r1.run_prefill_core(**bufs, seq_len=seq_len)
+        r2.run_prefill_core(**bufs, seq_len=seq_len)
+        assert len(worker.runs) == 8
+
+        # If a cached handle is no longer present in backend._programs, prepare() falls back to recompile.
+        backend._programs.pop(r3._conv_programs[seq_len].program_id, None)
+        assert not r3._conv_programs[seq_len].is_registered
+        r3.prepare(seq_len)
+        assert r3._conv_programs[seq_len].is_registered is True
+        assert compile_calls == 4
+        assert worker.register_calls == 5
 
         for buf in bufs.values():
             backend.free_buffer(buf)
