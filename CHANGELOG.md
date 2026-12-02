@@ -1,5 +1,16 @@
 # Changelog
 
+## AIL v0.4 P0.1 收口补测与 P1 CPU 侧研发启动 — 2026-12-02
+
+- **P0.1 人工审阅结论与正式补测**：
+  - 项目负责人接受 P0.1 软件工程实现、AgentGates 集成、自动换卡、主动设备探测设计与本地正式部署成果；授权将 AIL 设备池扩展至物理 Card 0/1/2（禁止跨项目改动与擅自 Reset）。
+  - 统一 `Makefile` 显式设备（`AIL_NPU_DEVICE_ID`）与默认 `run-pool --verify-requirements` 验收路径；在 `AgentGates` 分支补充共享 `deps:`/`venv:` 资源互斥锁。
+  - 完成 `ail-npu-build` 缺失产物真实重建（Receipt `24224f3990bb5fdca1b403a966395bef`）与缓存命中（Receipt `7610d5a8af5f98082985b04fc50e6644`）验证；在恢复空闲健康的物理 Card 0 上完成 `probe-devices --active` 与 `make gate-device` 实机联合验证（Receipt `4ae89b9f2dc7377f3f7d00869140a637` `PASS`）。Card 1/2 保持 `Alarm (8C4BA00C)`，`MULTI-CARD-LIVE` 与 `P0-DT` 保持 `NOT_RUN / BLOCKED`。
+- **P1 CPU 侧研发与 MK2 调研（零 NPU 声明）**：
+  - 完成 `Qwen/Qwen3.8-27B@1d4bf0f` Layer 0 最小 BF16 `linear_attn` 权重切片（221.02 MiB）受限 HTTP `206` Range 下载与验证。
+  - 新增 `ail/models/qwen3_8_gdn/`（`config.py`、`state.py`、`weights.py`、`golden.py`）与 `tests/p1/test_gdn_p1_cpu.py`，覆盖单请求状态契约、BF16/FP64 独立 Golden 及 Prefill/Decode 数值等价性。
+  - 输出 `docs/p1_a5_blocker_analysis.md` 与 `docs/mk2_gdn_experiment_design.md`。
+
 ## AIL v0.4 P0.1 工程迁移至 AgentGates — 2026-12-02
 
 - **工程执行迁移至外部 AgentGates（`ail-npu`）**：
