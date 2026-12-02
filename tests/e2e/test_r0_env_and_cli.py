@@ -253,10 +253,12 @@ def test_t1_r0_05_makefile_targets_and_env_ordering(
         )
         assert gate_dry.returncode == 0, gate_dry.stderr
         assert "agent_gates" in gate_dry.stdout
+        assert "run-pool" in gate_dry.stdout
         assert "--adapter ail-npu" in gate_dry.stdout
         assert gate_id in gate_dry.stdout
         assert "--evidence-root" in gate_dry.stdout
-        assert "--device-id" in gate_dry.stdout
+        assert "--device-pool" in gate_dry.stdout
+        assert "--verify-requirements" in gate_dry.stdout
 
 
 # ---------------------------------------------------------------------------
