@@ -389,13 +389,20 @@ def gdn_in_proj_z_tile(
 def gdn_short_conv_tile(
     qkv_tile: pl.Tensor[[1, TILE_C_CONV], pl.FP32],
     conv_w: pl.Tensor[[CONV_K, QW], pl.BF16],
-    conv_state_tile: pl.InOut[pl.Tensor[[CONV_STATE_R, TILE_C_CONV], pl.FP32]],
+    cs_r0: pl.InOut[pl.Tensor[[1, TILE_C_CONV], pl.FP32]],
+    cs_r1: pl.InOut[pl.Tensor[[1, TILE_C_CONV], pl.FP32]],
+    cs_r2: pl.InOut[pl.Tensor[[1, TILE_C_CONV], pl.FP32]],
     qkv_conv_tile: pl.Out[pl.Tensor[[1, TILE_C_CONV], pl.FP32]],
     c0: pl.Scalar[pl.INDEX],
-) -> tuple[pl.Tensor[[CONV_STATE_R, TILE_C_CONV], pl.FP32], pl.Tensor[[1, TILE_C_CONV], pl.FP32]]:
-    s0 = pl.load(conv_state_tile, [0, 0], [1, TILE_C_CONV])
-    s1 = pl.load(conv_state_tile, [1, 0], [1, TILE_C_CONV])
-    s2 = pl.load(conv_state_tile, [2, 0], [1, TILE_C_CONV])
+) -> tuple[
+    pl.Tensor[[1, TILE_C_CONV], pl.FP32],
+    pl.Tensor[[1, TILE_C_CONV], pl.FP32],
+    pl.Tensor[[1, TILE_C_CONV], pl.FP32],
+    pl.Tensor[[1, TILE_C_CONV], pl.FP32],
+]:
+    s0 = pl.load(cs_r0, [0, 0], [1, TILE_C_CONV])
+    s1 = pl.load(cs_r1, [0, 0], [1, TILE_C_CONV])
+    s2 = pl.load(cs_r2, [0, 0], [1, TILE_C_CONV])
     x0 = pl.load(qkv_tile, [0, 0], [1, TILE_C_CONV])
     w0 = pl.cast(pl.load(conv_w, [0, c0], [1, TILE_C_CONV]), pl.FP32)
     w1 = pl.cast(pl.load(conv_w, [1, c0], [1, TILE_C_CONV]), pl.FP32)
@@ -404,10 +411,10 @@ def gdn_short_conv_tile(
     acc = pl.add(pl.add(pl.mul(s0, w0), pl.mul(s1, w1)), pl.add(pl.mul(s2, w2), pl.mul(x0, w3)))
     silu = pl.mul(acc, pl.recip(pl.add(pl.exp(pl.neg(acc)), 1.0), high_precision=True))
     qkv_conv_tile = pl.store(silu, [0, 0], qkv_conv_tile)
-    conv_state_tile = pl.store(s1, [0, 0], conv_state_tile)
-    conv_state_tile = pl.store(s2, [1, 0], conv_state_tile)
-    conv_state_tile = pl.store(x0, [2, 0], conv_state_tile)
-    return conv_state_tile, qkv_conv_tile
+    cs_r0 = pl.store(s1, [0, 0], cs_r0)
+    cs_r1 = pl.store(s2, [0, 0], cs_r1)
+    cs_r2 = pl.store(x0, [0, 0], cs_r2)
+    return cs_r0, cs_r1, cs_r2, qkv_conv_tile
 
 
 @pl.function(type=pl.FunctionType.InCore)
@@ -792,10 +799,16 @@ class GdnAutoTiledProgram:
         for ci in pl.parallel(QW // TILE_C_CONV):
             c0: pl.Scalar[pl.INDEX] = ci * TILE_C_CONV
             qkv_view = pl.tensor.slice(qkv, [1, TILE_C_CONV], [0, c0])
-            cs_view = pl.tensor.slice(conv_state, [CONV_STATE_R, TILE_C_CONV], [0, c0])
+            cs_r0 = pl.tensor.slice(conv_state, [1, TILE_C_CONV], [0, c0])
+            cs_r1 = pl.tensor.slice(conv_state, [1, TILE_C_CONV], [1, c0])
+            cs_r2 = pl.tensor.slice(conv_state, [1, TILE_C_CONV], [2, c0])
             conv_tile = pl.tensor.create([1, TILE_C_CONV], pl.FP32)
-            cs_upd, conv_res = gdn_short_conv_tile(qkv_view, conv_w, cs_view, conv_tile, c0)
-            conv_state = pl.tensor.assemble(conv_state, cs_upd, [0, c0])
+            cs0_upd, cs1_upd, cs2_upd, conv_res = gdn_short_conv_tile(
+                qkv_view, conv_w, cs_r0, cs_r1, cs_r2, conv_tile, c0
+            )
+            conv_state = pl.tensor.assemble(conv_state, cs0_upd, [0, c0])
+            conv_state = pl.tensor.assemble(conv_state, cs1_upd, [1, c0])
+            conv_state = pl.tensor.assemble(conv_state, cs2_upd, [2, c0])
             qkv_conv = pl.tensor.assemble(qkv_conv, conv_res, [0, c0])
 
         for qki in pl.parallel(H_KEY // QK_HEAD_TILE):
@@ -1275,13 +1288,20 @@ class GdnManualFineProgram:
         self,
         qkv_tile: pl.Tensor[[1, TILE_C_CONV], pl.FP32],
         conv_w: pl.Tensor[[CONV_K, QW], pl.BF16],
-        conv_state_tile: pl.InOut[pl.Tensor[[CONV_STATE_R, TILE_C_CONV], pl.FP32]],
+        cs_r0: pl.InOut[pl.Tensor[[1, TILE_C_CONV], pl.FP32]],
+        cs_r1: pl.InOut[pl.Tensor[[1, TILE_C_CONV], pl.FP32]],
+        cs_r2: pl.InOut[pl.Tensor[[1, TILE_C_CONV], pl.FP32]],
         qkv_conv_tile: pl.Out[pl.Tensor[[1, TILE_C_CONV], pl.FP32]],
         c0: pl.Scalar[pl.INDEX],
-    ) -> tuple[pl.Tensor[[CONV_STATE_R, TILE_C_CONV], pl.FP32], pl.Tensor[[1, TILE_C_CONV], pl.FP32]]:
-        s0 = pl.load(conv_state_tile, [0, 0], [1, TILE_C_CONV])
-        s1 = pl.load(conv_state_tile, [1, 0], [1, TILE_C_CONV])
-        s2 = pl.load(conv_state_tile, [2, 0], [1, TILE_C_CONV])
+    ) -> tuple[
+        pl.Tensor[[1, TILE_C_CONV], pl.FP32],
+        pl.Tensor[[1, TILE_C_CONV], pl.FP32],
+        pl.Tensor[[1, TILE_C_CONV], pl.FP32],
+        pl.Tensor[[1, TILE_C_CONV], pl.FP32],
+    ]:
+        s0 = pl.load(cs_r0, [0, 0], [1, TILE_C_CONV])
+        s1 = pl.load(cs_r1, [0, 0], [1, TILE_C_CONV])
+        s2 = pl.load(cs_r2, [0, 0], [1, TILE_C_CONV])
         x0 = pl.load(qkv_tile, [0, 0], [1, TILE_C_CONV])
         w0 = pl.cast(pl.load(conv_w, [0, c0], [1, TILE_C_CONV]), pl.FP32)
         w1 = pl.cast(pl.load(conv_w, [1, c0], [1, TILE_C_CONV]), pl.FP32)
@@ -1290,10 +1310,10 @@ class GdnManualFineProgram:
         acc = pl.add(pl.add(pl.mul(s0, w0), pl.mul(s1, w1)), pl.add(pl.mul(s2, w2), pl.mul(x0, w3)))
         silu = pl.mul(acc, pl.recip(pl.add(pl.exp(pl.neg(acc)), 1.0), high_precision=True))
         qkv_conv_tile = pl.store(silu, [0, 0], qkv_conv_tile)
-        conv_state_tile = pl.store(s1, [0, 0], conv_state_tile)
-        conv_state_tile = pl.store(s2, [1, 0], conv_state_tile)
-        conv_state_tile = pl.store(x0, [2, 0], conv_state_tile)
-        return conv_state_tile, qkv_conv_tile
+        cs_r0 = pl.store(s1, [0, 0], cs_r0)
+        cs_r1 = pl.store(s2, [0, 0], cs_r1)
+        cs_r2 = pl.store(x0, [0, 0], cs_r2)
+        return cs_r0, cs_r1, cs_r2, qkv_conv_tile
 
     @pl.function(type=pl.FunctionType.InCore)
     def qk_norm_tile(
@@ -1484,18 +1504,24 @@ class GdnManualFineProgram:
             for ci in pl.parallel(QW // TILE_C_CONV):
                 c0: pl.Scalar[pl.INDEX] = ci * TILE_C_CONV
                 qkv_view = pl.tensor.slice(qkv, [1, TILE_C_CONV], [0, c0])
-                cs_view = pl.tensor.slice(conv_state, [CONV_STATE_R, TILE_C_CONV], [0, c0])
+                cs_r0 = pl.tensor.slice(conv_state, [1, TILE_C_CONV], [0, c0])
+                cs_r1 = pl.tensor.slice(conv_state, [1, TILE_C_CONV], [1, c0])
+                cs_r2 = pl.tensor.slice(conv_state, [1, TILE_C_CONV], [2, c0])
                 conv_view = pl.tensor.slice(qkv_conv, [1, TILE_C_CONV], [0, c0])
-                (cs_upd, conv_res), tid = pl.submit(
+                (cs0_upd, cs1_upd, cs2_upd, conv_res), tid = pl.submit(
                     self.short_conv_tile,
                     qkv_view,
                     conv_w,
-                    cs_view,
+                    cs_r0,
+                    cs_r1,
+                    cs_r2,
                     conv_view,
                     c0,
                     deps=[pl.array.get_element(qkv_tids, ci)],
                 )
-                conv_state = pl.tensor.assemble(conv_state, cs_upd, [0, c0])
+                conv_state = pl.tensor.assemble(conv_state, cs0_upd, [0, c0])
+                conv_state = pl.tensor.assemble(conv_state, cs1_upd, [1, c0])
+                conv_state = pl.tensor.assemble(conv_state, cs2_upd, [2, c0])
                 qkv_conv = pl.tensor.assemble(qkv_conv, conv_res, [0, c0])
                 conv_tids = pl.array.update_element(conv_tids, ci, tid)
 

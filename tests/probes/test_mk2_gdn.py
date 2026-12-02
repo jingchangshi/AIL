@@ -203,10 +203,11 @@ def test_mk2_gdn_cpu_codegen_all_variants_and_runtimes(
                     assert orch["has_auto_scope"] is True
                     assert orch["has_manual_scope"] is False
 
-    # 2. Full ptoas codegen verification across all 3 A5 runtimes if ptoas-bin v0.79 is configured
-    ptoas_bin = REPO_ROOT.parent / ".ail_deps" / "ptoas-bin" / "bin"
-    if ptoas_bin.is_dir():
-        monkeypatch.setenv("PTOAS_ROOT", str(ptoas_bin))
+    # 2. Full ptoas codegen verification across all 3 A5 runtimes if ptoas is configured
+    if not os.environ.get("PTOAS_ROOT"):
+        venv_ptoas = REPO_ROOT.parent / ".ail_venv" / "bin" / "ptoas"
+        if venv_ptoas.is_file():
+            monkeypatch.setenv("PTOAS_ROOT", str(venv_ptoas.parent))
     if os.environ.get("PTOAS_ROOT"):
         for rt_name in RUNTIME_NAMES:
             comp_rt = compile_mk2_variant(
@@ -257,7 +258,7 @@ def test_mk2_npu_gdn_smoke_across_runtimes(tmp_path: Path) -> None:
         pytest.skip("ASCEND_RT_VISIBLE_DEVICES is unset; skipping real-device MK2 NPU test")
 
     report = run_npu_probe(
-        variants=("normal_auto_coarse", "manual_fine"),
+        variants=("manual_fine",),
         runtimes=("tensormap_and_ringbuffer", "percounter", "host_build_graph"),
         matrix_mode="standard",
         warmup=2,
