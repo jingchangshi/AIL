@@ -32,11 +32,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 import math
+from weakref import WeakKeyDictionary
 
 import pypto.language as pl
 import torch
 
-from ail.backends.pypto.backend import PyPTOBackend
+from ail.backends.pypto.backend import PyPTOBackend, _resolve_runtime_name
 from ail.backends.pypto.dtypes import (
     A5_CUBE_FRACTAL_ALIGN,
     ail_dtype_to_pypto,
@@ -52,6 +53,9 @@ LANE_ROWS = CHUNK_TILE // AIV_LANES
 BLOCK_TILE = 16
 ND_IN = BLOCK_TILE.bit_length() - 2
 SOFTPLUS_LINEAR = 20.0
+_COMPILED_PROGRAM_CACHE: WeakKeyDictionary[PyPTOBackend, dict[str, CompiledProgramHandle]] = (
+    WeakKeyDictionary()
+)
 
 FP16_IO_BOUNDARIES: tuple[str, ...] = (
     "v_conv (short_conv -> wy_fast): FP32 -> FP16",
@@ -91,6 +95,26 @@ def _validate_gdn_a5_config(cfg: Qwen38GdnConfig) -> None:
         raise UnsupportedShapeError(
             f"linear_conv_kernel_dim must be >= 2, got {cfg.linear_conv_kernel_dim}"
         )
+
+
+def _backend_runtime_name(backend: PyPTOBackend) -> str:
+    target = getattr(backend, "target", None) or getattr(backend, "_target", None)
+    target_rt: str | None = None
+    if target is not None and hasattr(target, "runtime_kind"):
+        target_rt = _resolve_runtime_name(str(target.runtime_kind))
+    raw_rt = getattr(backend, "_runtime_name", None)
+    runtime_name: str | None = None
+    if isinstance(raw_rt, str) and raw_rt.strip():
+        runtime_name = _resolve_runtime_name(raw_rt)
+    if runtime_name is not None and target_rt is not None and runtime_name != target_rt:
+        raise CompilationError(
+            f"PyPTOBackend runtime mismatch: _runtime_name={runtime_name!r} "
+            f"!= target.runtime_kind={target_rt!r}"
+        )
+    resolved = runtime_name or target_rt
+    if resolved is None:
+        raise CompilationError("Unable to determine PyPTOBackend runtime_kind")
+    return resolved
 
 
 def _padded_seq_len(seq_len: int) -> int:
@@ -963,12 +987,18 @@ class PyPTOGdnPrefill:
             raise TypeError(f"Expected PyPTOBackend, got {type(backend).__name__}")
         _validate_gdn_a5_config(config)
 
-        req_rt = runtime.strip()
-        if req_rt == "simpler":
-            req_rt = "tensormap_and_ringbuffer"
+        if not isinstance(runtime, str):
+            raise TypeError(f"runtime must be a str, got {type(runtime).__name__}")
+        req_rt = _resolve_runtime_name(runtime)
         if req_rt != "tensormap_and_ringbuffer":
             raise CompilationError(
                 f"PyPTOGdnPrefill supports runtime='tensormap_and_ringbuffer', got {runtime!r}"
+            )
+        backend_runtime = _backend_runtime_name(backend)
+        if backend_runtime != req_rt:
+            raise CompilationError(
+                f"PyPTOGdnPrefill requires backend runtime {req_rt!r}, "
+                f"got PyPTOBackend runtime {backend_runtime!r}"
             )
 
         norm_out = normalize_dtype_name(out_dtype)
@@ -997,6 +1027,10 @@ class PyPTOGdnPrefill:
     @property
     def runtime(self) -> str:
         return self._runtime
+
+    @property
+    def out_dtype(self) -> str:
+        return self._default_out_dtype
 
     def _ensure_constants(self) -> tuple[BufferHandle, BufferHandle, BufferHandle, BufferHandle]:
         if self._constants is not None and all(h.is_valid for h in self._constants):
@@ -1065,6 +1099,21 @@ class PyPTOGdnPrefill:
         self._scratch_by_tpad[t_pad] = scratch
         return scratch
 
+    def _get_or_compile_program(
+        self,
+        spec: ProgramSpec,
+        build_fn: Callable[[], Callable[..., object]],
+        build_samples: Callable[[], tuple[object, ...]],
+    ) -> CompiledProgramHandle:
+        backend_cache = _COMPILED_PROGRAM_CACHE.setdefault(self._backend, {})
+        cached = backend_cache.get(spec.program_id)
+        if cached is not None and cached.is_registered:
+            return cached
+        handle = self._backend.compile(spec, build_fn(), build_samples())
+        self._backend.register(handle)
+        backend_cache[spec.program_id] = handle
+        return handle
+
     def _ensure_conv_program(self, seq_len: int) -> CompiledProgramHandle:
         cached = self._conv_programs.get(seq_len)
         if cached is not None and cached.is_registered:
@@ -1076,37 +1125,42 @@ class PyPTOGdnPrefill:
         k_conv = cfg.linear_conv_kernel_dim
         qkv_width = cfg.qkv_width
         t_pad = _padded_seq_len(seq_len)
+        eps_key = f"{float(cfg.rms_norm_eps):.17g}"
+        eps_id = eps_key.replace("-", "m").replace("+", "p").replace(".", "d")
 
         spec = ProgramSpec(
             program_id=(
-                f"p1_gdn_conv_norm_gate_t{seq_len}_h{h}_hg{hg}_d{dk}x{dv}_k{k_conv}"
+                f"p1_gdn_conv_norm_gate_t{seq_len}_h{h}_hg{hg}_d{dk}x{dv}"
+                f"_k{k_conv}_eps{eps_id}_{self._runtime}"
             ),
             kernel_name="gdn_prefill_conv_norm_gate",
             dtype="bf16",
             shape_bucket=(seq_len, qkv_width, h, hg, dk, dv),
             extra_key=(
                 f"t_pad={t_pad}",
+                f"rms_norm_eps={eps_key}",
                 "io_state=bf16_io_fp32_state",
                 f"runtime={self._runtime}",
             ),
         )
-        fn = build_conv_norm_gate_program(cfg, seq_len)
-        samples = (
-            torch.empty((seq_len, qkv_width), dtype=torch.bfloat16),
-            torch.empty((seq_len, h), dtype=torch.bfloat16),
-            torch.empty((seq_len, h), dtype=torch.bfloat16),
-            torch.empty((qkv_width, 1, k_conv), dtype=torch.bfloat16),
-            torch.empty((h,), dtype=torch.bfloat16),
-            torch.empty((h,), dtype=torch.bfloat16),
-            torch.empty((k_conv - 1, qkv_width), dtype=torch.float32),
-            torch.empty((t_pad, hg, dk), dtype=torch.float16),
-            torch.empty((t_pad, hg, dk), dtype=torch.float16),
-            torch.empty((t_pad, h, dv), dtype=torch.float16),
-            torch.empty((h, t_pad), dtype=torch.float32),
-            torch.empty((t_pad, h), dtype=torch.float32),
+        handle = self._get_or_compile_program(
+            spec,
+            lambda: build_conv_norm_gate_program(cfg, seq_len),
+            lambda: (
+                torch.empty((seq_len, qkv_width), dtype=torch.bfloat16),
+                torch.empty((seq_len, h), dtype=torch.bfloat16),
+                torch.empty((seq_len, h), dtype=torch.bfloat16),
+                torch.empty((qkv_width, 1, k_conv), dtype=torch.bfloat16),
+                torch.empty((h,), dtype=torch.bfloat16),
+                torch.empty((h,), dtype=torch.bfloat16),
+                torch.empty((k_conv - 1, qkv_width), dtype=torch.float32),
+                torch.empty((t_pad, hg, dk), dtype=torch.float16),
+                torch.empty((t_pad, hg, dk), dtype=torch.float16),
+                torch.empty((t_pad, h, dv), dtype=torch.float16),
+                torch.empty((h, t_pad), dtype=torch.float32),
+                torch.empty((t_pad, h), dtype=torch.float32),
+            ),
         )
-        handle = self._backend.compile(spec, fn, samples)
-        self._backend.register(handle)
         self._conv_programs[seq_len] = handle
         return handle
 
@@ -1135,7 +1189,7 @@ class PyPTOGdnPrefill:
         spec = ProgramSpec(
             program_id=(
                 f"p1_gdn_delta_rule_t{seq_len}_out{out_dtype}_flat{int(flat_out)}"
-                f"_h{h}_hg{hg}_d{dk}x{dv}"
+                f"_h{h}_hg{hg}_d{dk}x{dv}_{self._runtime}"
             ),
             kernel_name="gdn_delta_rule_prefill",
             dtype=out_dtype,
@@ -1147,24 +1201,25 @@ class PyPTOGdnPrefill:
                 f"runtime={self._runtime}",
             ),
         )
-        fn = build_delta_rule_prefill_program(
-            cfg, seq_len, out_dtype=out_dtype, flat_out=flat_out
+        handle = self._get_or_compile_program(
+            spec,
+            lambda: build_delta_rule_prefill_program(
+                cfg, seq_len, out_dtype=out_dtype, flat_out=flat_out
+            ),
+            lambda: (
+                torch.empty((t_pad, hg, dk), dtype=torch.float16),
+                torch.empty((t_pad, hg, dk), dtype=torch.float16),
+                torch.empty((t_pad, h, dv), dtype=torch.float16),
+                torch.empty((h, t_pad), dtype=torch.float32),
+                torch.empty((t_pad, h), dtype=torch.float32),
+                torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float32),
+                torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float32),
+                torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float16),
+                torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float16),
+                torch.empty((h, dk, dv), dtype=torch.float32),
+                torch.empty(out_shape, dtype=out_torch),
+            ),
         )
-        samples = (
-            torch.empty((t_pad, hg, dk), dtype=torch.float16),
-            torch.empty((t_pad, hg, dk), dtype=torch.float16),
-            torch.empty((t_pad, h, dv), dtype=torch.float16),
-            torch.empty((h, t_pad), dtype=torch.float32),
-            torch.empty((t_pad, h), dtype=torch.float32),
-            torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float32),
-            torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float32),
-            torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float16),
-            torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float16),
-            torch.empty((h, dk, dv), dtype=torch.float32),
-            torch.empty(out_shape, dtype=out_torch),
-        )
-        handle = self._backend.compile(spec, fn, samples)
-        self._backend.register(handle)
         self._delta_programs[key] = handle
         return handle
 
@@ -1194,7 +1249,7 @@ class PyPTOGdnPrefill:
         spec = ProgramSpec(
             program_id=(
                 f"p1_gdn_delta_pack_t{seq_len}_{q_dtype}_{k_dtype}_{v_dtype}"
-                f"_{beta_dtype}_{g_dtype}_h{h}_hg{hg}_d{dk}x{dv}"
+                f"_{beta_dtype}_{g_dtype}_h{h}_hg{hg}_d{dk}x{dv}_{self._runtime}"
             ),
             kernel_name="gdn_delta_rule_pack",
             dtype=q_dtype,
@@ -1205,29 +1260,30 @@ class PyPTOGdnPrefill:
                 f"runtime={self._runtime}",
             ),
         )
-        fn = build_delta_rule_pack_program(
-            cfg,
-            seq_len,
-            q_dtype=q_dtype,
-            k_dtype=k_dtype,
-            v_dtype=v_dtype,
-            beta_dtype=beta_dtype,
-            g_dtype=g_dtype,
+        handle = self._get_or_compile_program(
+            spec,
+            lambda: build_delta_rule_pack_program(
+                cfg,
+                seq_len,
+                q_dtype=q_dtype,
+                k_dtype=k_dtype,
+                v_dtype=v_dtype,
+                beta_dtype=beta_dtype,
+                g_dtype=g_dtype,
+            ),
+            lambda: (
+                torch.empty((seq_len, hg, dk), dtype=_torch_dt(q_dtype)),
+                torch.empty((seq_len, hg, dk), dtype=_torch_dt(k_dtype)),
+                torch.empty((seq_len, h, dv), dtype=_torch_dt(v_dtype)),
+                torch.empty((seq_len, h), dtype=_torch_dt(beta_dtype)),
+                torch.empty((seq_len, h), dtype=_torch_dt(g_dtype)),
+                torch.empty((t_pad, hg, dk), dtype=torch.float16),
+                torch.empty((t_pad, hg, dk), dtype=torch.float16),
+                torch.empty((t_pad, h, dv), dtype=torch.float16),
+                torch.empty((h, t_pad), dtype=torch.float32),
+                torch.empty((t_pad, h), dtype=torch.float32),
+            ),
         )
-        samples = (
-            torch.empty((seq_len, hg, dk), dtype=_torch_dt(q_dtype)),
-            torch.empty((seq_len, hg, dk), dtype=_torch_dt(k_dtype)),
-            torch.empty((seq_len, h, dv), dtype=_torch_dt(v_dtype)),
-            torch.empty((seq_len, h), dtype=_torch_dt(beta_dtype)),
-            torch.empty((seq_len, h), dtype=_torch_dt(g_dtype)),
-            torch.empty((t_pad, hg, dk), dtype=torch.float16),
-            torch.empty((t_pad, hg, dk), dtype=torch.float16),
-            torch.empty((t_pad, h, dv), dtype=torch.float16),
-            torch.empty((h, t_pad), dtype=torch.float32),
-            torch.empty((t_pad, h), dtype=torch.float32),
-        )
-        handle = self._backend.compile(spec, fn, samples)
-        self._backend.register(handle)
         self._pack_programs[key] = handle
         return handle
 

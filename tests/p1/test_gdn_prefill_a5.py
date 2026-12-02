@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import importlib.util
 import json
 import os
@@ -17,6 +17,7 @@ import torch
 
 from ail.backends.pypto import PyPTOBackend
 from ail.backends.pypto.dtypes import compute_numeric_metrics
+import ail.backends.pypto.gdn_prefill as gdn_prefill_mod
 from ail.backends.pypto.gdn_prefill import (
     CHUNK_TILE,
     FP16_IO_BOUNDARIES,
@@ -320,7 +321,7 @@ def test_p1_reproduce_chunk_o_pipe_a5_blocker_and_unblock_compile(
     h, hg = cfg.linear_num_value_heads, cfg.linear_num_key_heads
     dk, dv = cfg.linear_key_head_dim, cfg.linear_value_head_dim
     k_conv = cfg.linear_conv_kernel_dim
-    for seq_len in (19, 64, 128, 130):
+    for seq_len in (2, 3, 19, 64, 128, 129, 130):
         t_pad = ((seq_len + CHUNK_TILE - 1) // CHUNK_TILE) * CHUNK_TILE
         fn_conv = build_conv_norm_gate_program(cfg, seq_len)
         c1 = fn_conv.compile(
@@ -378,6 +379,7 @@ def test_p1_prefill_contract_guards_and_fp16_io_delta_disclosure(tmp_path: Path)
             PyPTOGdnPrefill(backend, make_test_gdn_config(key_head_dim=16, value_head_dim=16))
 
         prefill = PyPTOGdnPrefill(backend, QWEN3_8_27B_GDN_CONFIG)
+        assert prefill.out_dtype == "bf16"
         for bad_t in (0, -4, True):
             with pytest.raises(UnsupportedShapeError):
                 prefill.prepare(bad_t)  # type: ignore[arg-type]
@@ -417,6 +419,38 @@ def test_p1_prefill_contract_guards_and_fp16_io_delta_disclosure(tmp_path: Path)
     finally:
         backend.close()
 
+    b_hbg = PyPTOBackend(
+        target=BackendTarget("ascend950", "onboard", "host_build_graph", 0),
+        compile_root=tmp_path / "compile_hbg",
+        worker_factory=lambda _t, _r: _MockChipWorker(),
+        save_kernels=False,
+    )
+    b_pc = PyPTOBackend(
+        target=BackendTarget("ascend950", "onboard", "percounter", 0),
+        compile_root=tmp_path / "compile_pc",
+        worker_factory=lambda _t, _r: _MockChipWorker(),
+        save_kernels=False,
+    )
+    b_simpler = PyPTOBackend(
+        target=BackendTarget("ascend950", "onboard", "simpler", 0),
+        compile_root=tmp_path / "compile_simpler",
+        worker_factory=lambda _t, _r: _MockChipWorker(),
+        save_kernels=False,
+    )
+    try:
+        with pytest.raises(CompilationError, match="runtime"):
+            PyPTOGdnPrefill(b_hbg, QWEN3_8_27B_GDN_CONFIG)
+        with pytest.raises(CompilationError, match="runtime"):
+            PyPTOGdnPrefill(b_pc, QWEN3_8_27B_GDN_CONFIG)
+        assert (
+            PyPTOGdnPrefill(b_simpler, QWEN3_8_27B_GDN_CONFIG, runtime="simpler").runtime
+            == "tensormap_and_ringbuffer"
+        )
+    finally:
+        b_hbg.close()
+        b_pc.close()
+        b_simpler.close()
+
     # Quantify FP16-IO subpath (CHUNK_TILE=128 + tail padding) vs pure FP64 golden (chunk_size=64)
     gdn_dir = _resolve_pypto_lib_gdn_dir()
     if gdn_dir is None:
@@ -440,7 +474,7 @@ def test_p1_prefill_contract_guards_and_fp16_io_delta_disclosure(tmp_path: Path)
         cfg = QWEN3_8_27B_GDN_CONFIG
         h, hg = cfg.linear_num_value_heads, cfg.linear_num_key_heads
         dk, dv = cfg.linear_key_head_dim, cfg.linear_value_head_dim
-        for seq_len in (19, 64, 130):
+        for seq_len in (2, 3, 19, 64, 129, 130):
             inp = _make_prefill_core_inputs(seq_len, seed=500 + seq_len, nonzero_state=True, low_decay=True)
             o_gold, conv_gold, rec_gold = _golden_prefill_core(inp)
 
@@ -488,6 +522,249 @@ def test_p1_prefill_contract_guards_and_fp16_io_delta_disclosure(tmp_path: Path)
         for p in added:
             if p in sys.path:
                 sys.path.remove(p)
+
+
+@pytest.mark.cpu
+def test_p1_prefill_dual_instance_shared_backend_and_eps_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify dual PyPTOGdnPrefill instances share compiled programs safely and isolate rms_norm_eps."""
+    cfg = QWEN3_8_27B_GDN_CONFIG
+    seq_len = 128
+    t_pad = ((seq_len + CHUNK_TILE - 1) // CHUNK_TILE) * CHUNK_TILE
+    h, hg = cfg.linear_num_value_heads, cfg.linear_num_key_heads
+    dk, dv = cfg.linear_key_head_dim, cfg.linear_value_head_dim
+    k_conv = cfg.linear_conv_kernel_dim
+
+    class _DummyParamInfo:
+        def __init__(self, name: str, direction: str, shape: tuple[int, ...], dtype: str) -> None:
+            self.name = name
+            self.direction = direction
+            self.shape = shape
+            self.dtype = dtype
+
+    class _DummyReg:
+        def __init__(self, compiled: Any, worker: Any) -> None:
+            self._compiled = compiled
+            self._worker = worker
+            self.closed = False
+
+        def unregister(self) -> None:
+            self.closed = True
+            self._worker.unregister_calls += 1
+
+        def _mark_closed(self) -> None:
+            self.closed = True
+
+        def __call__(self, *args: Any) -> None:
+            if self.closed:
+                raise RuntimeError("RegistrationHandle closed")
+            self._worker.runs.append((self._compiled.kernel_name, len(args)))
+
+    class _DummyCompiled:
+        def __init__(
+            self,
+            kernel_name: str,
+            param_infos: tuple[_DummyParamInfo, ...],
+            out_idx: tuple[int, ...],
+        ) -> None:
+            self.kernel_name = kernel_name
+            self.output_dir = str(tmp_path)
+            self.platform = "a5"
+            self.runtime_name = "tensormap_and_ringbuffer"
+            self.chip_callable = object()
+            self._param_infos = param_infos
+            self._out_idx = out_idx
+
+        def _get_metadata(
+            self,
+        ) -> tuple[tuple[_DummyParamInfo, ...], tuple[int, ...], tuple[Any, ...]]:
+            return self._param_infos, self._out_idx, ()
+
+        def _host_tensor_indices(self) -> tuple[int, ...]:
+            return ()
+
+    class _DummyWorker:
+        def __init__(self) -> None:
+            self.aicpu_dlopen_count = 0
+            self.host_dlopen_count = 0
+            self.register_calls = 0
+            self.unregister_calls = 0
+            self.runs: list[tuple[str, int]] = []
+            self._next_ptr = 0x10000
+            self._tensors: dict[int, torch.Tensor] = {}
+
+        def register(self, compiled: Any) -> _DummyReg:
+            self.register_calls += 1
+            self.aicpu_dlopen_count += 1
+            return _DummyReg(compiled, self)
+
+        def alloc_tensor(
+            self,
+            shape: tuple[int, ...],
+            dtype: torch.dtype,
+            *,
+            init: torch.Tensor | None = None,
+            exportable: bool = False,
+        ) -> Any:
+            assert exportable is False
+            ptr = self._next_ptr
+            self._next_ptr += 0x1000
+            t = init.clone().contiguous() if init is not None else torch.empty(shape, dtype=dtype)
+            self._tensors[ptr] = t
+            return SimpleNamespace(
+                data_ptr=ptr,
+                shape=tuple(shape),
+                dtype=dtype,
+                nbytes=t.numel() * t.element_size(),
+                _pypto_wire_tensor=object(),
+            )
+
+        def free_tensor(self, dt: Any) -> None:
+            self._tensors.pop(dt.data_ptr, None)
+
+        def close(self) -> None:
+            return None
+
+    compile_calls = 0
+
+    def _fake_jit(
+        kernel_name: str,
+        out_idx: tuple[int, ...],
+        specs: list[tuple[str, str, tuple[int, ...], str]],
+    ) -> Any:
+        param_infos = tuple(_DummyParamInfo(n, d, s, dt) for n, d, s, dt in specs)
+
+        class _FakeJit:
+            def compile(self, *args: Any, config: Any = None) -> _DummyCompiled:
+                del args, config
+                nonlocal compile_calls
+                compile_calls += 1
+                return _DummyCompiled(kernel_name, param_infos, out_idx)
+
+        return _FakeJit()
+
+    monkeypatch.setattr(
+        gdn_prefill_mod,
+        "build_conv_norm_gate_program",
+        lambda _cfg, sl: _fake_jit(
+            "gdn_prefill_conv_norm_gate",
+            (7, 8, 9, 10, 11),
+            [
+                ("qkv_raw", "In", (sl, cfg.qkv_width), "bf16"),
+                ("a_proj", "In", (sl, h), "bf16"),
+                ("b_proj", "In", (sl, h), "bf16"),
+                ("conv1d_weight", "In", (cfg.qkv_width, 1, k_conv), "bf16"),
+                ("a_log", "In", (h,), "bf16"),
+                ("dt_bias", "In", (h,), "bf16"),
+                ("conv_state", "InOut", (cfg.conv_state_rows, cfg.qkv_width), "fp32"),
+                ("q_out", "Out", (t_pad, hg, dk), "fp16"),
+                ("k_out", "Out", (t_pad, hg, dk), "fp16"),
+                ("v_out", "Out", (t_pad, h, dv), "fp16"),
+                ("beta_out", "Out", (h, t_pad), "fp32"),
+                ("g_out", "Out", (t_pad, h), "fp32"),
+            ],
+        ),
+    )
+    monkeypatch.setattr(
+        gdn_prefill_mod,
+        "build_delta_rule_prefill_program",
+        lambda _cfg, sl, *, out_dtype="bf16", flat_out=True: _fake_jit(
+            "gdn_delta_rule_prefill",
+            (10,),
+            [
+                ("q", "In", (t_pad, hg, dk), "fp16"),
+                ("k", "In", (t_pad, hg, dk), "fp16"),
+                ("v", "In", (t_pad, h, dv), "fp16"),
+                ("beta", "In", (h, t_pad), "fp32"),
+                ("g", "In", (t_pad, h), "fp32"),
+                ("tril", "In", (CHUNK_TILE, CHUNK_TILE), "fp32"),
+                ("mask_strict", "In", (CHUNK_TILE, CHUNK_TILE), "fp32"),
+                ("eye", "In", (CHUNK_TILE, CHUNK_TILE), "fp16"),
+                ("m_diag", "In", (CHUNK_TILE, CHUNK_TILE), "fp16"),
+                ("recurrent_state", "InOut", (h, dk, dv), "fp32"),
+                ("o_out", "Out", (sl, cfg.value_width) if flat_out else (sl, h, dv), out_dtype),
+            ],
+        ),
+    )
+
+    worker = _DummyWorker()
+    backend = PyPTOBackend(
+        target=BackendTarget("ascend950", "onboard", "tensormap_and_ringbuffer", 0),
+        compile_root=tmp_path / "compile_dual",
+        worker_factory=lambda _t, _r: worker,
+        save_kernels=False,
+    )
+    try:
+        r1 = PyPTOGdnPrefill(backend, cfg)
+        r2 = PyPTOGdnPrefill(backend, cfg)
+
+        r1.prepare(seq_len)
+        assert compile_calls == 2
+        assert worker.register_calls == 2
+        assert worker.unregister_calls == 0
+
+        r1.prepare(seq_len)
+        r2.prepare(seq_len)
+        assert compile_calls == 2
+        assert worker.register_calls == 2
+        assert worker.unregister_calls == 0
+        assert r1._conv_programs[seq_len].is_registered is True
+        assert r2._conv_programs[seq_len].is_registered is True
+        assert r1._delta_programs[(seq_len, "bf16", True)].is_registered is True
+        assert r2._delta_programs[(seq_len, "bf16", True)].is_registered is True
+
+        bufs = {
+            "qkv_raw": backend.alloc_buffer(BufferSpec((seq_len, cfg.qkv_width), "bf16", "io", zero_init=True)),
+            "a_proj": backend.alloc_buffer(BufferSpec((seq_len, h), "bf16", "io", zero_init=True)),
+            "b_proj": backend.alloc_buffer(BufferSpec((seq_len, h), "bf16", "io", zero_init=True)),
+            "conv1d_weight": backend.alloc_buffer(
+                BufferSpec((cfg.qkv_width, 1, k_conv), "bf16", "weight", zero_init=True)
+            ),
+            "a_log": backend.alloc_buffer(BufferSpec((h,), "bf16", "weight", zero_init=True)),
+            "dt_bias": backend.alloc_buffer(BufferSpec((h,), "bf16", "weight", zero_init=True)),
+            "conv_state": backend.alloc_buffer(
+                BufferSpec((cfg.conv_state_rows, cfg.qkv_width), "fp32", "state", zero_init=True)
+            ),
+            "recurrent_state": backend.alloc_buffer(BufferSpec((h, dk, dv), "fp32", "state", zero_init=True)),
+            "out_o": backend.alloc_buffer(BufferSpec((seq_len, cfg.value_width), "bf16", "io", zero_init=True)),
+        }
+        r1.run_prefill_core(**bufs, seq_len=seq_len)
+        r2.run_prefill_core(**bufs, seq_len=seq_len)
+        assert len(worker.runs) == 4
+        assert compile_calls == 2
+        assert worker.register_calls == 2
+        assert worker.unregister_calls == 0
+
+        r3 = PyPTOGdnPrefill(backend, replace(cfg, rms_norm_eps=1e-4))
+        r3.prepare(seq_len)
+        assert r3._conv_programs[seq_len].program_id != r1._conv_programs[seq_len].program_id
+        assert compile_calls == 3
+        assert worker.register_calls == 3
+        assert worker.unregister_calls == 0
+        assert r1._conv_programs[seq_len].is_registered is True
+        assert r3._conv_programs[seq_len].is_registered is True
+
+        backend.unregister(r1._conv_programs[seq_len])
+        assert worker.unregister_calls == 1
+        assert not r1._conv_programs[seq_len].is_registered
+
+        r2.prepare(seq_len)
+        assert compile_calls == 4
+        assert worker.register_calls == 4
+        assert r2._conv_programs[seq_len].is_registered is True
+
+        r1.prepare(seq_len)
+        assert compile_calls == 4
+        assert worker.register_calls == 4
+        assert r1._conv_programs[seq_len].is_registered is True
+        assert r1._conv_programs[seq_len] is r2._conv_programs[seq_len]
+
+        for buf in bufs.values():
+            backend.free_buffer(buf)
+    finally:
+        backend.close()
 
 
 @pytest.fixture(scope="module")
@@ -615,12 +892,14 @@ def test_npu_delta_rule_prefill_isolated_zero_and_nonzero_state(
     ("seq_len", "out_dtype"),
     [
         (1, "bf16"),
+        (3, "bf16"),
         (19, "bf16"),
         (19, "fp32"),
         (64, "bf16"),
         (65, "bf16"),
         (128, "bf16"),
         (128, "fp32"),
+        (129, "bf16"),
         (130, "bf16"),
         (193, "bf16"),
         (256, "bf16"),
