@@ -1169,17 +1169,6 @@ def _flush_e2e_report(data: dict[str, Any]) -> None:
         report_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-@pytest.fixture(scope="module")
-def npu_e2e_backend() -> PyPTOBackend:
-    """Module-scoped Ascend950 PR backend shared by P1.3 Phase 2 E2E tests."""
-    ev_dir = _resolve_evidence_dir()
-    backend = _make_npu_backend(ev_dir)
-    try:
-        yield backend
-    finally:
-        backend.close()
-
-
 def _make_nonzero_state(
     cfg: Any,
     *,
@@ -1392,7 +1381,6 @@ def test_npu_p1_runner_slot_isolation_reset_and_poison_recovery(
     reason="ASCEND_RT_VISIBLE_DEVICES not set (strict no-NPU isolation)",
 )
 def test_npu_p1_e2e_small_full_block_and_fp32_core_out(
-    npu_e2e_backend: PyPTOBackend,
     e2e_report: dict[str, Any],
 ) -> None:
     cfg = make_test_gdn_config(
@@ -1405,9 +1393,11 @@ def test_npu_p1_e2e_small_full_block_and_fp32_core_out(
         chunk_size=16,
     )
     weights = make_synthetic_gdn_weights(cfg, seed=202601)
+    ev_dir = _resolve_evidence_dir()
 
     # 1. core_out_dtype="fp32" end-to-end (prepare_prefill + prefill + 8 decode steps, nonzero state)
-    runner_f32 = PyPTOGdnRunner(npu_e2e_backend, cfg, weights, core_out_dtype="fp32")
+    backend_f32 = _make_npu_backend(ev_dir)
+    runner_f32 = PyPTOGdnRunner(backend_f32, cfg, weights, core_out_dtype="fp32")
     try:
         runner_f32.prepare_prefill(19)
         assert (19, "fp32", True) in runner_f32._prefill_core._delta_programs
@@ -1427,9 +1417,11 @@ def test_npu_p1_e2e_small_full_block_and_fp32_core_out(
         assert res_f32["passed"], f"small_fp32_core failed: {_strip_raw(res_f32)}"
     finally:
         runner_f32.close()
+        backend_f32.close()
 
     # 2. core_out_dtype="bf16": Prefill(T=64) vs Prefill(T=60) + 4*Decode(1) consistency
-    runner_bf16 = PyPTOGdnRunner(npu_e2e_backend, cfg, weights, core_out_dtype="bf16")
+    backend_bf16 = _make_npu_backend(ev_dir)
+    runner_bf16 = PyPTOGdnRunner(backend_bf16, cfg, weights, core_out_dtype="bf16")
     try:
         x_all = _make_x(64, cfg.hidden_size, seed=4201)
         init_a = _make_nonzero_state(cfg, slot_id=0, seed=4202)
@@ -1482,6 +1474,7 @@ def test_npu_p1_e2e_small_full_block_and_fp32_core_out(
         assert cons_passed, "small_bf16 Prefill(64) vs Prefill(60)+4*Decode(1) consistency failed"
     finally:
         runner_bf16.close()
+        backend_bf16.close()
         _flush_e2e_report(e2e_report)
 
 
@@ -1491,12 +1484,12 @@ def test_npu_p1_e2e_small_full_block_and_fp32_core_out(
     reason="ASCEND_RT_VISIBLE_DEVICES not set (strict no-NPU isolation)",
 )
 def test_npu_p1_e2e_random_27b_prefill_decode_and_consistency(
-    npu_e2e_backend: PyPTOBackend,
     e2e_report: dict[str, Any],
 ) -> None:
     cfg = QWEN3_8_27B_GDN_CONFIG
     weights = make_synthetic_gdn_weights(cfg, seed=27001)
-    runner = PyPTOGdnRunner(npu_e2e_backend, cfg, weights)
+    backend = _make_npu_backend(_resolve_evidence_dir())
+    runner = PyPTOGdnRunner(backend, cfg, weights)
     try:
         # 1. Zero initial state, non-aligned T=19 prefill + 2 decode steps
         init_zero = GdnRequestState.zeros(cfg, slot_id=0)
@@ -1565,6 +1558,7 @@ def test_npu_p1_e2e_random_27b_prefill_decode_and_consistency(
         assert cons_passed, "random_27b Prefill(64) vs Prefill(60)+4*Decode(1) consistency failed"
     finally:
         runner.close()
+        backend.close()
         _flush_e2e_report(e2e_report)
 
 
@@ -1574,7 +1568,6 @@ def test_npu_p1_e2e_random_27b_prefill_decode_and_consistency(
     reason="ASCEND_RT_VISIBLE_DEVICES not set (strict no-NPU isolation)",
 )
 def test_npu_p1_e2e_real_layer0_full_block_prefill_decode_32(
-    npu_e2e_backend: PyPTOBackend,
     e2e_report: dict[str, Any],
 ) -> None:
     pt_path, manifest_path = _resolve_real_layer0_paths()
@@ -1586,7 +1579,8 @@ def test_npu_p1_e2e_real_layer0_full_block_prefill_decode_32(
 
     cfg = QWEN3_8_27B_GDN_CONFIG
     weights = load_gdn_layer_weights(pt_path, cfg, strict_bf16=True)
-    runner = PyPTOGdnRunner(npu_e2e_backend, cfg, weights)
+    backend = _make_npu_backend(_resolve_evidence_dir())
+    runner = PyPTOGdnRunner(backend, cfg, weights)
     try:
         assert runner.init_weight_h2d_bytes == 231_752_128
         e2e_report["weight_repo"] = manifest["repo"]
@@ -1643,18 +1637,18 @@ def test_npu_p1_e2e_real_layer0_full_block_prefill_decode_32(
         runner.prepare_prefill(19)
         runner.prepare_decode()
         s_res = runner.alloc_slot(3, initial_state=_make_nonzero_state(cfg, slot_id=3, seed=5401))
-        x_p_dev = npu_e2e_backend.alloc_buffer(
+        x_p_dev = backend.alloc_buffer(
             BufferSpec((19, cfg.hidden_size), "bf16", "io"),
             init_data=_make_x(19, cfg.hidden_size, seed=5402),
         )
-        x_d_dev = npu_e2e_backend.alloc_buffer(
+        x_d_dev = backend.alloc_buffer(
             BufferSpec((1, cfg.hidden_size), "bf16", "io"),
             init_data=_make_x(1, cfg.hidden_size, seed=5403),
         )
         try:
-            st_pre_p = npu_e2e_backend.stats()
+            st_pre_p = backend.stats()
             _, p_exec = runner.prefill(s_res, x_p_dev, return_device_buffer=True)
-            st_post_p = npu_e2e_backend.stats()
+            st_post_p = backend.stats()
             assert p_exec.copy_bytes_h2d == 0
             assert p_exec.copy_bytes_d2h == 0
             assert st_post_p["h2d_bytes"] == st_pre_p["h2d_bytes"]
@@ -1666,9 +1660,9 @@ def test_npu_p1_e2e_real_layer0_full_block_prefill_decode_32(
             decode_aicpu_deltas: list[int] = []
             decode_host_dlopen: list[int] = []
             for _ in range(4):
-                st_b = npu_e2e_backend.stats()
+                st_b = backend.stats()
                 _, d_exec = runner.decode_step(s_res, x_d_dev, return_device_buffer=True)
-                st_a = npu_e2e_backend.stats()
+                st_a = backend.stats()
                 decode_h2d_deltas.append(int(st_a["h2d_bytes"]) - int(st_b["h2d_bytes"]))
                 decode_d2h_deltas.append(int(st_a["d2h_bytes"]) - int(st_b["d2h_bytes"]))
                 decode_aicpu_deltas.append(int(st_a["aicpu_dlopen_count"]) - dlopen_base)
@@ -1681,9 +1675,9 @@ def test_npu_p1_e2e_real_layer0_full_block_prefill_decode_32(
                 assert int(st_a["host_dlopen_count"]) == 0
 
             # Explicit test-observation D2H snapshot (distinct from steady-state decode execution)
-            st_obs_b = npu_e2e_backend.stats()
+            st_obs_b = backend.stats()
             _ = runner.get_slot_state(s_res)
-            st_obs_a = npu_e2e_backend.stats()
+            st_obs_a = backend.stats()
             obs_d2h_bytes = int(st_obs_a["d2h_bytes"]) - int(st_obs_b["d2h_bytes"])
             expected_state_bytes = (
                 cfg.conv_state_rows * cfg.qkv_width
@@ -1703,10 +1697,11 @@ def test_npu_p1_e2e_real_layer0_full_block_prefill_decode_32(
                 "test_observation_d2h_bytes": obs_d2h_bytes,
             }
         finally:
-            npu_e2e_backend.free_buffer(x_p_dev)
-            npu_e2e_backend.free_buffer(x_d_dev)
+            backend.free_buffer(x_p_dev)
+            backend.free_buffer(x_d_dev)
     finally:
         runner.close()
+        backend.close()
         _flush_e2e_report(e2e_report)
 
 
@@ -1716,7 +1711,6 @@ def test_npu_p1_e2e_real_layer0_full_block_prefill_decode_32(
     reason="ASCEND_RT_VISIBLE_DEVICES not set (strict no-NPU isolation)",
 )
 def test_npu_p1_e2e_real_layer0_dual_slot_and_reset(
-    npu_e2e_backend: PyPTOBackend,
     e2e_report: dict[str, Any],
 ) -> None:
     pt_path, _ = _resolve_real_layer0_paths()
@@ -1725,7 +1719,8 @@ def test_npu_p1_e2e_real_layer0_dual_slot_and_reset(
 
     cfg = QWEN3_8_27B_GDN_CONFIG
     weights = load_gdn_layer_weights(pt_path, cfg, strict_bf16=True)
-    runner = PyPTOGdnRunner(npu_e2e_backend, cfg, weights)
+    backend = _make_npu_backend(_resolve_evidence_dir())
+    runner = PyPTOGdnRunner(backend, cfg, weights)
     try:
         init0 = _make_nonzero_state(cfg, slot_id=0, seed=6101)
         init1 = _make_nonzero_state(cfg, slot_id=1, seed=6201)
@@ -1847,4 +1842,5 @@ def test_npu_p1_e2e_real_layer0_dual_slot_and_reset(
         e2e_report["cases"]["real_layer0_reset_rerun"] = _strip_raw(res0_rerun)
     finally:
         runner.close()
+        backend.close()
         _flush_e2e_report(e2e_report)
