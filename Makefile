@@ -79,6 +79,7 @@ test-cpu:
 	PY_BIN="$$(dirname "$$(command -v "$(AIL_PYTHON)")")"
 	TEST_DIRS="tests/unit"
 	if [ -d "tests/foundation" ]; then TEST_DIRS="$$TEST_DIRS tests/foundation"; fi
+	if [ -d "tests/p1" ]; then TEST_DIRS="$$TEST_DIRS tests/p1"; fi
 	PATH="$$PY_BIN:$$PATH" \
 		PYTHONPATH="$(CURDIR)$${PYTHONPATH:+:$$PYTHONPATH}" \
 		ASCEND_RT_VISIBLE_DEVICES="" \
