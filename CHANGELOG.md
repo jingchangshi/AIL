@@ -1,5 +1,16 @@
 # Changelog
 
+## AIL v0.4 P1 (GDN Block A5) & MK2 Megakernel Research (`READY_FOR_REVIEW`) — 2026-12-02
+
+- **P1 完整 Qwen3.8-27B GDN Block（Ascend950 PR, `tensormap_and_ringbuffer`）**：
+  - **P1.1 GDN Prefill (`ail/backends/pypto/gdn_prefill.py`)**：以显式 `pl.split_aiv` + `pl.aiv_shard` + `pl.aic_gather` + `pl.cross_core_slot(slot_num=1)` C2V 写法替换 `chunk_o_pipe.py` 中触发 `expand_mixed_kernel_pass.cpp:1746` 的自动写阶段与手工 FFTS 事件混合冲突（零编译器专用旁路）；复用 `chunk_h` 补齐完整 GDN Prefill（含 `FP16_IO_BOUNDARIES` 显式披露与量化误差），支持对齐/非对齐 `T >= 1` 与零/非零初始 `[K, V]` 状态。前置 `ail-npu-gdn`（`f72e0a71`）`41/41 PASS`。
+  - **P1.2 `T=1` GDN Decode & Short Conv (`ail/backends/pypto/gdn_decode.py`)**：实现真 `T=1` Vector-only 纯 FP32 递归更新（禁止重算 Prefill 或大段无效填充），原地更新常驻 `conv_state [3, 10240]` 与 `recurrent_state [48, 128, 128]`。前置 `ail-npu-gdn`（`082d2aeb`）`31/31 PASS`、`64/64` 指标块通过。
+  - **P1.3 BF16 投影、`out_proj` A5 修复与 `PyPTOGdnRunner` (`ail/backends/pypto/{gdn_block,gdn_runner}.py`)**：移除 `out_proj` 中 A2/A3 专用 `local_slot_num`，新增 `make_gated_rmsnorm_kernel`（含 `d % 16 == 0` Vec 守卫）与 `WeakValueDictionary` 编译缓存；使用真实 Layer 0 BF16 权重（`Qwen/Qwen3.8-27B@1d4bf0f`）完成 `11/11` 端到端用例（Prefill + 2/8/32 Decode、`Prefill(64)` vs `Prefill(60)+4*Decode(1)`、双 Slot 隔离、Reset 重跑、`0/0` 稳态 H2D/D2H 与故障中毒恢复），前置 `ail-npu-gdn`（`985d9d88`）`67/67 PASS`。
+- **MK2 GDN Decode Block Megakernel 独立研究 (`experiments/megakernel/mk2_*`, `docs/mk2_scheduler_analysis.md`)**：
+  - 完成 Simpler A5 (`TMR` / `percounter` / `HBG`) 源码分析与 10 项调度核心问答（251/251 符号与 99/99 行号引用验证通过）。
+  - 完成 `T=1` GDN Decode Block 粗粒度（`9` Tasks: `4 AIC + 4 AIV + 1 MIX`）与细粒度（`118` Tasks: `34 AIC + 74 AIV + 10 MIX`，`360` 两两冒险边 vs `264` 显式边，零 dummy 屏障任务，`156.8 KiB` 跨任务 GM spill）Task DAG 建模与 3 种 Runtime 下 `13/13` 组真机对照基准（`warmup=5, rounds=20`，前置 `ail-npu-megakernel` `4f773d96` `17/17 PASS`），严格区分能力边界并凝练 `MK2-R5` 最小自动编译研究问题。
+- **审阅回执与待完成门禁**：新增 `docs/P1_review.md` 与 `docs/MK2_review.md`（`Human acceptance: PENDING`）；最终集成提交待 `P1-R6` Independent Reviewer 在最终 `HEAD` 上执行 `agent-gates run-pool`（`ail-npu-cpu`、`ail-npu-gdn`、`ail-npu-megakernel`）绑定最终 Receipt。
+
 ## AIL v0.4 P0.1 收口补测与 P1 CPU 侧研发启动 — 2026-12-02
 
 - **P0.1 人工审阅结论与正式补测**：
