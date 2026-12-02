@@ -671,11 +671,45 @@ def test_cpu_gdn_decode_dual_instance_shared_backend(
         dec1.run_decode_step(**bufs)
         assert len(worker.runs) == 3
 
-        # Unregistering then calling prepare() cleanly restores registration.
+        # Unregistering then calling sibling prepare() re-registers the shared handle
+        # in-place without recompiling, keeping both dec1 and dec2 runnable.
+        assert dec1.decode_program is dec2.decode_program
+        orig_handle = dec1.decode_program
         backend.unregister(dec1.decode_program)
         assert not dec1.decode_program.is_registered
+        assert not dec2.decode_program.is_registered
+
+        compile_before = compile_calls
+        reg_before = worker.register_calls
         dec2.prepare()
-        assert dec2.decode_program.is_registered
+        assert compile_calls == compile_before
+        assert worker.register_calls == reg_before + 1
+        assert dec2.decode_program is orig_handle
+        assert dec1.decode_program is orig_handle
+        assert dec1.decode_program.is_registered is True
+        assert dec2.decode_program.is_registered is True
+        dec1.run_decode_step(**bufs)
+        dec2.run_decode_step(**bufs)
+        assert len(worker.runs) == 5
+
+        # Differing rms_norm_eps instances must never collide on decode_program program_id/cache.
+        cfg_eps_other = make_test_gdn_config(rms_norm_eps=1.0)
+        dec_other_eps = PyPTOGdnDecode(backend, cfg_eps_other, out_dtype="bf16")
+        dec_other_eps.prepare()
+        assert dec_other_eps.decode_program is not None
+        assert dec_other_eps.decode_program is not dec1.decode_program
+        assert dec_other_eps.decode_program.program_id != dec1.decode_program.program_id
+        assert compile_calls == compile_before + 1
+        assert worker.register_calls == reg_before + 2
+        assert dec_other_eps.short_conv_program is dec1.short_conv_program
+        assert dec_other_eps.delta_rule_program is dec1.delta_rule_program
+
+        # If a cached handle is no longer present in backend._programs, prepare() falls back to recompile.
+        backend._programs.pop(dec_other_eps.decode_program.program_id, None)
+        assert not dec_other_eps.decode_program.is_registered
+        dec_other_eps.prepare()
+        assert dec_other_eps.decode_program.is_registered is True
+        assert compile_calls == compile_before + 2
 
         _free_buffer_dict(backend, bufs)
     finally:
@@ -834,6 +868,81 @@ def test_cpu_compile_only_a5_decode_kernels(
             config=run_cfg,
         )
         assert compiled is not None
+
+
+@pytest.mark.cpu
+def test_cpu_compile_only_rms_norm_eps_distinct_cache_and_cpp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if importlib.util.find_spec("pypto") is None:
+        pytest.skip("pypto not installed")
+    if importlib.util.find_spec("ptoas") is None and not os.environ.get("PTOAS_ROOT"):
+        pytest.skip("ptoas not installed")
+
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("PYTHONNOUSERSITE", "1")
+
+    class _Reg:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def unregister(self) -> None:
+            self.closed = True
+
+        def _mark_closed(self) -> None:
+            self.closed = True
+
+    class _Worker:
+        def __init__(self) -> None:
+            self.aicpu_dlopen_count = 0
+            self.host_dlopen_count = 0
+            self.register_calls = 0
+
+        def register(self, _compiled: Any) -> _Reg:
+            self.register_calls += 1
+            self.aicpu_dlopen_count += 1
+            return _Reg()
+
+        def close(self) -> None:
+            return None
+
+    worker = _Worker()
+    backend = PyPTOBackend(
+        target=BackendTarget("ascend950", "onboard", "tensormap_and_ringbuffer", 0),
+        compile_root=tmp_path,
+        worker_factory=lambda _t, _r: worker,
+        save_kernels=True,
+    )
+    orig_compile = backend.compile
+    monkeypatch.setattr(
+        backend,
+        "compile",
+        lambda spec, fn, samples, **kw: orig_compile(spec, fn, samples, eager_assemble=False, **kw),
+    )
+    try:
+        dec_a = PyPTOGdnDecode(backend, make_test_gdn_config(rms_norm_eps=1e-6), out_dtype="bf16")
+        dec_b = PyPTOGdnDecode(backend, make_test_gdn_config(rms_norm_eps=1.0), out_dtype="bf16")
+        dec_a.prepare()
+        dec_b.prepare()
+
+        assert dec_a.decode_program is not None and dec_b.decode_program is not None
+        assert dec_a.decode_program.program_id != dec_b.decode_program.program_id
+        assert dec_a.decode_program is not dec_b.decode_program
+        assert worker.register_calls == 4
+
+        cpp_a = (Path(dec_a.decode_program.compile_dir) / "kernels" / "aiv" / "qk_norm_dec.cpp").read_text(
+            encoding="utf-8"
+        )
+        cpp_b = (Path(dec_b.decode_program.compile_dir) / "kernels" / "aiv" / "qk_norm_dec.cpp").read_text(
+            encoding="utf-8"
+        )
+        assert "9.99999997E-7f" in cpp_a
+        assert "1.0f" not in cpp_a
+        assert "1.0f" in cpp_b
+        assert "9.99999997E-7f" not in cpp_b
+    finally:
+        backend.close()
 
 
 # ---------------------------------------------------------------------------

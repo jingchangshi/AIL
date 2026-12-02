@@ -30,6 +30,7 @@ Anti-cheating & physical-tile contract:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -109,6 +110,13 @@ def _validate_decode_config(
             "value_width must be divisible by linear_key_head_dim for T=1 decode view layout, "
             f"got value_width={val_w}, linear_key_head_dim={dk}"
         )
+    if (
+        isinstance(config.rms_norm_eps, bool)
+        or not isinstance(config.rms_norm_eps, (int, float))
+        or not math.isfinite(float(config.rms_norm_eps))
+        or float(config.rms_norm_eps) <= 0.0
+    ):
+        raise UnsupportedShapeError(f"rms_norm_eps must be finite and > 0, got {config.rms_norm_eps!r}")
     dv_tile = _select_dv_tile(dv, out_dtype=norm_out)
     return ch_tile, dv_tile, norm_out
 
@@ -129,6 +137,12 @@ def _config_tag(config: Qwen38GdnConfig) -> str:
         f"_dk{config.linear_key_head_dim}_dv{config.linear_value_head_dim}"
         f"_k{config.linear_conv_kernel_dim}"
     )
+
+
+def _eps_keys(rms_norm_eps: float) -> tuple[str, str]:
+    eps_key = f"{float(rms_norm_eps):.17g}"
+    eps_id = eps_key.replace("-", "m").replace("+", "p").replace(".", "d")
+    return eps_key, eps_id
 
 
 def _validate_buffer_arg(
@@ -335,7 +349,7 @@ def make_gdn_decode_step_kernel(
     key_w = config.key_width
     val_w = config.value_width
     qkv_w = config.qkv_width
-    eps = config.rms_norm_eps
+    eps = float(config.rms_norm_eps)
     scale = dk ** -0.5
 
     h_pad = _ceil_align(h, 16)
@@ -585,8 +599,14 @@ class PyPTOGdnDecode:
     ) -> CompiledProgramHandle:
         backend_cache = _COMPILED_PROGRAM_CACHE.setdefault(self._backend, {})
         cached = backend_cache.get(spec.program_id)
-        if cached is not None and cached.is_registered:
-            return cached
+        if cached is not None:
+            if cached.is_registered:
+                return cached
+            try:
+                return self._backend.register(cached)
+            except CompilationError as exc:
+                if "Unknown compiled program" not in str(exc):
+                    raise
         prog = self._backend.compile(spec, kernel_fn, samples)
         handle = self._backend.register(prog)
         backend_cache[spec.program_id] = handle
@@ -595,8 +615,9 @@ class PyPTOGdnDecode:
     def _compile_and_register_decode(self) -> CompiledProgramHandle:
         cfg = self._config
         tag = _config_tag(cfg)
+        eps_key, eps_id = _eps_keys(cfg.rms_norm_eps)
         spec = ProgramSpec(
-            program_id=f"p1_gdn_decode_step_{tag}_{self._out_dtype}_{self._runtime}",
+            program_id=f"p1_gdn_decode_step_{tag}_eps{eps_id}_{self._out_dtype}_{self._runtime}",
             kernel_name="gdn_decode_step_kernel",
             dtype=self._out_dtype,
             shape_bucket=(
@@ -608,7 +629,12 @@ class PyPTOGdnDecode:
                 cfg.linear_value_head_dim,
                 cfg.linear_conv_kernel_dim,
             ),
-            extra_key=("t1_decode", self._runtime, f"out={self._out_dtype}"),
+            extra_key=(
+                "t1_decode",
+                f"rms_norm_eps={eps_key}",
+                self._runtime,
+                f"out={self._out_dtype}",
+            ),
         )
         out_torch_dtype = ail_dtype_to_torch(self._out_dtype)
         samples = (
