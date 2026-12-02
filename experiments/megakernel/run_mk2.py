@@ -269,195 +269,25 @@ def _benchmark_gdn_npu_case(
     cfg = prepared.cfg
 
     prior_level = log_level()
-    configure_log("timing")
-    try:
-        with _capture_fd_stderr(strace_path):
-            t_init0 = time.perf_counter()
-            with ChipWorker(rc, runtime=compiled.runtime_name) as worker:
-                handles = {key: worker.register(prog) for key, prog in compiled.programs.items()}
-                init_time_ms = (time.perf_counter() - t_init0) * 1000.0
-
-                t_h2d0 = time.perf_counter()
-                dt_x = worker.alloc_tensor((1, cfg.hidden_size), torch.bfloat16, init=prepared.x_t)
-                dt_wqkv = worker.alloc_tensor(
-                    tuple(prepared.w_qkv_t.shape), torch.bfloat16, init=prepared.w_qkv_t
-                )
-                dt_wz = worker.alloc_tensor(
-                    tuple(prepared.w_z_t.shape), torch.bfloat16, init=prepared.w_z_t
-                )
-                dt_wa = worker.alloc_tensor(
-                    tuple(prepared.w_a_t.shape), torch.bfloat16, init=prepared.w_a_t
-                )
-                dt_wb = worker.alloc_tensor(
-                    tuple(prepared.w_b_t.shape), torch.bfloat16, init=prepared.w_b_t
-                )
-                dt_convw = worker.alloc_tensor(
-                    tuple(prepared.conv_w_4x.shape), torch.bfloat16, init=prepared.conv_w_4x
-                )
-                dt_alog = worker.alloc_tensor(
-                    tuple(prepared.a_log_2d.shape), torch.bfloat16, init=prepared.a_log_2d
-                )
-                dt_dtbias = worker.alloc_tensor(
-                    tuple(prepared.dt_bias_2d.shape), torch.bfloat16, init=prepared.dt_bias_2d
-                )
-                dt_normw = worker.alloc_tensor(
-                    tuple(prepared.norm_w_2d.shape), torch.bfloat16, init=prepared.norm_w_2d
-                )
-                dt_wout = worker.alloc_tensor(
-                    tuple(prepared.w_out_t.shape), torch.bfloat16, init=prepared.w_out_t
-                )
-                dt_conv_state = worker.alloc_tensor(
-                    tuple(prepared.init_conv_state.shape),
-                    torch.float32,
-                    init=prepared.init_conv_state.clone(),
-                )
-                dt_rec_state = worker.alloc_tensor(
-                    tuple(prepared.init_rec_state.shape),
-                    torch.float32,
-                    init=prepared.init_rec_state.clone(),
-                )
-                dt_out = worker.alloc_tensor(
-                    (1, cfg.hidden_size),
-                    torch.bfloat16,
-                    init=torch.zeros((1, cfg.hidden_size), dtype=torch.bfloat16),
-                )
-
-                standalone_temps: list[Any] = []
-                if compiled.variant == "standalone":
-                    dt_qkv = worker.alloc_tensor((1, cfg.qkv_width), torch.float32)
-                    dt_z = worker.alloc_tensor((1, cfg.value_width), torch.float32)
-                    dt_a = worker.alloc_tensor((1, cfg.linear_num_value_heads), torch.float32)
-                    dt_b = worker.alloc_tensor((1, cfg.linear_num_value_heads), torch.float32)
-                    dt_qkv_conv = worker.alloc_tensor((1, cfg.qkv_width), torch.float32)
-                    dt_q = worker.alloc_tensor(
-                        (cfg.linear_num_key_heads, cfg.linear_key_head_dim), torch.float32
-                    )
-                    dt_k = worker.alloc_tensor(
-                        (cfg.linear_num_key_heads, cfg.linear_key_head_dim), torch.float32
-                    )
-                    dt_beta = worker.alloc_tensor((1, cfg.linear_num_value_heads), torch.float32)
-                    dt_decay = worker.alloc_tensor((1, cfg.linear_num_value_heads), torch.float32)
-                    dt_o = worker.alloc_tensor(
-                        (cfg.linear_num_value_heads, cfg.linear_value_head_dim), torch.float32
-                    )
-                    dt_y = worker.alloc_tensor((1, cfg.value_width), torch.bfloat16)
-                    standalone_temps = [
-                        dt_qkv,
-                        dt_z,
-                        dt_a,
-                        dt_b,
-                        dt_qkv_conv,
-                        dt_q,
-                        dt_k,
-                        dt_beta,
-                        dt_decay,
-                        dt_o,
-                        dt_y,
-                    ]
-
-                h2d_ms = (time.perf_counter() - t_h2d0) * 1000.0
-
-                def _launch_once() -> None:
-                    if compiled.variant == "standalone":
-                        handles["in_proj_qkv"](dt_x, dt_wqkv, dt_qkv, config=rc)
-                        handles["in_proj_z"](dt_x, dt_wz, dt_z, config=rc)
-                        handles["in_proj_a"](dt_x, dt_wa, dt_a, config=rc)
-                        handles["in_proj_b"](dt_x, dt_wb, dt_b, config=rc)
-                        handles["short_conv"](
-                            dt_qkv, dt_convw, dt_conv_state, dt_qkv_conv, config=rc
-                        )
-                        handles["qk_norm_gates"](
-                            dt_qkv_conv,
-                            dt_a,
-                            dt_b,
-                            dt_alog,
-                            dt_dtbias,
-                            dt_q,
-                            dt_k,
-                            dt_beta,
-                            dt_decay,
-                            config=rc,
-                        )
-                        handles["delta_rule"](
-                            dt_q,
-                            dt_k,
-                            dt_qkv_conv,
-                            dt_beta,
-                            dt_decay,
-                            dt_rec_state,
-                            dt_o,
-                            config=rc,
-                        )
-                        handles["gated_rmsnorm"](dt_o, dt_z, dt_normw, dt_y, config=rc)
-                        handles["out_proj"](dt_y, dt_wout, dt_out, config=rc)
-                    else:
-                        handles["main"](
-                            dt_x,
-                            dt_wqkv,
-                            dt_wz,
-                            dt_wa,
-                            dt_wb,
-                            dt_convw,
-                            dt_alog,
-                            dt_dtbias,
-                            dt_normw,
-                            dt_wout,
-                            dt_conv_state,
-                            dt_rec_state,
-                            dt_out,
-                            config=rc,
-                        )
-
-                # Pure timed loop: zero steady-state H2D/D2H copies across all warmup + rounds steps
-                for _ in range(total_iters):
-                    _launch_once()
-
-                t_d2h0 = time.perf_counter()
-                host_out_n = torch.empty((1, cfg.hidden_size), dtype=torch.bfloat16)
-                host_conv_n = torch.empty_like(prepared.init_conv_state)
-                host_rec_n = torch.empty_like(prepared.init_rec_state)
-                worker.copy_from(host_out_n.data_ptr(), dt_out.data_ptr, dt_out.nbytes)
-                worker.copy_from(
-                    host_conv_n.data_ptr(), dt_conv_state.data_ptr, dt_conv_state.nbytes
-                )
-                worker.copy_from(
-                    host_rec_n.data_ptr(), dt_rec_state.data_ptr, dt_rec_state.nbytes
-                )
-                d2h_ms = (time.perf_counter() - t_d2h0) * 1000.0
-
-                impl = getattr(worker, "_impl", None)
-                aicpu_dlopen = int(getattr(impl, "aicpu_dlopen_count", 0) or 0)
-                host_dlopen = int(getattr(impl, "host_dlopen_count", 0) or 0)
-
-                for dt in standalone_temps + [
-                    dt_out,
-                    dt_rec_state,
-                    dt_conv_state,
-                    dt_wout,
-                    dt_normw,
-                    dt_dtbias,
-                    dt_alog,
-                    dt_convw,
-                    dt_wb,
-                    dt_wa,
-                    dt_wz,
-                    dt_wqkv,
-                    dt_x,
-                ]:
-                    worker.free_tensor(dt)
-    finally:
-        configure_log(prior_level)
-
-    # Separate single-step fresh-state accuracy check (outside timed STRACE capture)
     with ChipWorker(rc, runtime=compiled.runtime_name) as worker:
+        t_init0 = time.perf_counter()
         handles = {key: worker.register(prog) for key, prog in compiled.programs.items()}
+        init_time_ms = (time.perf_counter() - t_init0) * 1000.0
+
+        t_h2d0 = time.perf_counter()
         dt_x = worker.alloc_tensor((1, cfg.hidden_size), torch.bfloat16, init=prepared.x_t)
         dt_wqkv = worker.alloc_tensor(
             tuple(prepared.w_qkv_t.shape), torch.bfloat16, init=prepared.w_qkv_t
         )
-        dt_wz = worker.alloc_tensor(tuple(prepared.w_z_t.shape), torch.bfloat16, init=prepared.w_z_t)
-        dt_wa = worker.alloc_tensor(tuple(prepared.w_a_t.shape), torch.bfloat16, init=prepared.w_a_t)
-        dt_wb = worker.alloc_tensor(tuple(prepared.w_b_t.shape), torch.bfloat16, init=prepared.w_b_t)
+        dt_wz = worker.alloc_tensor(
+            tuple(prepared.w_z_t.shape), torch.bfloat16, init=prepared.w_z_t
+        )
+        dt_wa = worker.alloc_tensor(
+            tuple(prepared.w_a_t.shape), torch.bfloat16, init=prepared.w_a_t
+        )
+        dt_wb = worker.alloc_tensor(
+            tuple(prepared.w_b_t.shape), torch.bfloat16, init=prepared.w_b_t
+        )
         dt_convw = worker.alloc_tensor(
             tuple(prepared.conv_w_4x.shape), torch.bfloat16, init=prepared.conv_w_4x
         )
@@ -488,7 +318,8 @@ def _benchmark_gdn_npu_case(
             torch.bfloat16,
             init=torch.zeros((1, cfg.hidden_size), dtype=torch.bfloat16),
         )
-        standalone_temps = []
+
+        standalone_temps: list[Any] = []
         if compiled.variant == "standalone":
             dt_qkv = worker.alloc_tensor((1, cfg.qkv_width), torch.float32)
             dt_z = worker.alloc_tensor((1, cfg.value_width), torch.float32)
@@ -520,46 +351,105 @@ def _benchmark_gdn_npu_case(
                 dt_o,
                 dt_y,
             ]
-            handles["in_proj_qkv"](dt_x, dt_wqkv, dt_qkv, config=rc)
-            handles["in_proj_z"](dt_x, dt_wz, dt_z, config=rc)
-            handles["in_proj_a"](dt_x, dt_wa, dt_a, config=rc)
-            handles["in_proj_b"](dt_x, dt_wb, dt_b, config=rc)
-            handles["short_conv"](dt_qkv, dt_convw, dt_conv_state, dt_qkv_conv, config=rc)
-            handles["qk_norm_gates"](
-                dt_qkv_conv, dt_a, dt_b, dt_alog, dt_dtbias, dt_q, dt_k, dt_beta, dt_decay, config=rc
-            )
-            handles["delta_rule"](
-                dt_q, dt_k, dt_qkv_conv, dt_beta, dt_decay, dt_rec_state, dt_o, config=rc
-            )
-            handles["gated_rmsnorm"](dt_o, dt_z, dt_normw, dt_y, config=rc)
-            handles["out_proj"](dt_y, dt_wout, dt_out, config=rc)
-        else:
-            handles["main"](
-                dt_x,
-                dt_wqkv,
-                dt_wz,
-                dt_wa,
-                dt_wb,
-                dt_convw,
-                dt_alog,
-                dt_dtbias,
-                dt_normw,
-                dt_wout,
-                dt_conv_state,
-                dt_rec_state,
-                dt_out,
-                config=rc,
-            )
+
+        h2d_ms = (time.perf_counter() - t_h2d0) * 1000.0
+
+        def _launch_once(conv_dev: Any, rec_dev: Any) -> None:
+            if compiled.variant == "standalone":
+                handles["in_proj_qkv"](dt_x, dt_wqkv, dt_qkv, config=rc)
+                handles["in_proj_z"](dt_x, dt_wz, dt_z, config=rc)
+                handles["in_proj_a"](dt_x, dt_wa, dt_a, config=rc)
+                handles["in_proj_b"](dt_x, dt_wb, dt_b, config=rc)
+                handles["short_conv"](dt_qkv, dt_convw, conv_dev, dt_qkv_conv, config=rc)
+                handles["qk_norm_gates"](
+                    dt_qkv_conv,
+                    dt_a,
+                    dt_b,
+                    dt_alog,
+                    dt_dtbias,
+                    dt_q,
+                    dt_k,
+                    dt_beta,
+                    dt_decay,
+                    config=rc,
+                )
+                handles["delta_rule"](
+                    dt_q,
+                    dt_k,
+                    dt_qkv_conv,
+                    dt_beta,
+                    dt_decay,
+                    rec_dev,
+                    dt_o,
+                    config=rc,
+                )
+                handles["gated_rmsnorm"](dt_o, dt_z, dt_normw, dt_y, config=rc)
+                handles["out_proj"](dt_y, dt_wout, dt_out, config=rc)
+            else:
+                handles["main"](
+                    dt_x,
+                    dt_wqkv,
+                    dt_wz,
+                    dt_wa,
+                    dt_wb,
+                    dt_convw,
+                    dt_alog,
+                    dt_dtbias,
+                    dt_normw,
+                    dt_wout,
+                    conv_dev,
+                    rec_dev,
+                    dt_out,
+                    config=rc,
+                )
+
+        # Pure timed loop: zero steady-state H2D/D2H copies across all warmup + rounds steps
+        configure_log("timing")
+        try:
+            with _capture_fd_stderr(strace_path):
+                for _ in range(total_iters):
+                    _launch_once(dt_conv_state, dt_rec_state)
+        finally:
+            configure_log(prior_level)
+
+        t_d2h0 = time.perf_counter()
+        host_out_n = torch.empty((1, cfg.hidden_size), dtype=torch.bfloat16)
+        host_conv_n = torch.empty_like(prepared.init_conv_state)
+        host_rec_n = torch.empty_like(prepared.init_rec_state)
+        worker.copy_from(host_out_n.data_ptr(), dt_out.data_ptr, dt_out.nbytes)
+        worker.copy_from(host_conv_n.data_ptr(), dt_conv_state.data_ptr, dt_conv_state.nbytes)
+        worker.copy_from(host_rec_n.data_ptr(), dt_rec_state.data_ptr, dt_rec_state.nbytes)
+        d2h_ms = (time.perf_counter() - t_d2h0) * 1000.0
+
+        impl = getattr(worker, "_impl", None)
+        aicpu_dlopen = int(getattr(impl, "aicpu_dlopen_count", 0) or 0)
+        host_dlopen = int(getattr(impl, "host_dlopen_count", 0) or 0)
+
+        # Single-step fresh-state accuracy check reusing resident weights (outside STRACE capture)
+        worker.free_tensor(dt_rec_state)
+        worker.free_tensor(dt_conv_state)
+        dt_conv_fresh = worker.alloc_tensor(
+            tuple(prepared.init_conv_state.shape),
+            torch.float32,
+            init=prepared.init_conv_state.clone(),
+        )
+        dt_rec_fresh = worker.alloc_tensor(
+            tuple(prepared.init_rec_state.shape),
+            torch.float32,
+            init=prepared.init_rec_state.clone(),
+        )
+        _launch_once(dt_conv_fresh, dt_rec_fresh)
         host_out_1 = torch.empty((1, cfg.hidden_size), dtype=torch.bfloat16)
         host_conv_1 = torch.empty_like(prepared.init_conv_state)
         host_rec_1 = torch.empty_like(prepared.init_rec_state)
         worker.copy_from(host_out_1.data_ptr(), dt_out.data_ptr, dt_out.nbytes)
-        worker.copy_from(host_conv_1.data_ptr(), dt_conv_state.data_ptr, dt_conv_state.nbytes)
-        worker.copy_from(host_rec_1.data_ptr(), dt_rec_state.data_ptr, dt_rec_state.nbytes)
+        worker.copy_from(host_conv_1.data_ptr(), dt_conv_fresh.data_ptr, dt_conv_fresh.nbytes)
+        worker.copy_from(host_rec_1.data_ptr(), dt_rec_fresh.data_ptr, dt_rec_fresh.nbytes)
+
         for dt in standalone_temps + [
             dt_out,
-            dt_rec_state,
-            dt_conv_state,
+            dt_rec_fresh,
+            dt_conv_fresh,
             dt_wout,
             dt_normw,
             dt_dtbias,

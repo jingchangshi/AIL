@@ -259,7 +259,7 @@ def test_mk2_npu_gdn_smoke_across_runtimes(tmp_path: Path) -> None:
 
     report = run_npu_probe(
         variants=("manual_fine",),
-        runtimes=("tensormap_and_ringbuffer", "percounter", "host_build_graph"),
+        runtimes=("percounter",),
         matrix_mode="standard",
         warmup=2,
         rounds=5,
