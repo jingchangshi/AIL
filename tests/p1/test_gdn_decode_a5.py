@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 import torch
 
+import ail.backends.pypto.gdn_decode as gdn_decode_mod
 from ail.backends.pypto import PyPTOBackend, PyPTOBufferHandle
 from ail.backends.pypto.gdn_decode import (
     PyPTOGdnDecode,
@@ -372,6 +373,316 @@ def test_cpu_gdn_decode_contract_validation_and_tile_geometry() -> None:
 
 
 @pytest.mark.cpu
+def test_cpu_gdn_decode_challenger_validation_and_runtime_guards() -> None:
+    class _FakeWorker:
+        aicpu_dlopen_count = 0
+        host_dlopen_count = 0
+
+        def close(self) -> None:
+            return None
+
+    tmr_backend = PyPTOBackend(
+        target=BackendTarget("ascend950", "onboard", "simpler", 0),
+        worker_factory=lambda _t, _r: _FakeWorker(),
+        save_kernels=False,
+    )
+    pc_backend = PyPTOBackend(
+        target=BackendTarget("ascend950", "onboard", "percounter", 0),
+        worker_factory=lambda _t, _r: _FakeWorker(),
+        save_kernels=False,
+    )
+    try:
+        # Challenge 1: dv % 16 != 0 (dv=8, dv=24) must fail fast with UnsupportedShapeError for bf16,
+        # while fp32 (requiring dv % 8 == 0 and val_w % dk == 0) is accepted consistently.
+        for dv in (8, 24):
+            cfg_dv = make_test_gdn_config(
+                hidden_size=32,
+                num_value_heads=4,
+                num_key_heads=2,
+                key_head_dim=16,
+                value_head_dim=dv,
+            )
+            with pytest.raises(UnsupportedShapeError, match="linear_value_head_dim"):
+                PyPTOGdnDecode(tmr_backend, cfg_dv, out_dtype="bf16")
+            with pytest.raises(UnsupportedShapeError, match="linear_value_head_dim"):
+                make_gdn_decode_step_kernel(cfg_dv, out_dtype="bf16")
+            with pytest.raises(UnsupportedShapeError, match="linear_value_head_dim"):
+                make_delta_rule_decode_kernel(cfg_dv, out_dtype="bf16")
+            with pytest.raises(UnsupportedShapeError, match="linear_value_head_dim"):
+                make_short_conv_decode_kernel(cfg_dv, out_dtype="bf16")
+
+            dec_fp32 = PyPTOGdnDecode(tmr_backend, cfg_dv, out_dtype="fp32")
+            assert dec_fp32.tile_contract().dv_tile == 8
+
+        # Challenge 3: __init__, tile_contract, and make_* enforce identical dk / val_w % dk rules.
+        bad_dk_configs = [
+            make_test_gdn_config(
+                hidden_size=32,
+                num_value_heads=4,
+                num_key_heads=2,
+                key_head_dim=8,
+                value_head_dim=16,
+            ),
+            make_test_gdn_config(
+                hidden_size=32,
+                num_value_heads=4,
+                num_key_heads=2,
+                key_head_dim=24,
+                value_head_dim=48,
+            ),
+        ]
+        for bad_cfg in bad_dk_configs:
+            with pytest.raises(UnsupportedShapeError, match="linear_key_head_dim"):
+                PyPTOGdnDecode(tmr_backend, bad_cfg)
+            with pytest.raises(UnsupportedShapeError, match="linear_key_head_dim"):
+                make_gdn_decode_step_kernel(bad_cfg)
+            with pytest.raises(UnsupportedShapeError, match="linear_key_head_dim"):
+                make_delta_rule_decode_kernel(bad_cfg)
+            with pytest.raises(UnsupportedShapeError, match="linear_key_head_dim"):
+                make_short_conv_decode_kernel(bad_cfg)
+
+        bad_val_div_cfg = make_test_gdn_config(
+            hidden_size=32,
+            num_value_heads=3,
+            num_key_heads=1,
+            key_head_dim=32,
+            value_head_dim=16,
+        )
+        with pytest.raises(UnsupportedShapeError, match="value_width"):
+            PyPTOGdnDecode(tmr_backend, bad_val_div_cfg)
+        with pytest.raises(UnsupportedShapeError, match="value_width"):
+            make_gdn_decode_step_kernel(bad_val_div_cfg)
+
+        # Challenge 4: runtime validation against backend target runtime_kind.
+        with pytest.raises(CompilationError, match="does not match"):
+            PyPTOGdnDecode(tmr_backend, make_test_gdn_config(), runtime="percounter")
+        with pytest.raises(CompilationError, match="does not match"):
+            PyPTOGdnDecode(pc_backend, make_test_gdn_config(), runtime="tensormap_and_ringbuffer")
+
+        dec_alias = PyPTOGdnDecode(tmr_backend, make_test_gdn_config(), runtime="simpler")
+        assert dec_alias.runtime == "tensormap_and_ringbuffer"
+        dec_default = PyPTOGdnDecode(pc_backend, make_test_gdn_config())
+        assert dec_default.runtime == "percounter"
+    finally:
+        tmr_backend.close()
+        pc_backend.close()
+
+
+@pytest.mark.cpu
+def test_cpu_gdn_decode_dual_instance_shared_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Challenge 2: dual PyPTOGdnDecode instances on one PyPTOBackend never collide/unregister."""
+    cfg = make_test_gdn_config()
+
+    class _DummyParamInfo:
+        def __init__(self, name: str, direction: str, shape: tuple[int, ...], dtype: str) -> None:
+            self.name = name
+            self.direction = direction
+            self.shape = shape
+            self.dtype = dtype
+
+    class _DummyReg:
+        def __init__(self, compiled: Any, worker: Any) -> None:
+            self._compiled = compiled
+            self._worker = worker
+            self.closed = False
+
+        def unregister(self) -> None:
+            self.closed = True
+
+        def _mark_closed(self) -> None:
+            self.closed = True
+
+        def __call__(self, *args: Any) -> None:
+            if self.closed:
+                raise RuntimeError("RegistrationHandle closed")
+            self._worker.runs.append((self._compiled.kernel_name, len(args)))
+
+    class _DummyCompiled:
+        def __init__(self, kernel_name: str, param_infos: tuple[_DummyParamInfo, ...], out_idx: tuple[int, ...]) -> None:
+            self.kernel_name = kernel_name
+            self.output_dir = str(tmp_path)
+            self.platform = "a5"
+            self.runtime_name = "tensormap_and_ringbuffer"
+            self.chip_callable = object()
+            self._param_infos = param_infos
+            self._out_idx = out_idx
+
+        def _get_metadata(self) -> tuple[tuple[_DummyParamInfo, ...], tuple[int, ...], tuple[Any, ...]]:
+            return self._param_infos, self._out_idx, ()
+
+        def _host_tensor_indices(self) -> tuple[int, ...]:
+            return ()
+
+    class _DummyWorker:
+        def __init__(self) -> None:
+            self.aicpu_dlopen_count = 0
+            self.host_dlopen_count = 0
+            self.register_calls = 0
+            self.runs: list[tuple[str, int]] = []
+            self._next_ptr = 0x10000
+            self._tensors: dict[int, torch.Tensor] = {}
+
+        def register(self, compiled: Any) -> _DummyReg:
+            self.register_calls += 1
+            self.aicpu_dlopen_count += 1
+            return _DummyReg(compiled, self)
+
+        def alloc_tensor(
+            self,
+            shape: tuple[int, ...],
+            dtype: torch.dtype,
+            *,
+            init: torch.Tensor | None = None,
+            exportable: bool = False,
+        ) -> Any:
+            assert exportable is False
+            ptr = self._next_ptr
+            self._next_ptr += 0x1000
+            t = init.clone().contiguous() if init is not None else torch.empty(shape, dtype=dtype)
+            self._tensors[ptr] = t
+            return SimpleNamespace(
+                data_ptr=ptr,
+                shape=tuple(shape),
+                dtype=dtype,
+                nbytes=t.numel() * t.element_size(),
+                _pypto_wire_tensor=object(),
+            )
+
+        def free_tensor(self, dt: Any) -> None:
+            self._tensors.pop(dt.data_ptr, None)
+
+        def close(self) -> None:
+            return None
+
+    compile_calls = 0
+
+    def _fake_jit(kernel_name: str, out_idx: tuple[int, ...], specs: list[tuple[str, str, tuple[int, ...], str]]) -> Any:
+        param_infos = tuple(_DummyParamInfo(n, d, s, dt) for n, d, s, dt in specs)
+
+        class _FakeJit:
+            def compile(self, *args: Any, config: Any = None) -> _DummyCompiled:
+                nonlocal compile_calls
+                compile_calls += 1
+                return _DummyCompiled(kernel_name, param_infos, out_idx)
+
+        return _FakeJit()
+
+    h = cfg.linear_num_value_heads
+    hg = cfg.linear_num_key_heads
+    dk = cfg.linear_key_head_dim
+    dv = cfg.linear_value_head_dim
+    k_dim = cfg.linear_conv_kernel_dim
+
+    monkeypatch.setattr(
+        gdn_decode_mod,
+        "make_gdn_decode_step_kernel",
+        lambda _cfg, *, out_dtype="bf16": _fake_jit(
+            "gdn_decode_step_kernel",
+            (8,),
+            [
+                ("qkv_raw", "In", (1, cfg.qkv_width), "bf16"),
+                ("a_proj", "In", (1, h), "bf16"),
+                ("b_proj", "In", (1, h), "bf16"),
+                ("conv1d_weight", "In", (cfg.qkv_width, 1, k_dim), "bf16"),
+                ("a_log", "In", (h,), "bf16"),
+                ("dt_bias", "In", (h,), "bf16"),
+                ("conv_state", "InOut", (cfg.conv_state_rows, cfg.qkv_width), "fp32"),
+                ("recurrent_state", "InOut", (h, dk, dv), "fp32"),
+                ("out_o", "Out", (1, cfg.value_width), out_dtype),
+            ],
+        ),
+    )
+    monkeypatch.setattr(
+        gdn_decode_mod,
+        "make_short_conv_decode_kernel",
+        lambda _cfg, *, out_dtype="fp32": _fake_jit(
+            "short_conv_decode_kernel",
+            (3,),
+            [
+                ("qkv_raw", "In", (1, cfg.qkv_width), "bf16"),
+                ("conv1d_weight", "In", (cfg.qkv_width, 1, k_dim), "bf16"),
+                ("conv_state", "InOut", (cfg.conv_state_rows, cfg.qkv_width), "fp32"),
+                ("qkv_conv", "Out", (1, cfg.qkv_width), out_dtype),
+            ],
+        ),
+    )
+    monkeypatch.setattr(
+        gdn_decode_mod,
+        "make_delta_rule_decode_kernel",
+        lambda _cfg, *, out_dtype="bf16": _fake_jit(
+            "delta_rule_decode_kernel",
+            (6,),
+            [
+                ("q", "In", (1, hg, dk), "fp32"),
+                ("k", "In", (1, hg, dk), "fp32"),
+                ("v", "In", (1, h, dv), "fp32"),
+                ("beta", "In", (1, h), "fp32"),
+                ("g", "In", (1, h), "fp32"),
+                ("recurrent_state", "InOut", (h, dk, dv), "fp32"),
+                ("out_o", "Out", (1, h, dv), out_dtype),
+            ],
+        ),
+    )
+
+    worker = _DummyWorker()
+    backend = PyPTOBackend(
+        target=BackendTarget("ascend950", "onboard", "tensormap_and_ringbuffer", 0),
+        compile_root=tmp_path,
+        worker_factory=lambda _t, _r: worker,
+        save_kernels=False,
+    )
+    try:
+        dec1 = PyPTOGdnDecode(backend, cfg, out_dtype="bf16")
+        dec2 = PyPTOGdnDecode(backend, cfg, out_dtype="bf16")
+        dec1.prepare()
+        dec2.prepare()
+
+        assert compile_calls == 3
+        assert worker.register_calls == 3
+        assert dec1.decode_program is not None and dec1.decode_program.is_registered
+        assert dec2.decode_program is not None and dec2.decode_program.is_registered
+        assert dec1.short_conv_program is not None and dec1.short_conv_program.is_registered
+        assert dec2.short_conv_program is not None and dec2.short_conv_program.is_registered
+        assert dec1.delta_rule_program is not None and dec1.delta_rule_program.is_registered
+        assert dec2.delta_rule_program is not None and dec2.delta_rule_program.is_registered
+
+        bufs = {
+            "qkv_raw": backend.alloc_buffer(BufferSpec((1, cfg.qkv_width), "bf16", "io", zero_init=True)),
+            "a_proj": backend.alloc_buffer(BufferSpec((1, h), "bf16", "io", zero_init=True)),
+            "b_proj": backend.alloc_buffer(BufferSpec((1, h), "bf16", "io", zero_init=True)),
+            "conv1d_weight": backend.alloc_buffer(
+                BufferSpec((cfg.qkv_width, 1, k_dim), "bf16", "weight", zero_init=True)
+            ),
+            "a_log": backend.alloc_buffer(BufferSpec((h,), "bf16", "weight", zero_init=True)),
+            "dt_bias": backend.alloc_buffer(BufferSpec((h,), "bf16", "weight", zero_init=True)),
+            "conv_state": backend.alloc_buffer(
+                BufferSpec((cfg.conv_state_rows, cfg.qkv_width), "fp32", "state", zero_init=True)
+            ),
+            "recurrent_state": backend.alloc_buffer(
+                BufferSpec((h, dk, dv), "fp32", "state", zero_init=True)
+            ),
+            "out_o": backend.alloc_buffer(BufferSpec((1, cfg.value_width), "bf16", "io", zero_init=True)),
+        }
+        dec1.run_decode_step(**bufs)
+        dec2.run_decode_step(**bufs)
+        dec1.run_decode_step(**bufs)
+        assert len(worker.runs) == 3
+
+        # Unregistering then calling prepare() cleanly restores registration.
+        backend.unregister(dec1.decode_program)
+        assert not dec1.decode_program.is_registered
+        dec2.prepare()
+        assert dec2.decode_program.is_registered
+
+        _free_buffer_dict(backend, bufs)
+    finally:
+        backend.close()
+
+
+@pytest.mark.cpu
 def test_cpu_decode_golden_matches_pypto_lib_reference() -> None:
     if not PYPTO_LIB_QWEN_DIR.is_dir():
         pytest.skip(f"pypto-lib not found at {PYPTO_LIB_QWEN_DIR}")
@@ -460,9 +771,43 @@ def test_cpu_compile_only_a5_decode_kernels(
     from pypto.backend import BackendType
     from pypto.runtime import ExecutionMode, RunConfig
 
-    for cfg, label in [
-        (QWEN3_8_27B_GDN_CONFIG, "27b"),
-        (make_test_gdn_config(), "small"),
+    for cfg, label, out_dtype in [
+        (QWEN3_8_27B_GDN_CONFIG, "27b_bf16", "bf16"),
+        (make_test_gdn_config(), "small_bf16", "bf16"),
+        (
+            make_test_gdn_config(
+                hidden_size=32,
+                num_value_heads=4,
+                num_key_heads=2,
+                key_head_dim=16,
+                value_head_dim=32,
+                conv_kernel_dim=2,
+            ),
+            "asym_bf16",
+            "bf16",
+        ),
+        (
+            make_test_gdn_config(
+                hidden_size=32,
+                num_value_heads=4,
+                num_key_heads=2,
+                key_head_dim=16,
+                value_head_dim=8,
+            ),
+            "dv8_fp32",
+            "fp32",
+        ),
+        (
+            make_test_gdn_config(
+                hidden_size=32,
+                num_value_heads=4,
+                num_key_heads=2,
+                key_head_dim=16,
+                value_head_dim=24,
+            ),
+            "dv24_fp32",
+            "fp32",
+        ),
     ]:
         run_cfg = RunConfig(
             backend_type=BackendType.Ascend950,
@@ -471,7 +816,8 @@ def test_cpu_compile_only_a5_decode_kernels(
             save_kernels=True,
             save_kernels_dir=str(tmp_path / label),
         )
-        fn = make_gdn_decode_step_kernel(cfg, out_dtype="bf16")
+        fn = make_gdn_decode_step_kernel(cfg, out_dtype=out_dtype)
+        out_torch = torch.bfloat16 if out_dtype == "bf16" else torch.float32
         compiled = fn.compile(
             torch.empty((1, cfg.qkv_width), dtype=torch.bfloat16),
             torch.empty((1, cfg.linear_num_value_heads), dtype=torch.bfloat16),
@@ -484,7 +830,7 @@ def test_cpu_compile_only_a5_decode_kernels(
                 (cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim),
                 dtype=torch.float32,
             ),
-            torch.empty((1, cfg.value_width), dtype=torch.bfloat16),
+            torch.empty((1, cfg.value_width), dtype=out_torch),
             config=run_cfg,
         )
         assert compiled is not None
@@ -1340,3 +1686,339 @@ def test_npu_gdn_decode_poison_semantics_and_recovery(tmp_path: Path) -> None:
         _free_buffer_dict(recovery_backend, bufs)
     finally:
         recovery_backend.close()
+
+
+@pytest.mark.npu
+@pytest.mark.skipif(
+    not os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip(),
+    reason="ASCEND_RT_VISIBLE_DEVICES not set (strict no-NPU isolation)",
+)
+def test_npu_gdn_decode_fp32_padded_small_asymmetric_and_dual_instance(tmp_path: Path) -> None:
+    """Cover Challenger Unchallenged Areas: out_dtype='fp32', padded small shape, dual instances, and D_k != D_v."""
+    ev_dir = _resolve_evidence_dir(tmp_path)
+    backend = _make_onboard_backend(ev_dir)
+    try:
+        # 1. Padded small shape (H=6 -> h_pad=16, Hg=2 -> hg_pad=8, D=16) with out_dtype="fp32"
+        #    and dual PyPTOGdnDecode instances sharing one PyPTOBackend.
+        small_cfg = make_test_gdn_config()
+        small_w = make_synthetic_gdn_weights(small_cfg, seed=1201)
+        w_dict_small = {
+            "conv1d_weight": small_w.conv1d_weight.contiguous(),
+            "a_log": small_w.a_log.contiguous(),
+            "dt_bias": small_w.dt_bias.contiguous(),
+        }
+        c_init, r_init = _make_initial_states(small_cfg, nonzero=True, seed=1202)
+        gen = torch.Generator(device="cpu").manual_seed(1203)
+        qkv = (torch.randn((2, small_cfg.qkv_width), generator=gen) * 0.25).to(torch.bfloat16)
+        a_p = (torch.randn((2, small_cfg.linear_num_value_heads), generator=gen) * 0.25).to(torch.bfloat16)
+        b_p = (torch.randn((2, small_cfg.linear_num_value_heads), generator=gen) * 0.25).to(torch.bfloat16)
+
+        dec1 = PyPTOGdnDecode(backend, small_cfg, out_dtype="fp32")
+        dec2 = PyPTOGdnDecode(backend, small_cfg, out_dtype="fp32")
+        dec1.prepare()
+        dec2.prepare()
+        assert dec1.decode_program is not None and dec1.decode_program.is_registered
+        assert dec2.decode_program is not None and dec2.decode_program.is_registered
+
+        bufs = _alloc_decode_buffers(
+            backend, small_cfg, w_dict_small, c_init, r_init, slot_id=0, out_dtype="fp32"
+        )
+        gold_c = c_init.double().clone()
+        gold_r = r_init.double().clone()
+        small_metrics: list[dict[str, Any]] = []
+        for t, dec_inst in enumerate((dec1, dec2)):
+            backend.copy_h2d(bufs["qkv_raw"], qkv[t : t + 1])
+            backend.copy_h2d(bufs["a_proj"], a_p[t : t + 1])
+            backend.copy_h2d(bufs["b_proj"], b_p[t : t + 1])
+            res = dec_inst.run_decode_step(
+                qkv_raw=bufs["qkv_raw"],
+                a_proj=bufs["a_proj"],
+                b_proj=bufs["b_proj"],
+                conv1d_weight=bufs["conv1d_weight"],
+                a_log=bufs["a_log"],
+                dt_bias=bufs["dt_bias"],
+                conv_state=bufs["conv_state"],
+                recurrent_state=bufs["recurrent_state"],
+                out_o=bufs["out_o"],
+            )
+            assert res.copy_bytes_h2d == 0 and res.copy_bytes_d2h == 0
+
+            qc_g, gold_c = short_conv_decode_step(
+                qkv[t : t + 1], small_w.conv1d_weight, gold_c, compute_dtype=torch.float64
+            )
+            qr, kr, vr = torch.split(
+                qc_g, [small_cfg.key_width, small_cfg.key_width, small_cfg.value_width], dim=-1
+            )
+            qn, kn, beta, g = qk_norm_and_gates(
+                qr.reshape(1, small_cfg.linear_num_key_heads, small_cfg.linear_key_head_dim),
+                kr.reshape(1, small_cfg.linear_num_key_heads, small_cfg.linear_key_head_dim),
+                a_p[t : t + 1],
+                b_p[t : t + 1],
+                small_w.a_log,
+                small_w.dt_bias,
+                eps=small_cfg.rms_norm_eps,
+                compute_dtype=torch.float64,
+            )
+            go, gold_r = delta_rule_decode_step(
+                qn,
+                kn,
+                vr.reshape(1, small_cfg.linear_num_value_heads, small_cfg.linear_value_head_dim),
+                beta,
+                g,
+                gold_r,
+                compute_dtype=torch.float64,
+            )
+            m_o = _evaluate_frozen_metrics(
+                backend.copy_d2h(bufs["out_o"]),
+                go.reshape(1, small_cfg.value_width),
+                rtol=SINGLE_STEP_RTOL,
+                atol=SINGLE_STEP_ATOL,
+                min_cos=SINGLE_STEP_MIN_COS,
+                max_rel_l2=SINGLE_STEP_MAX_REL_L2,
+            )
+            assert m_o["passed"], f"fp32 padded small step {t} failed: {m_o}"
+            small_metrics.append(m_o)
+
+        m_small_c = _evaluate_frozen_metrics(
+            backend.copy_d2h(bufs["conv_state"]),
+            gold_c,
+            rtol=SINGLE_STEP_RTOL,
+            atol=SINGLE_STEP_ATOL,
+            min_cos=SINGLE_STEP_MIN_COS,
+            max_rel_l2=SINGLE_STEP_MAX_REL_L2,
+        )
+        m_small_r = _evaluate_frozen_metrics(
+            backend.copy_d2h(bufs["recurrent_state"]),
+            gold_r,
+            rtol=SINGLE_STEP_RTOL,
+            atol=SINGLE_STEP_ATOL,
+            min_cos=SINGLE_STEP_MIN_COS,
+            max_rel_l2=SINGLE_STEP_MAX_REL_L2,
+        )
+        assert m_small_c["passed"] and m_small_r["passed"]
+        _free_buffer_dict(backend, bufs)
+
+        # 2. Asymmetric D_k=16 != D_v=32 and K=2 (H=4, Hg=2, out_dtype="bf16").
+        asym_cfg = make_test_gdn_config(
+            hidden_size=32,
+            num_value_heads=4,
+            num_key_heads=2,
+            key_head_dim=16,
+            value_head_dim=32,
+            conv_kernel_dim=2,
+        )
+        asym_w = make_synthetic_gdn_weights(asym_cfg, seed=1301)
+        w_dict_asym = {
+            "conv1d_weight": asym_w.conv1d_weight.contiguous(),
+            "a_log": asym_w.a_log.contiguous(),
+            "dt_bias": asym_w.dt_bias.contiguous(),
+        }
+        ac_init, ar_init = _make_initial_states(asym_cfg, nonzero=True, seed=1302)
+        gen_a = torch.Generator(device="cpu").manual_seed(1303)
+        qkv_a = (torch.randn((1, asym_cfg.qkv_width), generator=gen_a) * 0.25).to(torch.bfloat16)
+        a_a = (torch.randn((1, asym_cfg.linear_num_value_heads), generator=gen_a) * 0.25).to(torch.bfloat16)
+        b_a = (torch.randn((1, asym_cfg.linear_num_value_heads), generator=gen_a) * 0.25).to(torch.bfloat16)
+
+        dec_asym = PyPTOGdnDecode(backend, asym_cfg, out_dtype="bf16")
+        dec_asym.prepare()
+        abufs = _alloc_decode_buffers(
+            backend, asym_cfg, w_dict_asym, ac_init, ar_init, slot_id=0, out_dtype="bf16"
+        )
+        backend.copy_h2d(abufs["qkv_raw"], qkv_a)
+        backend.copy_h2d(abufs["a_proj"], a_a)
+        backend.copy_h2d(abufs["b_proj"], b_a)
+        dec_asym.run_decode_step(
+            qkv_raw=abufs["qkv_raw"],
+            a_proj=abufs["a_proj"],
+            b_proj=abufs["b_proj"],
+            conv1d_weight=abufs["conv1d_weight"],
+            a_log=abufs["a_log"],
+            dt_bias=abufs["dt_bias"],
+            conv_state=abufs["conv_state"],
+            recurrent_state=abufs["recurrent_state"],
+            out_o=abufs["out_o"],
+        )
+
+        qc_ag, gold_ac = short_conv_decode_step(
+            qkv_a, asym_w.conv1d_weight, ac_init, compute_dtype=torch.float64
+        )
+        qr_a, kr_a, vr_a = torch.split(
+            qc_ag, [asym_cfg.key_width, asym_cfg.key_width, asym_cfg.value_width], dim=-1
+        )
+        qn_a, kn_a, beta_a, g_a = qk_norm_and_gates(
+            qr_a.reshape(1, asym_cfg.linear_num_key_heads, asym_cfg.linear_key_head_dim),
+            kr_a.reshape(1, asym_cfg.linear_num_key_heads, asym_cfg.linear_key_head_dim),
+            a_a,
+            b_a,
+            asym_w.a_log,
+            asym_w.dt_bias,
+            eps=asym_cfg.rms_norm_eps,
+            compute_dtype=torch.float64,
+        )
+        go_a, gold_ar = delta_rule_decode_step(
+            qn_a,
+            kn_a,
+            vr_a.reshape(1, asym_cfg.linear_num_value_heads, asym_cfg.linear_value_head_dim),
+            beta_a,
+            g_a,
+            ar_init,
+            compute_dtype=torch.float64,
+        )
+        m_asym_o = _evaluate_frozen_metrics(
+            backend.copy_d2h(abufs["out_o"]),
+            go_a.reshape(1, asym_cfg.value_width),
+            rtol=SINGLE_STEP_RTOL,
+            atol=SINGLE_STEP_ATOL,
+            min_cos=SINGLE_STEP_MIN_COS,
+            max_rel_l2=SINGLE_STEP_MAX_REL_L2,
+        )
+        m_asym_c = _evaluate_frozen_metrics(
+            backend.copy_d2h(abufs["conv_state"]),
+            gold_ac,
+            rtol=SINGLE_STEP_RTOL,
+            atol=SINGLE_STEP_ATOL,
+            min_cos=SINGLE_STEP_MIN_COS,
+            max_rel_l2=SINGLE_STEP_MAX_REL_L2,
+        )
+        m_asym_r = _evaluate_frozen_metrics(
+            backend.copy_d2h(abufs["recurrent_state"]),
+            gold_ar,
+            rtol=SINGLE_STEP_RTOL,
+            atol=SINGLE_STEP_ATOL,
+            min_cos=SINGLE_STEP_MIN_COS,
+            max_rel_l2=SINGLE_STEP_MAX_REL_L2,
+        )
+        assert m_asym_o["passed"] and m_asym_c["passed"] and m_asym_r["passed"]
+        _free_buffer_dict(backend, abufs)
+
+        _write_decode_evidence(
+            ev_dir,
+            "p1_decode_fp32_asymmetric_dual.json",
+            {
+                "fp32_padded_small_steps": small_metrics,
+                "fp32_padded_small_conv_state": m_small_c,
+                "fp32_padded_small_recurrent_state": m_small_r,
+                "asymmetric_dk16_dv32_k2": {
+                    "out_o": m_asym_o,
+                    "conv_state": m_asym_c,
+                    "recurrent_state": m_asym_r,
+                },
+            },
+        )
+    finally:
+        backend.close()
+
+
+@pytest.mark.npu
+@pytest.mark.skipif(
+    not os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip(),
+    reason="ASCEND_RT_VISIBLE_DEVICES not set (strict no-NPU isolation)",
+)
+def test_npu_gdn_decode_extreme_gates_beta_zero_one_and_large_decay(tmp_path: Path) -> None:
+    """Cover extreme beta=0, beta=1, g=-50 (a_proj + dt_bias > 20), and g=0 on real A5 hardware."""
+    ev_dir = _resolve_evidence_dir(tmp_path)
+    cfg = make_test_gdn_config()  # H=6, Hg=2, D=16, K=4
+    base_w = make_synthetic_gdn_weights(cfg, seed=1401)
+    # Heads 0-1: g ~ -50.0 via softplus(30.0) ~ 30.0 and exp(a_log) = 5/3 -> g ~ -50.0
+    # Heads 2-3: g ~ 0.0 via a_proj + dt_bias = -30.0
+    # Heads 4-5: moderate g via softplus(25.0) > 20 threshold
+    a_log = torch.tensor([0.5108, 0.5108, 0.0, 0.0, -3.0, -3.0], dtype=torch.bfloat16)
+    dt_bias = torch.tensor([5.0, 5.0, -15.0, -15.0, 10.0, 10.0], dtype=torch.bfloat16)
+    w_dict = {
+        "conv1d_weight": base_w.conv1d_weight.contiguous(),
+        "a_log": a_log,
+        "dt_bias": dt_bias,
+    }
+    a_proj = torch.tensor([[25.0, 25.0, -15.0, -15.0, 15.0, 15.0]], dtype=torch.bfloat16)
+    # beta ~ 0 on heads 0, 2, 4 (-30.0); beta ~ 1 on heads 1, 3, 5 (+30.0)
+    b_proj = torch.tensor([[-30.0, 30.0, -30.0, 30.0, -30.0, 30.0]], dtype=torch.bfloat16)
+
+    c_init, r_init = _make_initial_states(cfg, nonzero=True, seed=1402)
+    gen = torch.Generator(device="cpu").manual_seed(1403)
+    qkv_raw = (torch.randn((1, cfg.qkv_width), generator=gen) * 0.25).to(torch.bfloat16)
+
+    backend = _make_onboard_backend(ev_dir)
+    try:
+        dec = PyPTOGdnDecode(backend, cfg, out_dtype="fp32")
+        dec.prepare()
+        bufs = _alloc_decode_buffers(
+            backend, cfg, w_dict, c_init, r_init, slot_id=0, out_dtype="fp32"
+        )
+        backend.copy_h2d(bufs["qkv_raw"], qkv_raw)
+        backend.copy_h2d(bufs["a_proj"], a_proj)
+        backend.copy_h2d(bufs["b_proj"], b_proj)
+        dec.run_decode_step(
+            qkv_raw=bufs["qkv_raw"],
+            a_proj=bufs["a_proj"],
+            b_proj=bufs["b_proj"],
+            conv1d_weight=bufs["conv1d_weight"],
+            a_log=bufs["a_log"],
+            dt_bias=bufs["dt_bias"],
+            conv_state=bufs["conv_state"],
+            recurrent_state=bufs["recurrent_state"],
+            out_o=bufs["out_o"],
+        )
+
+        qc_g, gold_c = short_conv_decode_step(
+            qkv_raw, w_dict["conv1d_weight"], c_init, compute_dtype=torch.float64
+        )
+        qr, kr, vr = torch.split(qc_g, [cfg.key_width, cfg.key_width, cfg.value_width], dim=-1)
+        qn, kn, beta, g = qk_norm_and_gates(
+            qr.reshape(1, cfg.linear_num_key_heads, cfg.linear_key_head_dim),
+            kr.reshape(1, cfg.linear_num_key_heads, cfg.linear_key_head_dim),
+            a_proj,
+            b_proj,
+            a_log,
+            dt_bias,
+            eps=cfg.rms_norm_eps,
+            compute_dtype=torch.float64,
+        )
+        go, gold_r = delta_rule_decode_step(
+            qn,
+            kn,
+            vr.reshape(1, cfg.linear_num_value_heads, cfg.linear_value_head_dim),
+            beta,
+            g,
+            r_init,
+            compute_dtype=torch.float64,
+        )
+
+        m_o = _evaluate_frozen_metrics(
+            backend.copy_d2h(bufs["out_o"]),
+            go.reshape(1, cfg.value_width),
+            rtol=SINGLE_STEP_RTOL,
+            atol=SINGLE_STEP_ATOL,
+            min_cos=SINGLE_STEP_MIN_COS,
+            max_rel_l2=SINGLE_STEP_MAX_REL_L2,
+        )
+        m_c = _evaluate_frozen_metrics(
+            backend.copy_d2h(bufs["conv_state"]),
+            gold_c,
+            rtol=SINGLE_STEP_RTOL,
+            atol=SINGLE_STEP_ATOL,
+            min_cos=SINGLE_STEP_MIN_COS,
+            max_rel_l2=SINGLE_STEP_MAX_REL_L2,
+        )
+        m_r = _evaluate_frozen_metrics(
+            backend.copy_d2h(bufs["recurrent_state"]),
+            gold_r,
+            rtol=SINGLE_STEP_RTOL,
+            atol=SINGLE_STEP_ATOL,
+            min_cos=SINGLE_STEP_MIN_COS,
+            max_rel_l2=SINGLE_STEP_MAX_REL_L2,
+        )
+        assert m_o["passed"] and m_c["passed"] and m_r["passed"]
+        _free_buffer_dict(backend, bufs)
+        _write_decode_evidence(
+            ev_dir,
+            "p1_decode_extreme_gates.json",
+            {
+                "beta_values": beta.squeeze(0).tolist(),
+                "g_values": g.squeeze(0).tolist(),
+                "out_o": m_o,
+                "conv_state": m_c,
+                "recurrent_state": m_r,
+            },
+        )
+    finally:
+        backend.close()

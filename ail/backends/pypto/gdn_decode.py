@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import pypto.language as pl
 import torch
@@ -43,6 +44,9 @@ from ail.models.qwen3_8_gdn.config import Qwen38GdnConfig
 
 _SUPPORTED_OUT_DTYPES = ("bf16", "fp32")
 _SOFTPLUS_LINEAR_THRESHOLD = 20.0
+_COMPILED_PROGRAM_CACHE: WeakKeyDictionary[PyPTOBackend, dict[str, CompiledProgramHandle]] = (
+    WeakKeyDictionary()
+)
 
 
 def _ceil_align(value: int, align: int) -> int:
@@ -58,7 +62,17 @@ def _select_ch_tile(qkv_width: int) -> int:
     )
 
 
-def _select_dv_tile(dv: int) -> int:
+def _select_dv_tile(dv: int, *, out_dtype: str = "bf16") -> int:
+    if out_dtype == "bf16":
+        if dv < 16 or dv % 16 != 0:
+            raise UnsupportedShapeError(
+                "linear_value_head_dim must be >= 16 and divisible by 16 for Ascend950 BF16 "
+                f"vector store 32-byte alignment, got {dv}"
+            )
+        for cand in (32, 16):
+            if dv % cand == 0:
+                return cand
+        return dv
     if dv < 8 or dv % 8 != 0:
         raise UnsupportedShapeError(
             f"linear_value_head_dim must be >= 8 and divisible by 8 for FP32 vector alignment, got {dv}"
@@ -69,18 +83,44 @@ def _select_dv_tile(dv: int) -> int:
     return dv
 
 
-def _validate_decode_config(config: Qwen38GdnConfig) -> tuple[int, int]:
+def _validate_decode_config(
+    config: Qwen38GdnConfig,
+    *,
+    out_dtype: str = "bf16",
+) -> tuple[int, int, str]:
     if not isinstance(config, Qwen38GdnConfig):
         raise UnsupportedShapeError(f"Expected Qwen38GdnConfig, got {type(config).__name__}")
-    dk = config.linear_key_head_dim
-    dv = config.linear_value_head_dim
-    if dk < 8 or dk % 8 != 0:
+    norm_out = normalize_dtype_name(out_dtype)
+    if norm_out not in _SUPPORTED_OUT_DTYPES:
         raise UnsupportedShapeError(
-            f"linear_key_head_dim must be >= 8 and divisible by 8 for FP32 vector alignment, got {dk}"
+            f"out_dtype must be in {_SUPPORTED_OUT_DTYPES}, got {out_dtype!r}"
         )
     ch_tile = _select_ch_tile(config.qkv_width)
-    dv_tile = _select_dv_tile(dv)
-    return ch_tile, dv_tile
+    dk = config.linear_key_head_dim
+    dv = config.linear_value_head_dim
+    val_w = config.value_width
+    if dk < 16 or dk % 16 != 0:
+        raise UnsupportedShapeError(
+            "linear_key_head_dim must be >= 16 and divisible by 16 for Ascend950 vector tile "
+            f"alignment, got {dk}"
+        )
+    if val_w % dk != 0:
+        raise UnsupportedShapeError(
+            "value_width must be divisible by linear_key_head_dim for T=1 decode view layout, "
+            f"got value_width={val_w}, linear_key_head_dim={dk}"
+        )
+    dv_tile = _select_dv_tile(dv, out_dtype=norm_out)
+    return ch_tile, dv_tile, norm_out
+
+
+def _backend_runtime_name(backend: PyPTOBackend) -> str:
+    target = getattr(backend, "target", None) or getattr(backend, "_target", None)
+    if target is not None and hasattr(target, "runtime_kind"):
+        return _resolve_runtime_name(str(target.runtime_kind))
+    runtime_name = getattr(backend, "_runtime_name", None)
+    if isinstance(runtime_name, str) and runtime_name:
+        return _resolve_runtime_name(runtime_name)
+    raise CompilationError("Unable to determine PyPTOBackend runtime_kind")
 
 
 def _config_tag(config: Qwen38GdnConfig) -> str:
@@ -150,12 +190,7 @@ def make_short_conv_decode_kernel(
     out_dtype: str = "fp32",
 ) -> Any:
     """Build standalone T=1 causal short_conv + SiLU + in-place conv_state shift kernel."""
-    ch_tile, _ = _validate_decode_config(config)
-    norm_out = normalize_dtype_name(out_dtype)
-    if norm_out not in _SUPPORTED_OUT_DTYPES:
-        raise UnsupportedShapeError(
-            f"short_conv_decode out_dtype must be in {_SUPPORTED_OUT_DTYPES}, got {out_dtype!r}"
-        )
+    ch_tile, _, norm_out = _validate_decode_config(config, out_dtype=out_dtype)
 
     c = config.qkv_width
     k_dim = config.linear_conv_kernel_dim
@@ -209,12 +244,7 @@ def make_delta_rule_decode_kernel(
     out_dtype: str = "bf16",
 ) -> Any:
     """Build standalone T=1 Gated Delta Rule decode recurrence kernel."""
-    _, dv_tile = _validate_decode_config(config)
-    norm_out = normalize_dtype_name(out_dtype)
-    if norm_out not in _SUPPORTED_OUT_DTYPES:
-        raise UnsupportedShapeError(
-            f"delta_rule_decode out_dtype must be in {_SUPPORTED_OUT_DTYPES}, got {out_dtype!r}"
-        )
+    _, dv_tile, norm_out = _validate_decode_config(config, out_dtype=out_dtype)
 
     h = config.linear_num_value_heads
     hg = config.linear_num_key_heads
@@ -293,12 +323,7 @@ def make_gdn_decode_step_kernel(
     out_dtype: str = "bf16",
 ) -> Any:
     """Build fused T=1 GDN Decode program (short_conv + qk_norm_gates + delta_rule)."""
-    ch_tile, dv_tile = _validate_decode_config(config)
-    norm_out = normalize_dtype_name(out_dtype)
-    if norm_out not in _SUPPORTED_OUT_DTYPES:
-        raise UnsupportedShapeError(
-            f"gdn_decode_step out_dtype must be in {_SUPPORTED_OUT_DTYPES}, got {out_dtype!r}"
-        )
+    ch_tile, dv_tile, norm_out = _validate_decode_config(config, out_dtype=out_dtype)
 
     h = config.linear_num_value_heads
     hg = config.linear_num_key_heads
@@ -319,11 +344,6 @@ def make_gdn_decode_step_kernel(
     k_pad = _ceil_align(k_dim, 16)
     n_v_tiles = dv // dv_tile
     out_pl_dtype = ail_dtype_to_pypto(norm_out)
-    if dk < 16 or dk % 16 != 0 or val_w % dk != 0:
-        raise UnsupportedShapeError(
-            "gdn_decode_step requires linear_key_head_dim >= 16 and divisible by 16 "
-            f"(with value_width divisible by linear_key_head_dim), got dk={dk}, value_width={val_w}"
-        )
 
     @pl.jit
     def gdn_decode_step_kernel(
@@ -491,18 +511,24 @@ class PyPTOGdnDecode:
         backend: PyPTOBackend,
         config: Qwen38GdnConfig,
         *,
-        runtime: str = "tensormap_and_ringbuffer",
+        runtime: str | None = None,
         out_dtype: str = "bf16",
     ) -> None:
         if not isinstance(backend, PyPTOBackend):
             raise TypeError(f"Expected PyPTOBackend, got {type(backend).__name__}")
-        self._ch_tile, self._dv_tile = _validate_decode_config(config)
-        norm_runtime = _resolve_runtime_name(runtime)
-        norm_out = normalize_dtype_name(out_dtype)
-        if norm_out not in _SUPPORTED_OUT_DTYPES:
-            raise UnsupportedShapeError(
-                f"out_dtype must be in {_SUPPORTED_OUT_DTYPES}, got {out_dtype!r}"
-            )
+        self._ch_tile, self._dv_tile, norm_out = _validate_decode_config(config, out_dtype=out_dtype)
+        backend_runtime = _backend_runtime_name(backend)
+        if runtime is None:
+            norm_runtime = backend_runtime
+        else:
+            if not isinstance(runtime, str):
+                raise TypeError(f"runtime must be a str or None, got {type(runtime).__name__}")
+            norm_runtime = _resolve_runtime_name(runtime)
+            if norm_runtime != backend_runtime:
+                raise CompilationError(
+                    f"PyPTOGdnDecode runtime {norm_runtime!r} does not match "
+                    f"PyPTOBackend runtime {backend_runtime!r}"
+                )
         self._backend = backend
         self._config = config
         self._runtime = norm_runtime
@@ -551,6 +577,21 @@ class PyPTOGdnDecode:
             uses_cube_matmul=False,
         )
 
+    def _get_or_compile_program(
+        self,
+        spec: ProgramSpec,
+        kernel_fn: Any,
+        samples: tuple[Any, ...],
+    ) -> CompiledProgramHandle:
+        backend_cache = _COMPILED_PROGRAM_CACHE.setdefault(self._backend, {})
+        cached = backend_cache.get(spec.program_id)
+        if cached is not None and cached.is_registered:
+            return cached
+        prog = self._backend.compile(spec, kernel_fn, samples)
+        handle = self._backend.register(prog)
+        backend_cache[spec.program_id] = handle
+        return handle
+
     def _compile_and_register_decode(self) -> CompiledProgramHandle:
         cfg = self._config
         tag = _config_tag(cfg)
@@ -584,12 +625,11 @@ class PyPTOGdnDecode:
             ),
             torch.empty((1, cfg.value_width), dtype=out_torch_dtype),
         )
-        prog = self._backend.compile(
+        return self._get_or_compile_program(
             spec,
             make_gdn_decode_step_kernel(cfg, out_dtype=self._out_dtype),
             samples,
         )
-        return self._backend.register(prog)
 
     def _compile_and_register_short_conv(self) -> CompiledProgramHandle:
         cfg = self._config
@@ -608,12 +648,11 @@ class PyPTOGdnDecode:
             torch.empty((cfg.conv_state_rows, cfg.qkv_width), dtype=torch.float32),
             torch.empty((1, cfg.qkv_width), dtype=out_torch_dtype),
         )
-        prog = self._backend.compile(
+        return self._get_or_compile_program(
             spec,
             make_short_conv_decode_kernel(cfg, out_dtype=self._out_dtype),
             samples,
         )
-        return self._backend.register(prog)
 
     def _compile_and_register_delta_rule(self) -> CompiledProgramHandle:
         cfg = self._config
@@ -639,12 +678,11 @@ class PyPTOGdnDecode:
             torch.empty((h, dk, dv), dtype=torch.float32),
             torch.empty((1, h, dv), dtype=out_torch_dtype),
         )
-        prog = self._backend.compile(
+        return self._get_or_compile_program(
             spec,
             make_delta_rule_decode_kernel(cfg, out_dtype=self._out_dtype),
             samples,
         )
-        return self._backend.register(prog)
 
     def prepare(self) -> None:
         """Compile and register all T=1 decode programs once for resident reuse."""
@@ -768,7 +806,7 @@ def run_short_conv_decode(
     conv1d_weight: BufferHandle,
     conv_state: BufferHandle,
     qkv_conv: BufferHandle,
-    runtime: str = "tensormap_and_ringbuffer",
+    runtime: str | None = None,
     out_dtype: str = "fp32",
 ) -> ExecutionResult:
     """Convenience standalone wrapper for one-off T=1 short_conv_decode testing."""
@@ -793,7 +831,7 @@ def run_delta_rule_decode(
     g: BufferHandle,
     recurrent_state: BufferHandle,
     out_o: BufferHandle,
-    runtime: str = "tensormap_and_ringbuffer",
+    runtime: str | None = None,
     out_dtype: str = "bf16",
 ) -> ExecutionResult:
     """Convenience standalone wrapper for one-off T=1 delta_rule_decode testing."""
