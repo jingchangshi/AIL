@@ -104,12 +104,15 @@ def test_t0_boundary_no_tla_or_future_shells() -> None:
         REPO_ROOT / "ail" / "backends" / "tla",
         REPO_ROOT / "ail" / "serving",
         REPO_ROOT / "ail" / "runtime",
-        REPO_ROOT / "ail" / "models",
         REPO_ROOT / "ail" / "collaboration",
         REPO_ROOT / "ail" / "compiler",
     ]
     for directory in forbidden_dirs:
-        assert not directory.exists(), f"Forbidden P0/T0 directory exists: {directory}"
+        assert not directory.exists(), f"Forbidden T0/post-P1 directory exists: {directory}"
+    models_dir = REPO_ROOT / "ail" / "models"
+    if models_dir.exists():
+        subdirs = sorted(p.name for p in models_dir.iterdir() if p.is_dir() and p.name != "__pycache__")
+        assert subdirs == ["qwen3_8_gdn"], f"Unexpected model packages in P1: {subdirs}"
 
 
 @pytest.mark.cpu

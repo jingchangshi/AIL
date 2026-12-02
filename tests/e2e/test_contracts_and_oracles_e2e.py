@@ -208,11 +208,14 @@ def test_t1_t0_05_t0_boundary_ast_and_zero_p1_shells(repo_root: Path) -> None:
         repo_root / "ail" / "backends" / "tla",
         repo_root / "ail" / "serving",
         repo_root / "ail" / "runtime",
-        repo_root / "ail" / "models",
         repo_root / "ail" / "collaboration",
         repo_root / "ail" / "compiler",
     ):
         assert not shell_dir.exists(), f"Out-of-scope P1+ shell directory found: {shell_dir}"
+    models_dir = repo_root / "ail" / "models"
+    if models_dir.exists():
+        subdirs = sorted(p.name for p in models_dir.iterdir() if p.is_dir() and p.name != "__pycache__")
+        assert subdirs == ["qwen3_8_gdn"], f"Unexpected model directories in P1: {subdirs}"
 
 
 # ---------------------------------------------------------------------------
