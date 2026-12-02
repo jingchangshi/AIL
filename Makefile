@@ -20,14 +20,40 @@ AIL_NPU_DEVICE_ID ?=
 AIL_NPU_DEVICE_POOL ?=
 AIL_NPU_ENV_FILE ?=
 
-define RUN_AGENT_GATES_GATE
+define RUN_AGENT_GATES_HOST_GATE
 	set -euo pipefail
 	AG_ARGS=(run --adapter ail-npu --source "$(CURDIR)" --gate "$(1)")
 	if [ -n "$(AIL_EVIDENCE_ROOT)" ]; then AG_ARGS+=(--evidence-root "$(AIL_EVIDENCE_ROOT)"); fi
-	if [ -n "$(AIL_NPU_DEVICE_ID)" ]; then AG_ARGS+=(--device-id "$(AIL_NPU_DEVICE_ID)"); fi
 	if [ -n "$(AIL_NPU_ENV_FILE)" ]; then AG_ARGS+=(--env-file "$(AIL_NPU_ENV_FILE)"); fi
-	PYTHONPATH="$(AGENT_GATES_ROOT)$${PYTHONPATH:+:$$PYTHONPATH}" \
+	PYTHONPATH="$${PYTHONPATH:+$$PYTHONPATH:}$(AGENT_GATES_ROOT)" \
 		"$(AGENT_GATES_PYTHON)" -m agent_gates "$${AG_ARGS[@]}"
+endef
+
+define RUN_AGENT_GATES_NPU_GATE
+	set -euo pipefail
+	AG_PYTHONPATH="$${PYTHONPATH:+$$PYTHONPATH:}$(AGENT_GATES_ROOT)"
+	if [ -z "$(AIL_NPU_DEVICE_ID)" ]; then
+		AG_ARGS=(run-pool --workspace "$(AGENT_GATES_WORKSPACE)" --adapter ail-npu --source "$(CURDIR)" $(1) --verify-requirements --json)
+		if [ -n "$(AIL_EVIDENCE_ROOT)" ]; then AG_ARGS+=(--evidence-root "$(AIL_EVIDENCE_ROOT)"); fi
+		if [ -n "$(AIL_NPU_DEVICE_POOL)" ]; then AG_ARGS+=(--device-pool "$(AIL_NPU_DEVICE_POOL)"); fi
+		PYTHONPATH="$$AG_PYTHONPATH" \
+			"$(AGENT_GATES_PYTHON)" -m agent_gates "$${AG_ARGS[@]}"
+	else
+		AG_ARGS=(run --adapter ail-npu --source "$(CURDIR)" $(1) --device-id "$(AIL_NPU_DEVICE_ID)" --json)
+		if [ -n "$(AIL_EVIDENCE_ROOT)" ]; then AG_ARGS+=(--evidence-root "$(AIL_EVIDENCE_ROOT)"); fi
+		if [ -n "$(AIL_NPU_ENV_FILE)" ]; then AG_ARGS+=(--env-file "$(AIL_NPU_ENV_FILE)"); fi
+		RUN_RC=0
+		RUN_OUT="$$(PYTHONPATH="$$AG_PYTHONPATH" "$(AGENT_GATES_PYTHON)" -m agent_gates "$${AG_ARGS[@]}")" || RUN_RC=$$?
+		printf '%s\n' "$$RUN_OUT"
+		if [ "$$RUN_RC" -ne 0 ]; then
+			exit "$$RUN_RC"
+		fi
+		RUN_ID="$$(printf '%s' "$$RUN_OUT" | "$(AGENT_GATES_PYTHON)" -c 'import json,sys; print(json.load(sys.stdin)["runId"])')"
+		VERIFY_ARGS=(verify --run-id "$$RUN_ID" --json)
+		if [ -n "$(AIL_EVIDENCE_ROOT)" ]; then VERIFY_ARGS+=(--evidence-root "$(AIL_EVIDENCE_ROOT)"); fi
+		PYTHONPATH="$$AG_PYTHONPATH" \
+			"$(AGENT_GATES_PYTHON)" -m agent_gates "$${VERIFY_ARGS[@]}"
+	fi
 endef
 
 .PHONY: doctor test-cpu test-npu test-e2e bench-mk probe-gdn \
@@ -55,36 +81,30 @@ test-cpu:
 		"$(AIL_PYTHON)" -m pytest $$TEST_DIRS -m "not npu and not e2e"
 
 gate-cpu:
-	$(call RUN_AGENT_GATES_GATE,ail-npu-cpu)
+	$(call RUN_AGENT_GATES_HOST_GATE,ail-npu-cpu)
 
 gate-build:
-	$(call RUN_AGENT_GATES_GATE,ail-npu-build)
+	$(call RUN_AGENT_GATES_HOST_GATE,ail-npu-build)
 
 gate-device test-npu:
-	$(call RUN_AGENT_GATES_GATE,ail-npu-device)
+	$(call RUN_AGENT_GATES_NPU_GATE,--gate ail-npu-device)
 
 gate-e2e test-e2e:
-	$(call RUN_AGENT_GATES_GATE,ail-npu-e2e)
+	$(call RUN_AGENT_GATES_NPU_GATE,--gate ail-npu-e2e)
 
 gate-megakernel bench-mk:
-	$(call RUN_AGENT_GATES_GATE,ail-npu-megakernel)
+	$(call RUN_AGENT_GATES_NPU_GATE,--gate ail-npu-megakernel)
 
 gate-gdn probe-gdn:
-	$(call RUN_AGENT_GATES_GATE,ail-npu-gdn)
+	$(call RUN_AGENT_GATES_NPU_GATE,--gate ail-npu-gdn)
 
 gate-all:
-	set -euo pipefail
-	AG_ARGS=(run --adapter ail-npu --source "$(CURDIR)" --all)
-	if [ -n "$(AIL_EVIDENCE_ROOT)" ]; then AG_ARGS+=(--evidence-root "$(AIL_EVIDENCE_ROOT)"); fi
-	if [ -n "$(AIL_NPU_DEVICE_ID)" ]; then AG_ARGS+=(--device-id "$(AIL_NPU_DEVICE_ID)"); fi
-	if [ -n "$(AIL_NPU_ENV_FILE)" ]; then AG_ARGS+=(--env-file "$(AIL_NPU_ENV_FILE)"); fi
-	PYTHONPATH="$(AGENT_GATES_ROOT)$${PYTHONPATH:+:$$PYTHONPATH}" \
-		"$(AGENT_GATES_PYTHON)" -m agent_gates "$${AG_ARGS[@]}"
+	$(call RUN_AGENT_GATES_NPU_GATE,--all)
 
 gate-pool:
 	set -euo pipefail
-	AG_ARGS=(run-pool --workspace "$(AGENT_GATES_WORKSPACE)" --adapter ail-npu --gate "$(AGENT_GATES_GATE)" --verify-requirements --json)
+	AG_ARGS=(run-pool --workspace "$(AGENT_GATES_WORKSPACE)" --adapter ail-npu --source "$(CURDIR)" --gate "$(AGENT_GATES_GATE)" --verify-requirements --json)
 	if [ -n "$(AIL_EVIDENCE_ROOT)" ]; then AG_ARGS+=(--evidence-root "$(AIL_EVIDENCE_ROOT)"); fi
 	if [ -n "$(AIL_NPU_DEVICE_POOL)" ]; then AG_ARGS+=(--device-pool "$(AIL_NPU_DEVICE_POOL)"); fi
-	PYTHONPATH="$(AGENT_GATES_ROOT)$${PYTHONPATH:+:$$PYTHONPATH}" \
+	PYTHONPATH="$${PYTHONPATH:+$$PYTHONPATH:}$(AGENT_GATES_ROOT)" \
 		"$(AGENT_GATES_PYTHON)" -m agent_gates "$${AG_ARGS[@]}"
