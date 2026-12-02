@@ -1,7 +1,7 @@
 # Ascend Inference Lab（AIL）架构设计与实施方案
 
-版本：0.4（待人工审阅的设计基线，2026-12-01）  
-替代版本：0.3。本文尚未经过目标服务器真机验证。
+版本：0.4（P0 已验收收口，P0.1 工程化迁移至外部 AgentGates，2026-12-02）  
+替代版本：0.3。P0 基础功能与 P0-MK0/MK1、P0-GDN 探针已完成 Ascend950 PR Card 2 真机验收，P0-DT 维持 `NOT_RUN / BLOCKED`。
 
 ## 1. 目标与范围
 
@@ -9,7 +9,7 @@ AIL 是面向 Ascend950 的推理研究引擎。项目自研请求级 Runtime，
 
 | 项目 | 决策 |
 |---|---|
-| 主力设备 | 950 PR；950 DT 独立验证 |
+| 主力设备 | 950 PR 主力；950 DT 可选非阻塞扩展（当前仅授权 Card 2，严禁自动选用 Card 0/1） |
 | 计算栈 | hw-native-sys/PyPTO + Simpler + PTOAS + PTO ISA；首轮唯一活跃后端 |
 | 未来后端 | TLA + AscendNPU-IR；预留边界，不在 P0 实现 |
 | 模型计算参考 | pypto-lib；优先复用已有计算程序和 Golden |
@@ -44,7 +44,7 @@ AIL/
   configs/
   tests/                     # CPU golden / device / model / serving
   benchmarks/
-  runners/                   # local / SSH / profiling
+  runners/                   # config.py（实验/测试配置）与 doctor.py（AgentGates 复用）；cli.py 已退役
   experiments/
   docs/
   AGENTS.md
@@ -53,7 +53,7 @@ AIL/
   pyproject.toml
 ```
 
-AIL 使用已固定版本的 PyPTO 和 Simpler。PyPTO Lib 可作为独立依赖或通过小型适配层复用，保留许可证、出处和修改记录。不得复制整套 Serving 后将其包装为自研引擎。需要修改上游时，优先提交小型补丁；不提前 fork 编译器和设备运行时。ModalTests 继续维护 GPU 论文实验。TileFoundry 不再是主线依赖，可保留独立 Compiler 实验。
+AIL 使用已固定版本的 PyPTO 和 Simpler（统一记录于 `upstream.lock`）。PyPTO Lib 可作为独立依赖或通过小型适配层复用，保留许可证、出处和修改记录。不得复制整套 Serving 后将其包装为自研引擎。需要修改上游时，优先提交小型补丁；不提前 fork 编译器和设备运行时。机器环境配置、上游依赖构建、NPU 设备租约、健康监控与自动换卡统一复用外部 `AgentGates`（`<workspace>/AgentGates` 中的 `ail-npu` Adapter、共享 `device_runtime` 与 `run-pool`），`ail/` 生产代码保持零 AgentGates 依赖。ModalTests 继续维护 GPU 论文实验。TileFoundry 不再是主线依赖，可保留独立 Compiler 实验。
 
 ## 3. Runtime 架构与接口
 
@@ -287,7 +287,8 @@ PyPTO Lib 已公开 DeepSeek V4.1 Flash 与 GLM-5.3-Flash 开发目录，后者�
 
 | 阶段 | 任务 | 验收 |
 |---|---|---|
-| P0 | 检查服务器；锁定工具链；最小真机计算、常驻状态、GDN 探针、MK0–MK1 | PR 基础必需项全部通过；DT、GDN、HBG 和 MK1 高级路径分别记录结果；详见首轮任务 |
+| P0 | 检查服务器；锁定工具链；最小真机计算、常驻状态、GDN 探针、MK0–MK1 | 已完成 `ACCEPTED`：Card 2 PR 基础必需项全部通过；`P0-MK0/MK1` 与 `P0-GDN` 通过；`P0-DT` 保留 `NOT_RUN / BLOCKED` |
+| P0.1 | 工程化迁移至外部 `AgentGates`（`ail-npu` Adapter、共享 `device_runtime`、`run-pool`）；退役 `runners/cli.py` 与重复 env 包装 | `ail-npu-{cpu,build,device,e2e,megakernel,gdn}` 与 `run-pool` 门禁验证；`ail/` 零 AgentGates 依赖；仅使用授权 Card 2 |
 | P1 | 复用并适配 Qwen3.8 GDN、Attention、FFN | PR 真机通过真实权重组件 Golden；分别记录 Prefill/Decode 和 state |
 | P2 | 组合 64 层、加载完整权重、采样 | 单请求完整生成；逐层、Logits、连续 Decode 对照；无完整框架旁路 |
 | P3 | HTTP/SSE、请求生命周期、取消 | OpenAI SDK 调用；明确结束语义；长时间运行无泄漏 |
@@ -322,7 +323,7 @@ ModalTests 保持独立。GPU 用于官方论文最小复现、CPU/CUDA Golden�
 
 首轮范围以 `P0_TEAMWORK.md` 为准。首轮不下载完整 27B 权重，不启用 HTTP 服务，不实现 Continuous Batching、完整 Hybrid Cache 或自动 Megakernel Pass。若已有本地授权权重，可抽取 GDN 组件验证。没有权重时用固定种子的测试输入，并注明限制。完整模型基线推迟到 P1/P2。
 
-Agent 自主完成范围内的实现和测试。独立 Agent 审查代码及证据。人类 Reviewer 在里程碑结束时检查设计、Diff、测试和未解决问题。Agent 可提交任务分支，但不得自行合并主分支、推送或修改规则。基础必需项通过后，状态为 READY_FOR_REVIEW；未通过时为 PARTIAL 或 BLOCKED。人工接受前不使用 ACCEPTED。规则见 `AGENTS.md` 与 `.agents/rules/`。规则不代替系统权限。每个任务在独立 Git Worktree 中执行，协调者先确定共享契约和独占文件，审阅者复核集成 Commit。结构重整与功能变更分开提交（仅在存在结构重整时）。四联回执见 `docs/review_receipt_template.md`：范围与 Diff、设计与不变量、复现实验与证据、结论与人工决策。规则仅通过常规测试和人审阅执行，不在 AIL 内建设 AgentGates、Policy Engine 或复杂状态机。
+Agent 自主完成范围内的实现和测试。独立 Agent 审查代码及证据。人类 Reviewer 在里程碑结束时检查设计、Diff、测试和未解决问题。Agent 可提交任务分支，但不得自行合并主分支、推送或修改规则。基础必需项通过后，状态为 READY_FOR_REVIEW；未通过时为 PARTIAL 或 BLOCKED。人工接受前不使用 ACCEPTED。规则见 `AGENTS.md` 与 `.agents/rules/`。规则不代替系统权限。每个任务在独立 Git Worktree 中执行，协调者先确定共享契约和独占文件，审阅者复核集成 Commit。结构重整与功能变更分开提交（仅在存在结构重整时）。四联回执见 `docs/review_receipt_template.md`：范围与 Diff、设计与不变量、复现实验与证据、结论与人工决策。规则仅通过常规测试、外部 `AgentGates`（`ail-npu` Adapter、共享 `device_runtime` 与 `run-pool`）和人审阅执行，不在 AIL 内建设 AgentGates、Policy Engine 或复杂状态机。
 
 ## 12. 参考与未确认条件
 
@@ -350,4 +351,4 @@ TLA 源码（此前读取 main）：
 - https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/language/tla/scope.py
 - https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/language/tla/sync.py
 
-未确认的环境条件：PyPTO 分支、设备数量、权限、CANN 与 PTOAS 版本。待验证的技术条件：A5 GDN 正确性、BF16 TP1 容量、量化 ABI、第二模型能力与成本、TLA 与 Simpler 设备 ABI 及 Buffer 互操作。本文接口属于 AIL 设计，不是对上游 API 的保证。所有目标阈值均为拟议工程指标，尚无 AIL 实测结果。
+已固定环境与 Runtime 分工（P0/P0.1，`upstream.lock` 为唯一真源）：CANN `9.3.0`（`V100R001C13B066`）、`hw-native-sys/pypto@79e2fb55`、`simpler@dcb6a367`（含跟踪管理的 CANN 9.3.0 `hcomm::ccu` 兼容补丁）、`pto-isa@45435c06`、`PTOAS v0.79`、`pypto-lib@c8a48d12`；Ascend950 PR Card 2 为当前唯一授权真机（DT 为可选非阻塞扩展）；`tensormap_and_ringbuffer`（`TMR`）为 P1 功能开发默认 Runtime，`percounter` 用于静态 Megakernel 性能研究，`host_build_graph`（`HBG`）用于动态 Resident Scheduler 研究。待验证的技术条件：Ascend950 DT（可选）、A5 GDN 完整算子缺口、BF16 TP1 容量、量化 ABI、第二模型能力与成本、TLA 与 Simpler 设备 ABI 及 Buffer 互操作。本文接口属于 AIL 设计，不是对上游 API 的保证。所有目标阈值均为拟议工程指标。

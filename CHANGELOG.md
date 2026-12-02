@@ -1,5 +1,14 @@
 # Changelog
 
+## AIL v0.4 P0.1 工程迁移至 AgentGates — 2026-12-02
+
+- **工程执行迁移至外部 AgentGates（`ail-npu`）**：
+  - 将机器环境初始化（anti-shadowing 顺序）、`upstream.lock` 校验、Simpler CANN 9.3.0 兼容补丁（`hcomm::ccu`）管理与构建、设备窗口租约、健康监控、自动换卡（`run-pool`）与 Receipt 签发委托给外部 AgentGates `ail-npu` Adapter（`ail-npu-cpu`、`ail-npu-build`、`ail-npu-device`、`ail-npu-e2e`、`ail-npu-megakernel`、`ail-npu-gdn`）。
+  - 退役冗余的 `runners/cli.py`（`ail-cli`）与 `Makefile` 中重复的 `RUN_WITH_ENV` CANN 环境包装；保留 `runners/config.py`（供 `experiments/` 与 `tests/` 消费）和 `runners/doctor.py`（新增 `--cpu-only` 隔离模式及 `loaded_runtime` / `upstream.lock` / 补丁摘要校验）。
+  - `Makefile` 新增/迁移 AgentGates 委托目标（`gate-cpu`、`gate-build`、`test-npu`/`gate-device`、`test-e2e`/`gate-e2e`、`bench-mk`/`gate-megakernel`、`probe-gdn`/`gate-gdn`、`gate-all`、`gate-pool`），同时保留离线 `test-cpu` 与 `doctor`；`ail/` 生产代码保持对 AgentGates 零依赖。
+- **规则与文档更新**：
+  - 更新 `AGENTS.md`、`.agents/rules/30-device-and-security.md`、`docs/architecture.md`、`docs/engineering_rationale.md` 与 `README.md`，明确 Ascend950 PR 主力与 DT 可选非阻塞定位、物理 Card 2 唯一授权边界（严禁自动选用 Card 0/1）及 P0.1 Runtime 分工（`TMR` / `percounter` / `HBG`）。
+
 ## AIL v0.4 P0 验收收口 — 2026-12-02
 
 - 项目负责人正式 **`ACCEPTED`** AIL v0.4 P0 基础功能成果（`feat/p0-foundation` @ `648dc0c`，对应代码 `3b15bfc` 与 `R5` 复测 `6a8eea3`）。

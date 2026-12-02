@@ -16,6 +16,6 @@
 | R-0 领域红线 | 保留硬件证据、零通用算子名旁路、授权隔离、代码卫生 |
 | R-3 Linked Worktree | 独立分支开发、协调者集成、人工批准后线性合入 |
 
-不继承 TileFoundry 的单一 `dav-3510` / `cann_9_3` 绑定、SIL、相区划分、五锚点、症状单纯形、Bandit、AgentGates 和 CANNBench 专属验收。AIL 先核查 PR/DT 各自的软件栈。设备权限由现有设施和人工授权控制。项目若已有获准的设备租约工具，可以调用；不重新开发门禁守护进程。
+不继承 TileFoundry 的单一 `dav-3510` / `cann_9_3` 绑定、SIL、相区划分、五锚点、症状单纯形、Bandit 和 CANNBench 专属验收。AIL 先核查 PR/DT 各自的软件栈（以 Ascend950 PR 为主力、DT 为可选非阻塞扩展，当前仅授权 Card 2）。设备权限由现有设施与人工授权控制。P0.1 起，AIL 明确复用外部 `AgentGates` 仓库（`<workspace>/AgentGates`）的 `ail-npu` Adapter、共享 `device_runtime`（设备窗口租约、健康监控、进程清理与隔离标记）和 `run-pool` 薄自动换卡控制器，承担机器环境、上游构建与工程门禁执行，不在 AIL 内重新开发门禁守护进程，且保持 `ail/` 生产代码对 AgentGates 零依赖。
 
 根 `AGENTS.md` 保持 4,800 B 以内。常驻规则保持精简。类型检查与代码风格在 AIL 自有代码上采用严格默认值；第三方接口允许有记录的例外。生产注释可说明硬件同步、别名与生命周期等非显然不变量，不强制禁止所有注释。以上为本版设计取舍，待用户批准。
