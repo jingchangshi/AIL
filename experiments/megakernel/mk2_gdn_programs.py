@@ -1631,7 +1631,16 @@ class GdnManualFineProgram:
                 c0: pl.Scalar[pl.INDEX] = oi * TILE_N_OUT
                 out_view = pl.tensor.slice(out_t, [1, TILE_N_OUT], [0, c0])
                 out_res, _out_tid = pl.submit(
-                    self.out_proj_tile, y_buf, w_out_t, out_view, c0, deps=[rms_tids]
+                    self.out_proj_tile,
+                    y_buf,
+                    w_out_t,
+                    out_view,
+                    c0,
+                    deps=[
+                        pl.array.get_element(rms_tids, 0),
+                        pl.array.get_element(rms_tids, 1),
+                        pl.array.get_element(rms_tids, 2),
+                    ],
                 )
                 out_t = pl.tensor.assemble(out_t, out_res, [0, c0])
 
@@ -1651,6 +1660,7 @@ class CompiledMk2Variant:
     task_count: int
     launch_count: int
     edge_count: int
+    explicit_edge_count: int
     granularity: str
     skip_ptoas: bool
 
@@ -1668,7 +1678,7 @@ STANDALONE_PROGRAM_CLASSES: dict[str, Any] = {
 }
 
 
-def _mk2_variant_program_specs(variant: str) -> tuple[dict[str, Any], int, int, int, str]:
+def _mk2_variant_program_specs(variant: str) -> tuple[dict[str, Any], int, int, int, int, str]:
     dag = build_gdn_decode_dag(variant)
     if variant == "standalone":
         return (
@@ -1676,6 +1686,7 @@ def _mk2_variant_program_specs(variant: str) -> tuple[dict[str, Any], int, int, 
             dag.task_count,
             dag.host_launch_count,
             dag.edge_count,
+            dag.explicit_edge_count,
             dag.granularity,
         )
     cls_map = {
@@ -1689,6 +1700,7 @@ def _mk2_variant_program_specs(variant: str) -> tuple[dict[str, Any], int, int, 
         dag.task_count,
         dag.host_launch_count,
         dag.edge_count,
+        dag.explicit_edge_count,
         dag.granularity,
     )
 
@@ -1705,7 +1717,9 @@ def compile_mk2_variant(
     if variant not in MK2_VARIANT_NAMES:
         raise ValueError(f"Unsupported MK2 variant {variant!r}; expected {MK2_VARIANT_NAMES}")
     runtime_kind = resolve_runtime_kind(runtime_name)
-    prog_map, task_count, launch_count, edge_count, granularity = _mk2_variant_program_specs(variant)
+    prog_map, task_count, launch_count, edge_count, explicit_edge_count, granularity = (
+        _mk2_variant_program_specs(variant)
+    )
 
     base_out = Path(output_dir) if output_dir is not None else None
     compiled_programs: dict[str, Any] = {}
@@ -1739,6 +1753,7 @@ def compile_mk2_variant(
         task_count=task_count,
         launch_count=launch_count,
         edge_count=edge_count,
+        explicit_edge_count=explicit_edge_count,
         granularity=granularity,
         skip_ptoas=skip_ptoas,
     )

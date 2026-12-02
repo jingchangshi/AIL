@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -229,7 +230,9 @@ def _synthesize_mk2_r5_questions(runs: list[dict[str, Any]] | None = None) -> li
             "title": "Compile-Time TensorMap Region Aliasing & InOut State WAR Verification",
             "observation": (
                 "GDN Decode updates conv_state [3,10240] and recurrent_state [48,128,128] in-place across steps; "
-                "manual_fine requires 360 explicit slice-level dependency edges for hazard-free execution."
+                "normal_auto_tiled lowers 360 pairwise RAW hazards across 118 tasks, while manual_fine specifies "
+                "264 non-transitive explicit slice-level dependency edges across 118 tasks "
+                "(unrolling rms_tids[0..2] avoids an array phase_fence_barrier_0 dummy task)."
             ),
             "research_question": (
                 "What minimal region-based static verifier can prove L2 hyper-rectangle disjointness for InOut "
@@ -246,6 +249,7 @@ def _benchmark_gdn_npu_case(
     rounds: int,
     out_dir: Path,
     device_id: int,
+    dfx_run_tag: str | None = None,
 ) -> dict[str, Any]:
     """Execute one compiled Decode GDN Block `(variant, runtime_name)` on authorized NPU."""
     require_npu_authorized()
@@ -518,7 +522,11 @@ def _benchmark_gdn_npu_case(
 
     dfx_info: dict[str, Any] | str = "NOT_RUN"
     if compiled.variant in ("normal_auto_tiled", "manual_fine"):
-        dfx_dir = out_dir / "dfx" / f"{compiled.variant}_{compiled.runtime_name}"
+        run_tag = dfx_run_tag or datetime.now(UTC).strftime("run_%Y%m%dT%H%M%SZ")
+        dfx_dir = out_dir / "dfx" / run_tag / f"{compiled.variant}_{compiled.runtime_name}"
+        shutil.rmtree(dfx_dir, ignore_errors=True)
+        src_dfx = compiled.compile_dirs["main"] / "dfx_outputs"
+        shutil.rmtree(src_dfx, ignore_errors=True)
         host_args = (
             prepared.x_t,
             prepared.w_qkv_t,
@@ -582,6 +590,8 @@ def _benchmark_gdn_npu_case(
         "task_count": compiled.task_count,
         "launch_count": compiled.launch_count,
         "edge_count": compiled.edge_count,
+        "hazard_count": compiled.edge_count,
+        "explicit_edge_count": compiled.explicit_edge_count,
         "accuracy_step1": acc_step1,
         "accuracy_multistep": acc_step_n,
         "profile_trace": {
@@ -610,6 +620,7 @@ def _run_single_npu_case(
     rounds: int,
     out_dir: Path,
     device_id: int,
+    dfx_run_tag: str | None = None,
 ) -> dict[str, Any]:
     compile_root = out_dir / "compiled"
     compile_root.mkdir(parents=True, exist_ok=True)
@@ -627,6 +638,7 @@ def _run_single_npu_case(
             rounds=rounds,
             out_dir=out_dir,
             device_id=device_id,
+            dfx_run_tag=dfx_run_tag,
         )
     except Exception as exc:  # noqa: BLE001
         return {
@@ -689,6 +701,8 @@ def run_cpu_probe(
                         "task_count": compiled.task_count,
                         "launch_count": compiled.launch_count,
                         "edge_count": compiled.edge_count,
+                        "hazard_count": compiled.edge_count,
+                        "explicit_edge_count": compiled.explicit_edge_count,
                         "skip_ptoas": compiled.skip_ptoas,
                         "artifacts": inspected,
                     }
@@ -763,6 +777,7 @@ def run_npu_probe(
     runs: list[dict[str, Any]] = []
     cases_dir = out_dir / "cases"
     cases_dir.mkdir(parents=True, exist_ok=True)
+    dfx_run_tag = datetime.now(UTC).strftime("run_%Y%m%dT%H%M%SZ")
 
     for rt_name, variant in matrix:
         if not isolate_subprocesses:
@@ -774,6 +789,7 @@ def run_npu_probe(
                     rounds=rounds,
                     out_dir=out_dir,
                     device_id=cfg.logical_device_id,
+                    dfx_run_tag=dfx_run_tag,
                 )
             )
             continue
@@ -797,6 +813,8 @@ def run_npu_probe(
             str(rounds),
             "--evidence-dir",
             str(out_dir),
+            "--dfx-run-tag",
+            dfx_run_tag,
             "--json-out",
             str(case_json),
         ]
@@ -900,14 +918,14 @@ def format_summary_markdown(report: dict[str, Any]) -> str:
         "",
         "## DAG Summary",
         "",
-        "| Variant | Granularity | Launches | Tasks (AIC/AIV) | Edges | Spill (KiB) | Valid |",
+        "| Variant | Granularity | Launches | Tasks (AIC/AIV/MIX) | Hazards / ExplicitDeps | Temp Spill (KiB) | Valid |",
         "|---|---|---:|---:|---:|---:|---|",
     ]
     for v_name, d in report.get("dags", {}).items():
         lines.append(
             f"| `{v_name}` | `{d['granularity']}` | {d['host_launch_count']} | "
-            f"{d['task_count']} ({d['aic_task_count']}/{d['aiv_task_count']}) | "
-            f"{d['edge_count']} | {d['total_gm_spill_bytes'] / 1024:.1f} | "
+            f"{d['task_count']} ({d['aic_task_count']}/{d['aiv_task_count']}/{d['mix_task_count']}) | "
+            f"{d['hazard_count']} / {d['explicit_edge_count']} | {d['total_gm_spill_bytes'] / 1024:.1f} | "
             f"{d['verification']['is_valid']} |"
         )
     lines.append("")
@@ -1010,6 +1028,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--timeout-sec", type=int, default=240, help="Per-case NPU subprocess timeout in seconds."
     )
+    parser.add_argument(
+        "--dfx-run-tag",
+        default=None,
+        help="Internal: per-run subdirectory tag under <evidence_dir>/dfx/.",
+    )
 
     args = parser.parse_args(argv)
     variants = _parse_csv_selection(args.variants, MK2_VARIANT_NAMES, label="variant")
@@ -1028,6 +1051,7 @@ def main(argv: list[str] | None = None) -> int:
             rounds=args.rounds,
             out_dir=out_dir,
             device_id=cfg.logical_device_id,
+            dfx_run_tag=args.dfx_run_tag,
         )
     elif args.npu:
         result = run_npu_probe(

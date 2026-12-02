@@ -110,7 +110,7 @@ class GdnDagNode:
     task_idx: int
     task_id: str
     stage: str
-    core_type: str  # "AIC" | "AIV"
+    core_type: str  # "AIC" | "AIV" | "MIX"
     accesses: tuple[TensorAccess, ...]
     explicit_deps: tuple[str, ...]
     internal_ub_peak_bytes: int
@@ -211,7 +211,16 @@ class GdnTaskDag:
 
     @property
     def edge_count(self) -> int:
+        """Total pairwise RAW/WAR/WAW hazard edges (alias of `hazard_count`)."""
         return len(self.hazards)
+
+    @property
+    def hazard_count(self) -> int:
+        return len(self.hazards)
+
+    @property
+    def explicit_edge_count(self) -> int:
+        return sum(len(n.explicit_deps) for n in self.nodes)
 
     @property
     def aic_task_count(self) -> int:
@@ -220,6 +229,10 @@ class GdnTaskDag:
     @property
     def aiv_task_count(self) -> int:
         return sum(1 for n in self.nodes if n.core_type == "AIV")
+
+    @property
+    def mix_task_count(self) -> int:
+        return sum(1 for n in self.nodes if n.core_type == "MIX")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -230,10 +243,18 @@ class GdnTaskDag:
             "task_count": self.task_count,
             "aic_task_count": self.aic_task_count,
             "aiv_task_count": self.aiv_task_count,
+            "mix_task_count": self.mix_task_count,
             "edge_count": self.edge_count,
+            "hazard_count": self.hazard_count,
+            "explicit_edge_count": self.explicit_edge_count,
             "total_temp_gm_bytes": self.total_temp_gm_bytes,
             "total_persistent_bytes": self.total_persistent_bytes,
             "total_gm_spill_bytes": self.total_gm_spill_bytes,
+            "gm_spill_accounting_note": (
+                "total_gm_spill_bytes counts unique temp_activation producer slice writes once "
+                "(160512 B = 156.8 KiB); persistent conv_state (120 KiB) & recurrent_state (3.0 MiB) "
+                "in-place GM R/W and multi-consumer fan-out read amplification are tracked separately."
+            ),
             "verification": self.verification.to_dict(),
             "forward_progress": self.forward_progress,
             "buffers": [b.to_dict() for b in self.buffers],
@@ -440,7 +461,7 @@ def _build_coarse_nodes(cfg: Qwen38GdnConfig, *, manual: bool) -> tuple[GdnDagNo
             8,
             "out_proj",
             "out_proj",
-            "AIC",
+            "MIX",
             (
                 TensorAccess(_reg("y_buf", (1, vw), (0, 0), (1, vw), 2), "Input"),
                 TensorAccess(_reg("w_out_t", (vw, hs), (0, 0), (vw, hs), 2), "Input"),
@@ -449,7 +470,7 @@ def _build_coarse_nodes(cfg: Qwen38GdnConfig, *, manual: bool) -> tuple[GdnDagNo
             d(("gated_rmsnorm",)),
             64 * 1024,
             2 * vw * hs,
-            "T=1 padded M=16 Cube projection y @ W_out^T -> out_t[1,5120]",
+            "T=1 padded M=16 MIX (1:2 AIC->AIV C2V cast) projection y @ W_out^T -> out_t[1,5120]",
         ),
     )
 
@@ -690,7 +711,7 @@ def _build_fine_nodes(cfg: Qwen38GdnConfig, *, manual: bool) -> tuple[GdnDagNode
                 len(nodes),
                 tid,
                 "out_proj",
-                "AIC",
+                "MIX",
                 (
                     TensorAccess(_reg("y_buf", (1, vw), (0, 0), (1, vw), 2), "Input"),
                     TensorAccess(_reg("w_out_t", (vw, hs), (0, c0), (vw, GDN_OUT_PROJ_TILE_N), 2), "Input"),
@@ -699,7 +720,7 @@ def _build_fine_nodes(cfg: Qwen38GdnConfig, *, manual: bool) -> tuple[GdnDagNode
                 d(tuple(rms_ids)),
                 64 * 1024,
                 2 * vw * GDN_OUT_PROJ_TILE_N,
-                f"out_proj slice [0, {c0}:{c0 + GDN_OUT_PROJ_TILE_N}]",
+                f"out_proj slice [0, {c0}:{c0 + GDN_OUT_PROJ_TILE_N}] (MIX 1:2 AIC->AIV C2V cast)",
             )
         )
 
