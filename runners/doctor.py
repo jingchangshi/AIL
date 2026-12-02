@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+import hashlib
 import importlib
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -268,13 +270,53 @@ def _check_cann_toolchain(cfg: RuntimeConfig, *, strict_npu: bool = False) -> Ch
     return CheckResult(name="cann_toolchain", status=status, detail=detail, metadata=meta)
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _discover_pypto_lib_path(cfg: RuntimeConfig) -> Path | None:
+    candidates: list[str] = []
+    pythonpath_env = os.environ.get("PYTHONPATH", "")
+    if pythonpath_env:
+        candidates.extend(p for p in pythonpath_env.split(os.pathsep) if p)
+    candidates.extend(p for p in sys.path if p)
+
+    for raw in candidates:
+        path = Path(raw)
+        for probe in (path, *list(path.parents)[:3]):
+            if probe.name in ("pypto-lib", "pypto_lib") and probe.is_dir():
+                return probe.resolve()
+
+    if cfg.deps_dir is not None:
+        deps_candidate = cfg.deps_dir / "pypto-lib"
+        if deps_candidate.is_dir():
+            return deps_candidate.resolve()
+    return None
+
+
+def _module_version(mod_name: str, mod: object, mod_file: str | None) -> str | None:
+    direct = getattr(mod, "__version__", None)
+    if isinstance(direct, str) and direct:
+        return direct
+    if mod_file and Path(mod_file).exists():
+        try:
+            return importlib.metadata.version(mod_name)
+        except importlib.metadata.PackageNotFoundError:
+            return None
+    return None
+
+
 def _check_hw_native_stack(cfg: RuntimeConfig, *, strict_npu: bool) -> CheckResult:
     ascend_home = os.environ.get("ASCEND_HOME_PATH")
     issues: list[str] = []
     warnings: list[str] = []
     meta: dict[str, object] = {}
 
-    for mod_name in ("pypto", "simpler", "ptoas"):
+    for mod_name in ("torch", "pypto", "simpler", "ptoas"):
         try:
             mod = importlib.import_module(mod_name)
             mod_file = getattr(mod, "__file__", None)
@@ -283,6 +325,7 @@ def _check_hw_native_stack(cfg: RuntimeConfig, *, strict_npu: bool) -> CheckResu
                 if mod_path:
                     mod_file = next(iter(mod_path), None)
             meta[f"{mod_name}_file"] = mod_file
+            meta[f"{mod_name}_version"] = _module_version(mod_name, mod, mod_file)
             if is_shadowed_by_cann(mod_file, ascend_home):
                 issues.append(
                     f"{mod_name} is shadowed by CANN site-packages ({mod_file}); "
@@ -297,30 +340,223 @@ def _check_hw_native_stack(cfg: RuntimeConfig, *, strict_npu: bool) -> CheckResu
             else:
                 warnings.append(msg)
 
-    if cfg.deps_dir is not None and cfg.upstream_lock_path.is_file():
+    pypto_lib_path = _discover_pypto_lib_path(cfg)
+    meta["pypto_lib_path"] = str(pypto_lib_path) if pypto_lib_path is not None else None
+
+    lock_data: dict[str, object] | None = None
+    if cfg.upstream_lock_path.is_file():
         with cfg.upstream_lock_path.open("rb") as handle:
-            lock_data = tomllib.load(handle)
-        components = lock_data.get("components", {})
-        if isinstance(components, dict):
-            repo_map = {
-                "pypto": cfg.deps_dir / "pypto",
-                "simpler": cfg.deps_dir / "pypto" / "runtime",
-                "pto_isa": cfg.deps_dir / "pypto" / "runtime" / "build" / "pto-isa",
-                "pypto_lib": cfg.deps_dir / "pypto-lib",
-            }
-            observed_shas: dict[str, str] = {}
-            for key, repo_path in repo_map.items():
-                comp = components.get(key)
-                if isinstance(comp, dict) and repo_path.exists():
-                    rc, head = _run_cmd(["git", "-C", str(repo_path), "rev-parse", "HEAD"])
-                    if rc == 0:
-                        observed_shas[key] = head
-                        expected = comp.get("commit")
-                        if isinstance(expected, str) and expected != head:
-                            issues.append(
-                                f"{key} commit mismatch: expected {expected}, found {head}"
-                            )
-            meta["repo_commits"] = observed_shas
+            loaded_lock = tomllib.load(handle)
+        if isinstance(loaded_lock, dict):
+            lock_data = loaded_lock
+
+    components = lock_data.get("components", {}) if isinstance(lock_data, dict) else {}
+    observed_shas: dict[str, str] = {}
+
+    if pypto_lib_path is not None and (pypto_lib_path / ".git").exists():
+        rc, head = _run_cmd(["git", "-C", str(pypto_lib_path), "rev-parse", "HEAD"])
+        if rc == 0:
+            observed_shas["pypto_lib"] = head
+            meta["pypto_lib_commit"] = head
+            if isinstance(components, dict):
+                lib_comp = components.get("pypto_lib")
+                if isinstance(lib_comp, dict):
+                    expected_lib = lib_comp.get("commit")
+                    if isinstance(expected_lib, str) and expected_lib != head:
+                        issues.append(
+                            f"pypto_lib commit mismatch: expected {expected_lib}, found {head}"
+                        )
+
+    if cfg.deps_dir is not None and isinstance(components, dict):
+        repo_map = {
+            "pypto": cfg.deps_dir / "pypto",
+            "simpler": cfg.deps_dir / "pypto" / "runtime",
+            "pto_isa": cfg.deps_dir / "pypto" / "runtime" / "build" / "pto-isa",
+            "pypto_lib": cfg.deps_dir / "pypto-lib",
+        }
+        for key, repo_path in repo_map.items():
+            comp = components.get(key)
+            if isinstance(comp, dict) and repo_path.exists():
+                rc, head = _run_cmd(["git", "-C", str(repo_path), "rev-parse", "HEAD"])
+                if rc == 0:
+                    observed_shas[key] = head
+                    if key == "pypto_lib":
+                        meta["pypto_lib_commit"] = head
+                    expected = comp.get("commit")
+                    if isinstance(expected, str) and expected != head:
+                        issues.append(
+                            f"{key} commit mismatch: expected {expected}, found {head}"
+                        )
+        meta["repo_commits"] = observed_shas
+
+        simpler_root = cfg.deps_dir / "pypto" / "runtime"
+        simpler_comp = components.get("simpler")
+        pto_isa_comp = components.get("pto_isa")
+        if isinstance(simpler_comp, dict):
+            pto_isa_build_json = simpler_root / "build" / "lib" / "pto_isa_build.json"
+            expected_build_sha = simpler_comp.get("pto_isa_build_json_sha256")
+            parsed_build_json: dict[str, object] | None = None
+            if pto_isa_build_json.is_file():
+                actual_build_sha = _sha256_file(pto_isa_build_json)
+                meta["pto_isa_build_json_path"] = str(pto_isa_build_json)
+                meta["pto_isa_build_json_sha256"] = actual_build_sha
+                sha_matches = (
+                    actual_build_sha == expected_build_sha
+                    if isinstance(expected_build_sha, str)
+                    else True
+                )
+                meta["pto_isa_build_json_matches"] = sha_matches
+                if isinstance(expected_build_sha, str) and not sha_matches:
+                    issues.append(
+                        "pto_isa_build.json SHA-256 mismatch: "
+                        f"expected {expected_build_sha}, found {actual_build_sha}"
+                    )
+                try:
+                    raw_json = json.loads(pto_isa_build_json.read_text(encoding="utf-8"))
+                    if isinstance(raw_json, dict):
+                        parsed_build_json = raw_json
+                    else:
+                        issues.append(f"pto_isa_build.json is not a JSON object: {pto_isa_build_json}")
+                except (OSError, json.JSONDecodeError) as exc:
+                    issues.append(f"Failed to parse pto_isa_build.json ({pto_isa_build_json}): {exc}")
+            else:
+                meta["pto_isa_build_json_exists"] = False
+                msg = f"Missing simpler pto_isa_build.json: {pto_isa_build_json}"
+                (issues if strict_npu else warnings).append(msg)
+
+            built_runtimes = simpler_comp.get("built_runtimes")
+            if isinstance(built_runtimes, list):
+                rt_artifacts = (
+                    parsed_build_json.get("runtime_artifacts", {})
+                    if isinstance(parsed_build_json, dict)
+                    else {}
+                )
+                rt_status: dict[str, dict[str, object]] = {}
+                for rt in built_runtimes:
+                    rt_name = str(rt)
+                    rt_dir = simpler_root / "build" / "lib" / "a5" / "onboard" / rt_name
+                    host_so = rt_dir / "libhost_runtime.so"
+                    in_json = (
+                        f"a5/onboard/{rt_name}" in rt_artifacts
+                        if isinstance(rt_artifacts, dict)
+                        else False
+                    )
+                    rt_ok = rt_dir.is_dir() and host_so.is_file()
+                    rt_status[rt_name] = {
+                        "dir_exists": rt_dir.is_dir(),
+                        "libhost_runtime_exists": host_so.is_file(),
+                        "in_pto_isa_build_json": in_json,
+                        "ok": rt_ok,
+                    }
+                    if not rt_ok:
+                        msg = f"Missing built simpler runtime '{rt_name}' at {rt_dir}"
+                        (issues if strict_npu else warnings).append(msg)
+                    elif isinstance(parsed_build_json, dict) and not in_json:
+                        issues.append(
+                            f"simpler runtime '{rt_name}' missing from pto_isa_build.json runtime_artifacts"
+                        )
+                meta["built_runtimes"] = rt_status
+
+            expected_stamp = simpler_comp.get("built_commit_stamp")
+            if isinstance(expected_stamp, str):
+                actual_simpler_head = observed_shas.get("simpler")
+                stamp_matches = (
+                    actual_simpler_head == expected_stamp
+                    if actual_simpler_head is not None
+                    else False
+                )
+                meta["built_commit_stamp_expected"] = expected_stamp
+                meta["built_commit_stamp_actual"] = actual_simpler_head
+                meta["built_commit_stamp_matches"] = stamp_matches
+                if actual_simpler_head is not None and not stamp_matches:
+                    issues.append(
+                        "simpler built_commit_stamp mismatch: "
+                        f"expected {expected_stamp}, found {actual_simpler_head}"
+                    )
+                elif actual_simpler_head is None:
+                    msg = f"Unable to verify simpler built_commit_stamp at {simpler_root}"
+                    (issues if strict_npu else warnings).append(msg)
+
+            if isinstance(pto_isa_comp, dict) and isinstance(parsed_build_json, dict):
+                expected_isa = pto_isa_comp.get("commit")
+                actual_pin = parsed_build_json.get("actual_checkout_commit")
+                if (
+                    isinstance(expected_isa, str)
+                    and isinstance(actual_pin, str)
+                    and actual_pin != expected_isa
+                ):
+                    issues.append(
+                        "pto_isa_build.json actual_checkout_commit mismatch: "
+                        f"expected {expected_isa}, found {actual_pin}"
+                    )
+
+            patch_file = (
+                simpler_root
+                / "src"
+                / "a5"
+                / "platform"
+                / "onboard"
+                / "host"
+                / "ccu_domain_registration_hcomm.cpp"
+            )
+            if patch_file.is_file():
+                patch_text = patch_file.read_text(encoding="utf-8", errors="replace")
+                has_hcomm = "namespace ccu = hcomm::ccu;" in patch_text
+                has_legacy = "namespace ccu = AscendC::ccu;" in patch_text
+                patch_ok = has_hcomm and not has_legacy
+                meta["simpler_cann930_patch"] = {
+                    "file": str(patch_file),
+                    "present": True,
+                    "ok": patch_ok,
+                    "has_hcomm_ccu": has_hcomm,
+                    "has_legacy_ascendc_ccu": has_legacy,
+                    "file_sha256": _sha256_file(patch_file),
+                }
+                if not patch_ok:
+                    issues.append(
+                        f"Simpler CANN 9.3.0 compatibility patch missing or invalid in {patch_file}"
+                    )
+            else:
+                meta["simpler_cann930_patch"] = {
+                    "file": str(patch_file),
+                    "present": False,
+                    "ok": False,
+                }
+                msg = f"Simpler CANN 9.3.0 patch target file missing: {patch_file}"
+                (issues if strict_npu else warnings).append(msg)
+
+        ptoas_comp = components.get("ptoas")
+        if isinstance(ptoas_comp, dict):
+            wheel_name = ptoas_comp.get("artifact_name")
+            expected_wheel_sha = ptoas_comp.get("artifact_sha256")
+            if isinstance(wheel_name, str) and wheel_name:
+                wheel_path = cfg.deps_dir / wheel_name
+                if wheel_path.is_file():
+                    actual_wheel_sha = _sha256_file(wheel_path)
+                    wheel_matches = (
+                        actual_wheel_sha == expected_wheel_sha
+                        if isinstance(expected_wheel_sha, str)
+                        else True
+                    )
+                    meta["ptoas_wheel"] = {
+                        "path": str(wheel_path),
+                        "present": True,
+                        "sha256": actual_wheel_sha,
+                        "expected_sha256": expected_wheel_sha,
+                        "matches": wheel_matches,
+                    }
+                    if not wheel_matches:
+                        issues.append(
+                            f"ptoas wheel SHA-256 mismatch ({wheel_name}): "
+                            f"expected {expected_wheel_sha}, found {actual_wheel_sha}"
+                        )
+                else:
+                    meta["ptoas_wheel"] = {
+                        "path": str(wheel_path),
+                        "present": False,
+                    }
+    elif observed_shas:
+        meta["repo_commits"] = observed_shas
 
     if issues:
         status: CheckStatus = "FAIL"
@@ -477,11 +713,12 @@ def _write_doctor_evidence(
     report: dict[str, object],
     dt_eval: DtEvaluation,
     smi_out: str,
-) -> tuple[Path, Path, Path]:
+    write_dt_log: bool = True,
+) -> tuple[Path, Path, Path | None]:
     r0_dir = evidence_dir / "r0"
     r0_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    dt_log = _write_dt_log(r0_dir, dt_eval=dt_eval, smi_out=smi_out)
+    dt_log = _write_dt_log(r0_dir, dt_eval=dt_eval, smi_out=smi_out) if write_dt_log else None
     timestamped = r0_dir / f"doctor_{ts}.json"
     latest = r0_dir / "doctor_latest.json"
     payload = json.dumps(report, indent=2) + "\n"
@@ -490,10 +727,42 @@ def _write_doctor_evidence(
     return timestamped, latest, dt_log
 
 
+def _build_loaded_runtime_summary(results: list[CheckResult]) -> dict[str, object]:
+    by_name = {res.name: res.metadata for res in results}
+    py_meta = by_name.get("python_isolation", {})
+    cann_meta = by_name.get("cann_toolchain", {})
+    hw_meta = by_name.get("hw_native_stack", {})
+    return {
+        "python_version": py_meta.get("python_version"),
+        "python_executable": py_meta.get("executable"),
+        "torch_version": hw_meta.get("torch_version"),
+        "pypto_file": hw_meta.get("pypto_file"),
+        "pypto_version": hw_meta.get("pypto_version"),
+        "simpler_file": hw_meta.get("simpler_file"),
+        "simpler_version": hw_meta.get("simpler_version"),
+        "ptoas_module_file": hw_meta.get("ptoas_file"),
+        "ptoas_module_version": hw_meta.get("ptoas_version"),
+        "ptoas_cli_path": cann_meta.get("ptoas_exe"),
+        "ptoas_cli_version": cann_meta.get("ptoas_version_output"),
+        "pypto_lib_path": hw_meta.get("pypto_lib_path"),
+        "pypto_lib_commit": hw_meta.get("pypto_lib_commit"),
+        "repo_commits": hw_meta.get("repo_commits"),
+        "pto_isa_build_json_sha256": hw_meta.get("pto_isa_build_json_sha256"),
+        "pto_isa_build_json_matches": hw_meta.get("pto_isa_build_json_matches"),
+        "built_runtimes": hw_meta.get("built_runtimes"),
+        "built_commit_stamp_expected": hw_meta.get("built_commit_stamp_expected"),
+        "built_commit_stamp_actual": hw_meta.get("built_commit_stamp_actual"),
+        "built_commit_stamp_matches": hw_meta.get("built_commit_stamp_matches"),
+        "ptoas_wheel": hw_meta.get("ptoas_wheel"),
+        "simpler_cann930_patch": hw_meta.get("simpler_cann930_patch"),
+    }
+
+
 def run_doctor(
     argv: list[str] | None = None,
     *,
     npu_smi_output: str | None = None,
+    cpu_only: bool = False,
 ) -> int:
     parser = argparse.ArgumentParser(prog="ail-doctor", description="AIL P0 environment doctor")
     parser.add_argument("--config", default=None, help="Override config TOML path")
@@ -503,35 +772,69 @@ def run_doctor(
         action="store_true",
         help="Fail if hw-native-sys stack or visible NPU device is missing",
     )
+    parser.add_argument(
+        "--cpu-only",
+        action="store_true",
+        help="Check Python isolation only; skip CANN, hw-native-sys imports, and NPU/DT checks",
+    )
     parser.add_argument("--dt-only", action="store_true", help="Run only the P0-DT check")
     parser.add_argument("--json", action="store_true", help="Emit JSON output to stdout")
     args = parser.parse_args(argv)
 
+    if (cpu_only or args.cpu_only) and args.strict_npu:
+        parser.error("--cpu-only cannot be combined with --strict-npu")
+    if (cpu_only or args.cpu_only) and args.dt_only:
+        parser.error("--cpu-only cannot be combined with --dt-only")
+
     cfg = load_runtime_config(args.config)
-    strict_npu = bool(args.strict_npu or os.environ.get("AIL_STRICT_NPU", "").strip() == "1")
+    effective_cpu_only = bool(cpu_only or args.cpu_only)
+    strict_npu = (
+        False
+        if effective_cpu_only
+        else bool(args.strict_npu or os.environ.get("AIL_STRICT_NPU", "").strip() == "1")
+    )
     evidence_dir = Path(args.evidence_dir) if args.evidence_dir else cfg.evidence_dir
 
     results: list[CheckResult] = []
-    if not args.dt_only:
+    if effective_cpu_only:
         results.append(_check_python_isolation(cfg))
-        results.append(_check_cann_toolchain(cfg, strict_npu=strict_npu))
-        results.append(_check_hw_native_stack(cfg, strict_npu=strict_npu))
+        dt_eval = DtEvaluation(
+            dt_count=0,
+            pr_count=0,
+            outcome="NOT_RUN",
+            availability="BLOCKED",
+            reason="Skipped in --cpu-only mode (CANN/NPU checks disabled).",
+        )
+        smi_out = ""
+    else:
+        if not args.dt_only:
+            results.append(_check_python_isolation(cfg))
+            results.append(_check_cann_toolchain(cfg, strict_npu=strict_npu))
+            results.append(_check_hw_native_stack(cfg, strict_npu=strict_npu))
 
-    npu_check, dt_eval, smi_out = _check_npu_and_dt(
-        cfg,
-        strict_npu=strict_npu,
-        npu_smi_output=npu_smi_output,
-    )
-    results.append(npu_check)
+        npu_check, dt_eval, smi_out = _check_npu_and_dt(
+            cfg,
+            strict_npu=strict_npu,
+            npu_smi_output=npu_smi_output,
+        )
+        results.append(npu_check)
 
     overall_fail = any(r.status == "FAIL" for r in results)
+    mode = (
+        "cpu_only"
+        if effective_cpu_only
+        else ("dt_only" if args.dt_only else ("strict_npu" if strict_npu else "full"))
+    )
     report: dict[str, object] = {
         "generated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "mode": mode,
         "config": cfg.to_sanitized_dict(),
         "p0_dt": asdict(dt_eval),
         "checks": [asdict(r) for r in results],
         "overall_status": "FAIL" if overall_fail else "PASS",
     }
+    if not effective_cpu_only and not args.dt_only:
+        report["loaded_runtime"] = _build_loaded_runtime_summary(results)
 
     if evidence_dir is not None:
         ts_path, latest_path, dt_log_path = _write_doctor_evidence(
@@ -539,12 +842,15 @@ def run_doctor(
             report=report,
             dt_eval=dt_eval,
             smi_out=smi_out,
+            write_dt_log=not effective_cpu_only,
         )
-        report["evidence_files"] = {
+        ev_files: dict[str, str] = {
             "doctor_timestamped": str(ts_path),
             "doctor_latest": str(latest_path),
-            "dt_check_log": str(dt_log_path),
         }
+        if dt_log_path is not None:
+            ev_files["dt_check_log"] = str(dt_log_path)
+        report["evidence_files"] = ev_files
 
     if args.json:
         print(json.dumps(report, indent=2))
