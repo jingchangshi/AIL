@@ -32,7 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import pypto.language as pl
 import torch
@@ -45,9 +45,9 @@ from ail.models.qwen3_8_gdn.config import Qwen38GdnConfig
 
 _SUPPORTED_OUT_DTYPES = ("bf16", "fp32")
 _SOFTPLUS_LINEAR_THRESHOLD = 20.0
-_COMPILED_PROGRAM_CACHE: WeakKeyDictionary[PyPTOBackend, dict[str, CompiledProgramHandle]] = (
-    WeakKeyDictionary()
-)
+_COMPILED_PROGRAM_CACHE: WeakKeyDictionary[
+    PyPTOBackend, WeakValueDictionary[str, CompiledProgramHandle]
+] = WeakKeyDictionary()
 
 
 def _ceil_align(value: int, align: int) -> int:
@@ -597,7 +597,10 @@ class PyPTOGdnDecode:
         kernel_fn: Any,
         samples: tuple[Any, ...],
     ) -> CompiledProgramHandle:
-        backend_cache = _COMPILED_PROGRAM_CACHE.setdefault(self._backend, {})
+        backend_cache = _COMPILED_PROGRAM_CACHE.get(self._backend)
+        if backend_cache is None:
+            backend_cache = WeakValueDictionary()
+            _COMPILED_PROGRAM_CACHE[self._backend] = backend_cache
         cached = backend_cache.get(spec.program_id)
         if cached is not None:
             if cached.is_registered:

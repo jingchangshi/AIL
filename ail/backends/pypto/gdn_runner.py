@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import inspect
 from pathlib import Path
 import time
 from typing import Any
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import torch
 
@@ -139,6 +141,11 @@ class _WorkspaceBuffers:
         )
 
 
+_RUNNER_PROGRAM_CACHE: WeakKeyDictionary[
+    PyPTOBackend, WeakValueDictionary[str, CompiledProgramHandle]
+] = WeakKeyDictionary()
+
+
 def _coerce_weights(
     weights: GdnLayerWeights | Mapping[str, torch.Tensor] | str | Path,
     config: Qwen38GdnConfig,
@@ -190,33 +197,59 @@ class PyPTOGdnRunner:
             config, conv_dtype=torch.float32, recurrent_dtype=torch.float32
         )
 
+        def _core_declared_out_dtype(core: Any) -> str | None:
+            if core is None:
+                return None
+            raw = getattr(core, "out_dtype", None)
+            if raw is None:
+                raw = getattr(core, "_default_out_dtype", None)
+            return normalize_dtype_name(str(raw)) if raw is not None else None
+
+        prefill_declared = _core_declared_out_dtype(prefill_core)
+        decode_declared = _core_declared_out_dtype(decode_core)
+
+        if core_out_dtype is not None:
+            self._core_out_dtype = normalize_dtype_name(core_out_dtype)
+        else:
+            self._core_out_dtype = decode_declared or prefill_declared or "bf16"
+
+        if self._core_out_dtype not in ("bf16", "fp32"):
+            raise UnsupportedShapeError(
+                f"Unsupported core_out_dtype {self._core_out_dtype!r}; expected 'bf16' or 'fp32'"
+            )
+        if prefill_declared is not None and prefill_declared != self._core_out_dtype:
+            raise UnsupportedShapeError(
+                f"prefill_core.out_dtype {prefill_declared!r} does not match "
+                f"runner core_out_dtype {self._core_out_dtype!r}"
+            )
+        if decode_declared is not None and decode_declared != self._core_out_dtype:
+            raise UnsupportedShapeError(
+                f"decode_core.out_dtype {decode_declared!r} does not match "
+                f"runner core_out_dtype {self._core_out_dtype!r}"
+            )
+
+        self._prefill_init_error: str | None = None
         if prefill_core is not None:
             self._prefill_core = prefill_core
         elif _ImportedPyPTOGdnPrefill is not None:
-            self._prefill_core = _ImportedPyPTOGdnPrefill(backend, config, runtime=runtime)
+            try:
+                self._prefill_core = _ImportedPyPTOGdnPrefill(
+                    backend, config, runtime=runtime, out_dtype=self._core_out_dtype
+                )
+            except UnsupportedShapeError as exc:
+                self._prefill_core = None
+                self._prefill_init_error = str(exc)
         else:
             self._prefill_core = None
 
         if decode_core is not None:
             self._decode_core = decode_core
         elif _ImportedPyPTOGdnDecode is not None:
-            self._decode_core = _ImportedPyPTOGdnDecode(backend, config, runtime=runtime)
+            self._decode_core = _ImportedPyPTOGdnDecode(
+                backend, config, runtime=runtime, out_dtype=self._core_out_dtype
+            )
         else:
             self._decode_core = None
-
-        if core_out_dtype is not None:
-            self._core_out_dtype = normalize_dtype_name(core_out_dtype)
-        else:
-            inferred = (
-                getattr(self._decode_core, "out_dtype", None)
-                or getattr(self._prefill_core, "out_dtype", None)
-                or "bf16"
-            )
-            self._core_out_dtype = normalize_dtype_name(str(inferred))
-        if self._core_out_dtype not in ("bf16", "fp32"):
-            raise UnsupportedShapeError(
-                f"Unsupported core_out_dtype {self._core_out_dtype!r}; expected 'bf16' or 'fp32'"
-            )
 
         layer_w = _coerce_weights(weights, config)
         pre_stats = backend.stats()
@@ -443,8 +476,23 @@ class PyPTOGdnRunner:
             shape_bucket=shape_bucket,
             extra_key=(f"cfg={self._config.name}", f"rt={self._runtime}"),
         )
+        backend_cache = _RUNNER_PROGRAM_CACHE.get(self._backend)
+        if backend_cache is None:
+            backend_cache = WeakValueDictionary()
+            _RUNNER_PROGRAM_CACHE[self._backend] = backend_cache
+        cached = backend_cache.get(spec.program_id)
+        if cached is not None:
+            if cached.is_registered:
+                return cached
+            try:
+                return self._backend.register(cached)
+            except CompilationError as exc:
+                if "Unknown compiled program" not in str(exc):
+                    raise
         prog = self._backend.compile(spec, callable_fn, sample_args)
-        return self._backend.register(prog)
+        handle = self._backend.register(prog)
+        backend_cache[spec.program_id] = handle
+        return handle
 
     def _ensure_stage_programs(self, seq_len: int) -> _BlockStagePrograms:
         if isinstance(seq_len, bool) or not isinstance(seq_len, int) or seq_len <= 0:
@@ -455,7 +503,13 @@ class PyPTOGdnRunner:
             return cached
 
         cfg = self._config
-        tag = f"{cfg.name}_t{seq_len}_{self._core_out_dtype}"
+        eps_key = f"{float(cfg.rms_norm_eps):.17g}"
+        eps_id = eps_key.replace("-", "m").replace("+", "p").replace(".", "d")
+        tag = (
+            f"{cfg.name}_k{cfg.hidden_size}_h{cfg.linear_num_value_heads}_"
+            f"hg{cfg.linear_num_key_heads}_d{cfg.linear_key_head_dim}x{cfg.linear_value_head_dim}_"
+            f"eps{eps_id}_t{seq_len}_{self._core_out_dtype}"
+        )
         x_s = torch.empty((seq_len, cfg.hidden_size), dtype=torch.bfloat16)
         qkv_s = torch.empty((seq_len, cfg.qkv_width), dtype=torch.bfloat16)
         z_s = torch.empty((seq_len, cfg.value_width), dtype=torch.bfloat16)
@@ -552,8 +606,22 @@ class PyPTOGdnRunner:
         self._require_open()
         self._ensure_stage_programs(seq_len)
         self._ensure_workspace(seq_len)
-        if self._prefill_core is not None:
-            self._prefill_core.prepare(seq_len)
+        if self._prefill_core is None:
+            if self._prefill_init_error is not None:
+                raise UnsupportedShapeError(self._prefill_init_error)
+            return
+        prepare_fn = self._prefill_core.prepare
+        try:
+            sig = inspect.signature(prepare_fn)
+            accepts_out_dtype = "out_dtype" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_out_dtype = True
+        if accepts_out_dtype:
+            prepare_fn(seq_len, out_dtype=self._core_out_dtype)
+        else:
+            prepare_fn(seq_len)
 
     def prepare_decode(self) -> None:
         """Compile, register, and pre-allocate resident workspace for ``T=1`` decode."""
@@ -673,6 +741,8 @@ class PyPTOGdnRunner:
         """Run full resident GDN block prefill on ``slot_id``."""
         slot = self._require_slot(slot_id, require_valid=True)
         if self._prefill_core is None:
+            if self._prefill_init_error is not None:
+                raise UnsupportedShapeError(self._prefill_init_error)
             raise CompilationError(
                 "PyPTOGdnPrefill is not available in this Phase 1 worktree; "
                 "pass prefill_core=... or integrate ail/backends/pypto/gdn_prefill.py"

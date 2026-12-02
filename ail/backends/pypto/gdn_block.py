@@ -374,9 +374,9 @@ def make_gated_rmsnorm_kernel(
         raise UnsupportedShapeError(f"t must be a positive int, got {t!r}")
     if isinstance(h, bool) or not isinstance(h, int) or h <= 0:
         raise UnsupportedShapeError(f"h must be a positive int, got {h!r}")
-    if isinstance(d, bool) or not isinstance(d, int) or d < 8 or d % 8 != 0:
+    if isinstance(d, bool) or not isinstance(d, int) or d < 16 or d % 16 != 0:
         raise UnsupportedShapeError(
-            f"d must be a positive multiple of 8 for A5 32-byte Vec alignment, got {d!r}"
+            f"d must be a positive multiple of 16 for A5 32-byte BF16 Vec alignment, got {d!r}"
         )
     if isinstance(eps, bool) or not isinstance(eps, (int, float)) or eps <= 0 or not math.isfinite(eps):
         raise UnsupportedShapeError(f"eps must be a finite positive float, got {eps!r}")

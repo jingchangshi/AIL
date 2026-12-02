@@ -32,7 +32,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 import math
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import pypto.language as pl
 import torch
@@ -53,9 +53,9 @@ LANE_ROWS = CHUNK_TILE // AIV_LANES
 BLOCK_TILE = 16
 ND_IN = BLOCK_TILE.bit_length() - 2
 SOFTPLUS_LINEAR = 20.0
-_COMPILED_PROGRAM_CACHE: WeakKeyDictionary[PyPTOBackend, dict[str, CompiledProgramHandle]] = (
-    WeakKeyDictionary()
-)
+_COMPILED_PROGRAM_CACHE: WeakKeyDictionary[
+    PyPTOBackend, WeakValueDictionary[str, CompiledProgramHandle]
+] = WeakKeyDictionary()
 
 FP16_IO_BOUNDARIES: tuple[str, ...] = (
     "v_conv (short_conv -> wy_fast): FP32 -> FP16",
@@ -1112,7 +1112,10 @@ class PyPTOGdnPrefill:
         build_fn: Callable[[], Callable[..., object]],
         build_samples: Callable[[], tuple[object, ...]],
     ) -> CompiledProgramHandle:
-        backend_cache = _COMPILED_PROGRAM_CACHE.setdefault(self._backend, {})
+        backend_cache = _COMPILED_PROGRAM_CACHE.get(self._backend)
+        if backend_cache is None:
+            backend_cache = WeakValueDictionary()
+            _COMPILED_PROGRAM_CACHE[self._backend] = backend_cache
         cached = backend_cache.get(spec.program_id)
         if cached is not None:
             if cached.is_registered:
