@@ -28,6 +28,7 @@ configs/*.local.json
 *.local.sh
 
 # NPU / PyPTO / Simpler / CANN runtime artifacts
+build_output/
 kernel_meta/
 fusion_result.json
 ascend_log/

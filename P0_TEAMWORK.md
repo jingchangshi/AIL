@@ -1,5 +1,7 @@
 # AIL v0.4 — P0 + MK0/MK1 foundation sprint
 
+> **历史里程碑状态（已验收）**：本 P0 冲刺范围（`feat/p0-foundation` @ `648dc0c`）已于 2026-12-02 获项目负责人正式 **`ACCEPTED`**，完整证据、设备策略与后续边界见 `docs/P0_review.md`。下表为历史 P0 验收矩阵，保留原始定义不变。
+
 ## 1. Coordinator task
 
 你是 AIL 的 Coordinator。执行本轮任务，不只输出方案。先读取 `AGENTS.md`、`.agents/rules/`、`docs/architecture.md` 和本文。使用项目批准的 AGY 环境。推荐 `/teamwork`；若本地版本提供 General 路径与 development Integrity Mode，选择这两项。不要猜测 CLI 参数。先检查本地帮助与团队工作区的实际映射。若无 `/teamwork`，采用普通 Coordinator 加独立 Worker 会话；有 `/swarm` 时可分配独立任务。模式名称不改变权限与验收要求。

@@ -1,4 +1,16 @@
-# AIL v0.4 — 2026-12-01
+# Changelog
+
+## AIL v0.4 P0 验收收口 — 2026-12-02
+
+- 项目负责人正式 **`ACCEPTED`** AIL v0.4 P0 基础功能成果（`feat/p0-foundation` @ `648dc0c`，对应代码 `3b15bfc` 与 `R5` 复测 `6a8eea3`）。
+- 保留全部 P0 原始测试与数值证据（`R0–R5`、`E2E` `118/118`、`P0-MK0`/`P0-MK1` `15/15`、`P0-GDN` `6/6` + `18/18`），`P0-DT` 保持 `NOT_RUN` / `BLOCKED` 原始状态。
+- 明确后续设备与 Runtime 策略：
+  - **Ascend950 PR** 为主力研发与验收设备，**DT** 降为可选、非阻塞扩展验证目标。
+  - `tensormap_and_ringbuffer`（`TMR`）作为 P1 功能开发默认 Runtime；`percounter` 用于静态 Megakernel 性能研究；`host_build_graph`（`HBG`）用于动态 Resident Scheduler 研究。
+  - 完整模型权重下载仍未授权；本轮仅开展 P0.1 工程迁移，不启动 P1 或 MK2 实现。
+- 新增并持久化 `.agents/rules/40-communication.md`（默认使用简体中文与项目负责人交流），并在 `.gitignore` 中忽略 `build_output/`。
+
+## AIL v0.4 — 2026-12-01
 
 基于 v0.3 启动包更新。本包替代 v0.3 的设计和任务，不要求立即实现未来组件。
 

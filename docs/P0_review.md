@@ -1,6 +1,6 @@
 # Milestone review receipt / 四联审阅回执 — AIL v0.4 P0
 
-> **Status note**: `R5` Independent Review & clean-revision Card 2 rerun (`teamwork_reviewer_m4_2`, `$AIL_EVIDENCE_DIR/r5/`) **`PASSED`** (`APPROVE`) on integrated code commit `3b15bfc` / pre-`R5` receipt revision `6a8eea3`. Foundation status is **`READY_FOR_REVIEW`**; `Human acceptance` remains **`PENDING`**.
+> **Status note（验收状态）**: `R5` Independent Review & clean-revision Card 2 rerun (`teamwork_reviewer_m4_2`, `$AIL_EVIDENCE_DIR/r5/`) **`PASSED`** (`APPROVE`) on integrated code commit `3b15bfc` / pre-`R5` receipt revision `6a8eea3`（由 `648dc0c` 绑定回执）。项目负责人已正式 **`ACCEPTED`** AIL v0.4 P0 基础功能成果（`feat/p0-foundation` @ `648dc0c`）；`P0-DT` 维持 **`NOT_RUN / BLOCKED`** 原始记录且不阻塞后续研发。本阶段不启动 P1 或 MK2 功能实现。
 
 ---
 
@@ -210,7 +210,7 @@
 
 ## 4. Conclusion and human decision / 结论与人工决策
 
-- **Foundation status**: **`READY_FOR_REVIEW`** (all `R0–R5` foundation requirements verified on Card 2 at clean integrated code commit `3b15bfc` / pre-`R5` receipt `6a8eea3`; awaiting human acceptance).
+- **Foundation status**: **`ACCEPTED`**（所有 `R0–R5` 基础项已在 Card 2 上通过独立复测：`3b15bfc` / `6a8eea3` / `648dc0c`，项目负责人已正式验收收口）。
 - **Research probe status (strictly separated from `R0–R5`)**:
   - `P0-DT`: **`NOT_RUN / BLOCKED`** — host has `0` `Ascend950DT` devices (`3` `Ascend950PR`); PR is never substituted for DT.
   - `P0-MK0`: **`PASS`** — `tensormap_and_ringbuffer`, `percounter`, and `host_build_graph` sources, entrypoints, and real Card 2 DFX artifacts verified (`tensormap_and_ringbuffer` `aicore_wall_us` and `percounter` `pmu.csv` unavailable in upstream runtime -> `NOT_RUN`).
@@ -219,14 +219,16 @@
 - **Independent reviewer identity/role, reviewed revision, and rerun results**:
   - Prior milestone gate reviews passed (`teamwork_reviewer_m0_2`, `teamwork_reviewer_m1_3`, `teamwork_reviewer_m2_1`, `teamwork_reviewer_m3_1`, `reviewer_e2e_r2`), Phase 1 E2E (`118/118`) passed at `5f724fb`, and Phase 2 Tier-5 Challenger (`teamwork_challenger_m4_3`) returned `NO_GAPS` at `3b15bfc`.
   - **Final `R5` Independent Reviewer (`teamwork_reviewer_m4_2`) clean-revision diff inspection & Card 2 rerun (`$AIL_EVIDENCE_DIR/r5/`)**: **`PASS` (`APPROVE`)** on `6a8eea3` (code `3b15bfc`) — `test_cpu.log` (`29/29`), `doctor.log` (`4/4` PASS, `P0-DT` `NOT_RUN / BLOCKED`), `test_npu.log` (`5/5`), `e2e_full.log` (`118/118`), `bench_mk.log` (`10/10`, `15/15` MK1 cases), `gdn_cli.log` (`6/6` + `4` A5 gaps), `gdn_pytest.log` (`18/18`); Card 2 post-run `0` processes.
-- **Recommended next scope (minimal P1 / MK2 tasks — not implemented), tradeoffs, and questions for the owner**:
-  - *Proposed minimal P1 / MK2 tasks*:
-    1. Resolve/patch upstream `pypto-lib` A5 GDN gaps (`local_slot_num` on `out_proj`/`a8w8_linear`, explicit tile moves / AIC-AIV split in `chunk_o_pipe`, and a minimal `T=1` decode GDN kernel) and validate against a single real Qwen3.8-27B weight slice.
-    2. Build minimal `P1` logical model state and single-request prefill/decode runner consuming `PyPTOBackend` resident `BufferHandle`s (without Serving, Continuous Batching, or Hybrid Cache yet).
-    3. Run `MK2` multi-op resident fusion probes comparing `tensormap_and_ringbuffer`, `percounter`, and `host_build_graph` at realistic hidden dimensions to quantify scheduling vs kernel execution trade-offs.
-    4. Address non-blocking P0 hardening notes (`arr[None, :]` 0-stride scalar-axis handling in `ail/backends/pypto/backend.py`, `g_scale` metadata key parity and strict `bool` rejection in `experiments/gdn/`).
-  - *Questions for human owner*:
-    1. Do you accept P0 with `P0-DT` `NOT_RUN / BLOCKED` (no DT hardware present) and `P0-GDN` scoped to `chunk_h` + `short_conv` while the 4 upstream `pypto-lib` A5 gaps remain open?
-    2. For P1, should `tensormap_and_ringbuffer` remain the default A5 runtime (broadest kernel support, higher AICPU orchestration latency) or should P1 co-target `percounter` / `host_build_graph`?
-    3. Is downloading a minimal single-layer Qwen3.8 weight slice approved for P1 real-weight GDN verification?
-- **Human acceptance: `PENDING`**
+- **项目负责人验收决议（P0 Acceptance Closure — `ACCEPTED`）**:
+  - **验收结论**: 正式 **`ACCEPTED`** AIL P0 基础功能成果（`feat/p0-foundation` @ `648dc0c`），保留全部原始测试证据及 `P0-DT` 的 `NOT_RUN` / `BLOCKED` 状态不变。
+  - **设备定位**: 确认 **Ascend950 PR** 为主力研发与验收设备；**Ascend950 DT** 降为可选扩展验证目标，且不阻塞后续研发与验收（仍禁止以 PR 替代 DT）。
+  - **Runtime 角色分工**:
+    - `tensormap_and_ringbuffer`（`TMR`）：作为 P1 功能开发默认 Runtime（核子覆盖面最广）。
+    - `percounter`：用于静态 Megakernel 性能研究。
+    - `host_build_graph`（`HBG`）：用于动态 Resident Scheduler 研究。
+  - **沟通规范**: 默认使用简体中文与项目负责人交流（常驻规则见 `.agents/rules/40-communication.md`），代码标识符/注释/Commit/原始日志保留英文并保留 `PASS`、`FAIL`、`NOT_RUN`、`BLOCKED`、`ACCEPTED` 等状态关键字。
+  - **权重与后续范围边界**: 完整模型权重（如 Qwen3.8-27B）下载**仍未授权**；本验收收口不启动 P1 或 MK2 功能实现（先完成 P0.1 工程化迁移至 AgentGates）。
+- **建议的后续最小范围（仅作记录，本阶段未实现）**:
+  - *P0.1 工程迁移（当前收口后唯一前置工程任务）*: 将机器环境、构建测试、设备租约、健康监控与自动换卡迁移至外部 AgentGates `ail-npu` Adapter，仅在完成 P0.1 审阅并获批准后进入 P1/MK2。
+  - *后续拟议最小 P1 / MK2 范围（未启动）*: 修复或绕行上游 `pypto-lib` A5 GDN 4 项阻塞；构建最小 P1 逻辑模型状态与单请求 prefill/decode runner（不含 Serving / Continuous Batching / Hybrid Cache）；开展 `MK2` 多算子常驻融合对比；处理非阻塞 P0 加固记录（`arr[None, :]` 0-stride 处理与 `experiments/gdn/` `g_scale`/`bool` 边界校验）。
+- **Human acceptance: `ACCEPTED`**（基于 `feat/p0-foundation` @ `648dc0c`）
