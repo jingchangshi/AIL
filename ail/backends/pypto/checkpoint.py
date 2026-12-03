@@ -25,6 +25,7 @@ from ail.models.qwen3_8_gdn.full_weights import (
     FullAttnLayerWeights,
     GdnDecoderLayerWeights,
     MlpLayerWeights,
+    Qwen38ModelWeights,
     WeightTensorSpec,
     expected_group_tensor_specs,
 )
@@ -204,6 +205,21 @@ def free_resident_layer_weights(
     for handle in layer_weights.all_handles():
         if handle.is_valid:
             backend.free_buffer(handle)
+
+
+def free_resident_model_weights(
+    backend: PyPTOBackend,
+    model_weights: ResidentModelWeights,
+) -> None:
+    """Free all device BufferHandles belonging to a ResidentModelWeights bundle."""
+    if model_weights.embed_tokens.is_valid:
+        backend.free_buffer(model_weights.embed_tokens)
+    for layer in model_weights.layers:
+        free_resident_layer_weights(backend, layer)
+    if model_weights.final_norm.is_valid:
+        backend.free_buffer(model_weights.final_norm)
+    if model_weights.lm_head is not model_weights.embed_tokens and model_weights.lm_head.is_valid:
+        backend.free_buffer(model_weights.lm_head)
 
 
 def load_cached_layer0_gdn_weights(
@@ -532,6 +548,97 @@ def _verify_pt_slice_manifest(
         )
 
 
+def _verify_pt_nonlayer_manifest(
+    pt_file: Path,
+    *,
+    cfg: Qwen38FullConfig,
+    group: str,
+    expected_repo: str,
+    expected_revision: str | None,
+    verify_sha256: bool,
+) -> dict[str, object]:
+    if group not in ("embed_tokens", "final_norm", "lm_head"):
+        raise ValueError(f"Unsupported non-layer group {group!r}")
+    manifest_path = pt_file.with_suffix(".manifest.json")
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Manifest not found for {pt_file}: {manifest_path}"
+        )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Expected JSON dict in {manifest_path}")
+    if manifest.get("repo") != expected_repo:
+        raise ValueError(
+            f"Manifest repo mismatch in {manifest_path}: "
+            f"got {manifest.get('repo')!r}, expected {expected_repo!r}"
+        )
+    if expected_revision is not None and manifest.get("revision") != expected_revision:
+        raise ValueError(
+            f"Manifest revision mismatch in {manifest_path}: "
+            f"got {manifest.get('revision')!r}, expected {expected_revision!r}"
+        )
+    if manifest.get("layer") is not None:
+        raise ValueError(
+            f"Non-layer manifest {manifest_path} must have layer=None, got {manifest.get('layer')!r}"
+        )
+    if manifest.get("group") != group:
+        raise ValueError(
+            f"Manifest group mismatch in {manifest_path}: "
+            f"got {manifest.get('group')!r}, expected {group!r}"
+        )
+    if verify_sha256:
+        expected_sha = manifest.get("outputSha256")
+        if not isinstance(expected_sha, str) or not expected_sha:
+            raise ValueError(f"Manifest {manifest_path} missing outputSha256")
+        actual_sha = _compute_file_sha256(pt_file)
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"SHA-256 mismatch for {pt_file}: got {actual_sha}, expected {expected_sha}"
+            )
+    manifest_tensors = manifest.get("tensors")
+    if not isinstance(manifest_tensors, list):
+        raise ValueError(f"Manifest {manifest_path} missing 'tensors' list")
+    expected_specs = {s.name: s for s in expected_group_tensor_specs(cfg, group)}
+    seen_names: set[str] = set()
+    total_manifest_bytes = 0
+    for item in manifest_tensors:
+        if not isinstance(item, dict):
+            raise ValueError(f"Invalid tensor entry in manifest {manifest_path}: {item!r}")
+        tname = str(item.get("name", ""))
+        if tname in seen_names:
+            raise ValueError(f"Duplicate tensor {tname!r} in manifest {manifest_path}")
+        seen_names.add(tname)
+        spec = expected_specs.get(tname)
+        if spec is None:
+            raise ValueError(f"Unexpected tensor {tname!r} in manifest {manifest_path}")
+        if tuple(int(d) for d in item.get("shape", ())) != spec.shape:
+            raise ValueError(
+                f"Manifest shape mismatch for {tname!r}: {item.get('shape')} != {list(spec.shape)}"
+            )
+        if str(item.get("dtype", "")) != str(spec.dtype):
+            raise ValueError(
+                f"Manifest dtype mismatch for {tname!r}: {item.get('dtype')} != {spec.dtype}"
+            )
+        tbytes = int(item.get("bytes", -1))
+        if tbytes != spec.expected_bytes:
+            raise ValueError(
+                f"Manifest bytes mismatch for {tname!r}: {tbytes} != {spec.expected_bytes}"
+            )
+        total_manifest_bytes += tbytes
+    if len(manifest_tensors) != len(expected_specs) or seen_names != set(expected_specs):
+        raise ValueError(
+            f"Manifest {manifest_path} tensor inventory mismatch: "
+            f"count={len(manifest_tensors)}/{len(expected_specs)}, "
+            f"missing={sorted(set(expected_specs) - seen_names)}"
+        )
+    if int(manifest.get("totalTensorBytes", -1)) != total_manifest_bytes:
+        raise ValueError(
+            f"Manifest {manifest_path} totalTensorBytes mismatch: "
+            f"{manifest.get('totalTensorBytes')} != {total_manifest_bytes}"
+        )
+    return manifest
+
+
 class StreamingSafetensorsLoader:
     """Header-verified streaming loader reading text BF16 tensors directly from shards."""
 
@@ -567,8 +674,69 @@ class StreamingSafetensorsLoader:
     def config(self) -> Qwen38FullConfig:
         return self._cfg
 
+    def _has_safetensors(self) -> bool:
+        return (self._weights_dir / "model.safetensors.index.json").is_file() or any(
+            self._weights_dir.glob("*.safetensors")
+        )
+
+    def _nonlayer_pt_group_for_tensor(self, name: str) -> tuple[str, str, tuple[str, ...]] | None:
+        if name == "model.language_model.embed_tokens.weight":
+            return (
+                "embed_tokens",
+                "embed_tokens.pt",
+                ("model.language_model.embed_tokens.weight", "embed_tokens.weight", "weight"),
+            )
+        if name == "model.language_model.norm.weight":
+            return (
+                "final_norm",
+                "final_norm.pt",
+                ("model.language_model.norm.weight", "norm.weight", "final_norm.weight", "weight"),
+            )
+        if name == "lm_head.weight":
+            return (
+                "lm_head",
+                "lm_head.pt",
+                ("lm_head.weight", "weight"),
+            )
+        return None
+
+    def _pt_layer_files(self, layer_idx: int) -> list[Path]:
+        files: list[Path] = []
+        if layer_idx == 0 and self._cfg.layer_types[0] == "linear_attention":
+            l0_gdn = self._cached_layer0_gdn_path or (self._weights_dir / "linear_attn_layer0.pt")
+            if l0_gdn.is_file() and not (self._weights_dir / "layer0.pt").is_file():
+                files.append(l0_gdn)
+        for pt_name in (
+            f"layer{layer_idx}.pt",
+            f"layer{layer_idx}_norms.pt",
+            f"layer{layer_idx}_mlp.pt",
+            f"layer{layer_idx}_linear_attn.pt",
+            f"layer{layer_idx}_self_attn.pt",
+        ):
+            cand = self._weights_dir / pt_name
+            if cand.is_file():
+                files.append(cand)
+        return files
+
     def _ensure_indexed(self) -> None:
         if self._indexed:
+            return
+        if not self._has_safetensors():
+            # Allow `.pt` slice layout when shards are absent; validate inventory manifest metadata.
+            inv_path = self._weights_dir / "p2_1_text_inventory_manifest.json"
+            if inv_path.is_file():
+                inv_data = json.loads(inv_path.read_text(encoding="utf-8"))
+                if isinstance(inv_data, dict):
+                    rev = inv_data.get("revision")
+                    if (
+                        self._expected_revision is not None
+                        and rev is not None
+                        and str(rev) != self._expected_revision
+                    ):
+                        raise ValueError(
+                            f"Inventory manifest revision {rev!r} != expected {self._expected_revision!r}"
+                        )
+            self._indexed = True
             return
         index_path = self._weights_dir / "model.safetensors.index.json"
         shard_paths: list[Path] = []
@@ -675,9 +843,155 @@ class StreamingSafetensorsLoader:
         self._text_locations = locations
         self._indexed = True
 
+    def _inspect_pt_text_manifest(self) -> dict[str, object]:
+        expected_specs = expected_group_tensor_specs(self._cfg, "text_only")
+        expected_by_name = {s.name: s for s in expected_specs}
+        found_tensors: dict[str, tuple[tuple[int, ...], str, int]] = {}
+        shards: list[str] = []
+        mismatches: list[str] = []
+
+        inv_path = self._weights_dir / "p2_1_text_inventory_manifest.json"
+        if inv_path.is_file():
+            inv_data = json.loads(inv_path.read_text(encoding="utf-8"))
+            if isinstance(inv_data, dict):
+                inv_repo = inv_data.get("repo")
+                if inv_repo is not None and inv_repo != QWEN3_8_27B_BF16_REPO:
+                    raise ValueError(
+                        f"Inventory manifest repo {inv_repo!r} != expected {QWEN3_8_27B_BF16_REPO!r}"
+                    )
+                inv_rev = inv_data.get("revision")
+                if (
+                    self._expected_revision is not None
+                    and inv_rev is not None
+                    and str(inv_rev) != self._expected_revision
+                ):
+                    raise ValueError(
+                        f"Inventory manifest revision {inv_rev!r} != expected {self._expected_revision!r}"
+                    )
+
+        nonlayer_groups: list[tuple[str, str]] = [
+            ("embed_tokens", "embed_tokens.pt"),
+            ("final_norm", "final_norm.pt"),
+        ]
+        if not self._cfg.tie_word_embeddings:
+            nonlayer_groups.append(("lm_head", "lm_head.pt"))
+
+        for group_name, fname in nonlayer_groups:
+            pt_file = self._weights_dir / fname
+            if not pt_file.is_file():
+                continue
+            shards.append(pt_file.name)
+            mf = _verify_pt_nonlayer_manifest(
+                pt_file,
+                cfg=self._cfg,
+                group=group_name,
+                expected_repo=QWEN3_8_27B_BF16_REPO,
+                expected_revision=self._expected_revision,
+                verify_sha256=False,
+            )
+            for item in mf.get("tensors", []):
+                if isinstance(item, dict):
+                    tname = str(item["name"])
+                    if tname in found_tensors:
+                        mismatches.append(f"duplicate tensor {tname!r}")
+                    found_tensors[tname] = (
+                        tuple(int(d) for d in item["shape"]),
+                        str(item["dtype"]),
+                        int(item["bytes"]),
+                    )
+
+        for idx in range(self._cfg.num_hidden_layers):
+            layer_files = self._pt_layer_files(idx)
+            for pt_file in layer_files:
+                shards.append(pt_file.name)
+                if pt_file.name == "linear_attn_layer0.pt":
+                    mf_path = pt_file.with_suffix(".manifest.json")
+                    if not mf_path.is_file():
+                        raise FileNotFoundError(
+                            f"Manifest not found next to {pt_file}: {mf_path}"
+                        )
+                    mf = json.loads(mf_path.read_text(encoding="utf-8"))
+                    if mf.get("repo") != QWEN3_8_27B_BF16_REPO:
+                        raise ValueError(
+                            f"Manifest repo mismatch in {mf_path}: {mf.get('repo')!r}"
+                        )
+                    if (
+                        self._expected_revision is not None
+                        and mf.get("revision") != self._expected_revision
+                    ):
+                        raise ValueError(
+                            f"Manifest revision mismatch in {mf_path}: {mf.get('revision')!r}"
+                        )
+                    prefix0 = "model.language_model.layers.0.linear_attn."
+                    for item in mf.get("tensors", []):
+                        if isinstance(item, dict):
+                            raw_name = str(item["name"])
+                            full_name = (
+                                raw_name
+                                if raw_name.startswith("model.language_model.")
+                                else prefix0 + raw_name
+                            )
+                            if full_name in found_tensors:
+                                mismatches.append(f"duplicate tensor {full_name!r}")
+                            found_tensors[full_name] = (
+                                tuple(int(d) for d in item["shape"]),
+                                str(item["dtype"]),
+                                int(item["bytes"]),
+                            )
+                else:
+                    _verify_pt_slice_manifest(
+                        pt_file,
+                        cfg=self._cfg,
+                        layer_idx=idx,
+                        expected_repo=QWEN3_8_27B_BF16_REPO,
+                        expected_revision=self._expected_revision,
+                        verify_sha256=False,
+                    )
+                    mf = json.loads(pt_file.with_suffix(".manifest.json").read_text(encoding="utf-8"))
+                    for item in mf.get("tensors", []):
+                        if isinstance(item, dict):
+                            tname = str(item["name"])
+                            if tname in found_tensors:
+                                mismatches.append(f"duplicate tensor {tname!r}")
+                            found_tensors[tname] = (
+                                tuple(int(d) for d in item["shape"]),
+                                str(item["dtype"]),
+                                int(item["bytes"]),
+                            )
+
+        total_bytes = 0
+        for name, (shape, dtype_str, nbytes) in found_tensors.items():
+            total_bytes += nbytes
+            if dtype_str != "torch.bfloat16":
+                mismatches.append(f"{name}: dtype={dtype_str!r} != 'torch.bfloat16'")
+                continue
+            spec = expected_by_name.get(name)
+            if spec is not None:
+                if shape != spec.shape:
+                    mismatches.append(f"{name}: shape={shape} != {spec.shape}")
+                elif nbytes != spec.expected_bytes:
+                    mismatches.append(f"{name}: bytes={nbytes} != {spec.expected_bytes}")
+
+        missing = sorted(set(expected_by_name) - set(found_tensors))
+        extra = sorted(set(found_tensors) - set(expected_by_name))
+        return {
+            "revision": self._expected_revision,
+            "shards": tuple(shards),
+            "tensor_count": len(found_tensors),
+            "expected_tensor_count": len(expected_specs),
+            "total_bytes": total_bytes,
+            "dtype": "bfloat16",
+            "missing_text_tensors": tuple(missing),
+            "extra_text_tensors": tuple(extra),
+            "mismatches": tuple(mismatches),
+            "valid": (not missing and not extra and not mismatches),
+        }
+
     def inspect_text_manifest(self) -> dict[str, object]:
-        """Inspect shard headers and return verified text-only tensor inventory summary."""
+        """Inspect shard headers or `.pt` manifests and return verified text-only inventory."""
         self._ensure_indexed()
+        if not self._has_safetensors():
+            return self._inspect_pt_text_manifest()
         expected_specs = expected_group_tensor_specs(self._cfg, "text_only")
         expected_by_name = {s.name: s for s in expected_specs}
         total_bytes = 0
@@ -728,17 +1042,71 @@ class StreamingSafetensorsLoader:
 
     def has_tensor(self, name: str) -> bool:
         self._ensure_indexed()
-        return name in self._text_locations
+        if self._has_safetensors():
+            return name in self._text_locations
+        manifest = self._inspect_pt_text_manifest()
+        expected_by_name = {s.name for s in expected_group_tensor_specs(self._cfg, "text_only")}
+        missing = set(manifest["missing_text_tensors"]) if isinstance(manifest["missing_text_tensors"], tuple) else set()
+        return name in expected_by_name and name not in missing
+
+    def _load_nonlayer_pt_tensor(self, name: str) -> torch.Tensor:
+        info = self._nonlayer_pt_group_for_tensor(name)
+        if info is None:
+            raise KeyError(f"Tensor {name!r} not found in {self._weights_dir}")
+        group_name, fname, candidate_keys = info
+        pt_file = self._weights_dir / fname
+        if not pt_file.is_file():
+            raise FileNotFoundError(f"Missing non-layer checkpoint file: {pt_file}")
+        _verify_pt_nonlayer_manifest(
+            pt_file,
+            cfg=self._cfg,
+            group=group_name,
+            expected_repo=QWEN3_8_27B_BF16_REPO,
+            expected_revision=self._expected_revision,
+            verify_sha256=self._verify_cached_sha256,
+        )
+        raw = _load_pt_dict(pt_file)
+        tensor = _pick_tensor(raw, *candidate_keys)
+        expected_spec = expected_group_tensor_specs(self._cfg, group_name)[0]
+        if tuple(tensor.shape) != expected_spec.shape or tensor.dtype != expected_spec.dtype:
+            raise ValueError(
+                f"Tensor {name!r} in {pt_file} invalid: shape={tuple(tensor.shape)} "
+                f"dtype={tensor.dtype}, expected {expected_spec.shape} {expected_spec.dtype}"
+            )
+        return tensor
 
     def load_tensor(self, name: str) -> torch.Tensor:
-        """Stream one text tensor directly from its shard offset into CPU BF16 Tensor."""
+        """Stream one text tensor from safetensors shard or `.pt` slice into CPU BF16 Tensor."""
         self._ensure_indexed()
-        loc = self._text_locations.get(name)
-        if loc is None:
-            raise KeyError(f"Tensor {name!r} not found in {self._weights_dir}")
-        if loc.dtype_str != "BF16":
-            raise ValueError(f"Tensor {name!r} has dtype {loc.dtype_str!r}, expected 'BF16'")
-        return _read_safetensors_tensor(loc)
+        if self._has_safetensors():
+            loc = self._text_locations.get(name)
+            if loc is None:
+                raise KeyError(f"Tensor {name!r} not found in {self._weights_dir}")
+            if loc.dtype_str != "BF16":
+                raise ValueError(f"Tensor {name!r} has dtype {loc.dtype_str!r}, expected 'BF16'")
+            return _read_safetensors_tensor(loc)
+        if self._nonlayer_pt_group_for_tensor(name) is not None:
+            return self._load_nonlayer_pt_tensor(name)
+        prefix = "model.language_model.layers."
+        if name.startswith(prefix):
+            rest = name[len(prefix) :]
+            layer_str = rest.split(".", 1)[0]
+            if layer_str.isdigit():
+                layer_idx = int(layer_str)
+                lw = self.load_decoder_layer_weights(layer_idx)
+                lp = f"{prefix}{layer_idx}."
+                sub = name[len(lp) :]
+                if sub == "input_layernorm.weight":
+                    return lw.norms.input_layernorm
+                if sub == "post_attention_layernorm.weight":
+                    return lw.norms.post_attention_layernorm
+                if sub.startswith("mlp."):
+                    return lw.mlp.as_dict()[sub[len("mlp.") :]]
+                if sub.startswith("linear_attn.") and isinstance(lw, GdnDecoderLayerWeights):
+                    return lw.linear_attn.as_dict()[sub[len("linear_attn.") :]]
+                if sub.startswith("self_attn.") and isinstance(lw, AttnDecoderLayerWeights):
+                    return lw.self_attn.as_dict()[sub[len("self_attn.") :]]
+        raise KeyError(f"Tensor {name!r} not found in {self._weights_dir}")
 
     def stream_tensor_to_device(
         self,
@@ -748,16 +1116,23 @@ class StreamingSafetensorsLoader:
         slot_id: int = 0,
         expected_shape: tuple[int, ...] | None = None,
     ) -> tuple[BufferHandle, int]:
-        """Stream one tensor from shard directly into a device BufferHandle without extra copies."""
+        """Stream one tensor from shard or `.pt` slice directly into a device BufferHandle."""
         self._ensure_indexed()
-        loc = self._text_locations.get(name)
-        if loc is None:
-            raise KeyError(f"Tensor {name!r} not found in {self._weights_dir}")
-        if loc.dtype_str != "BF16":
-            raise ValueError(f"Tensor {name!r} has dtype {loc.dtype_str!r}, expected 'BF16'")
-        if expected_shape is not None and loc.shape != expected_shape:
-            raise ValueError(f"Tensor {name!r} shape {loc.shape} != expected {expected_shape}")
-        tensor = _read_safetensors_tensor(loc)
+        if self._has_safetensors():
+            loc = self._text_locations.get(name)
+            if loc is None:
+                raise KeyError(f"Tensor {name!r} not found in {self._weights_dir}")
+            if loc.dtype_str != "BF16":
+                raise ValueError(f"Tensor {name!r} has dtype {loc.dtype_str!r}, expected 'BF16'")
+            if expected_shape is not None and loc.shape != expected_shape:
+                raise ValueError(f"Tensor {name!r} shape {loc.shape} != expected {expected_shape}")
+            tensor = _read_safetensors_tensor(loc)
+        else:
+            tensor = self.load_tensor(name)
+            if expected_shape is not None and tuple(tensor.shape) != expected_shape:
+                raise ValueError(
+                    f"Tensor {name!r} shape {tuple(tensor.shape)} != expected {expected_shape}"
+                )
         nbytes = int(tensor.numel() * tensor.element_size())
         handle = _alloc_bf16_weight(backend, tensor, slot_id=slot_id)
         del tensor
@@ -875,39 +1250,89 @@ class StreamingSafetensorsLoader:
     ) -> ResidentGdnLayerWeights | ResidentAttnLayerWeights:
         """Stream one decoder layer's BF16 weights directly into device BufferHandles."""
         layer_w = self.load_decoder_layer_weights(layer_idx)
-        norms = ResidentDecoderNormWeights(
-            input_layernorm=_alloc_bf16_weight(backend, layer_w.norms.input_layernorm, slot_id=slot_id),
-            post_attention_layernorm=_alloc_bf16_weight(
+        allocated: list[BufferHandle] = []
+        try:
+            in_h = _alloc_bf16_weight(backend, layer_w.norms.input_layernorm, slot_id=slot_id)
+            allocated.append(in_h)
+            post_h = _alloc_bf16_weight(
                 backend, layer_w.norms.post_attention_layernorm, slot_id=slot_id
-            ),
-        )
-        mlp = ResidentMlpWeights.from_host(backend, layer_w.mlp, self._cfg)
-        if isinstance(layer_w, GdnDecoderLayerWeights):
-            g = layer_w.linear_attn
-            res_gdn = ResidentGdnWeights(
-                in_proj_qkv=_alloc_bf16_weight(backend, g.in_proj_qkv, slot_id=slot_id),
-                in_proj_z=_alloc_bf16_weight(backend, g.in_proj_z, slot_id=slot_id),
-                in_proj_a=_alloc_bf16_weight(backend, g.in_proj_a, slot_id=slot_id),
-                in_proj_b=_alloc_bf16_weight(backend, g.in_proj_b, slot_id=slot_id),
-                conv1d_weight=_alloc_bf16_weight(backend, g.conv1d_weight, slot_id=slot_id),
-                a_log=_alloc_bf16_weight(backend, g.a_log, slot_id=slot_id),
-                dt_bias=_alloc_bf16_weight(backend, g.dt_bias, slot_id=slot_id),
-                norm_weight=_alloc_bf16_weight(backend, g.norm_weight, slot_id=slot_id),
-                out_proj=_alloc_bf16_weight(backend, g.out_proj, slot_id=slot_id),
+            )
+            allocated.append(post_h)
+            norms = ResidentDecoderNormWeights(
+                input_layernorm=in_h,
+                post_attention_layernorm=post_h,
+            )
+            gate_h = _alloc_bf16_weight(backend, layer_w.mlp.gate_proj, slot_id=slot_id)
+            allocated.append(gate_h)
+            up_h = _alloc_bf16_weight(backend, layer_w.mlp.up_proj, slot_id=slot_id)
+            allocated.append(up_h)
+            down_h = _alloc_bf16_weight(backend, layer_w.mlp.down_proj, slot_id=slot_id)
+            allocated.append(down_h)
+            mlp = ResidentMlpWeights(gate_proj=gate_h, up_proj=up_h, down_proj=down_h)
+            if isinstance(layer_w, GdnDecoderLayerWeights):
+                g = layer_w.linear_attn
+                qkv_h = _alloc_bf16_weight(backend, g.in_proj_qkv, slot_id=slot_id)
+                allocated.append(qkv_h)
+                z_h = _alloc_bf16_weight(backend, g.in_proj_z, slot_id=slot_id)
+                allocated.append(z_h)
+                a_h = _alloc_bf16_weight(backend, g.in_proj_a, slot_id=slot_id)
+                allocated.append(a_h)
+                b_h = _alloc_bf16_weight(backend, g.in_proj_b, slot_id=slot_id)
+                allocated.append(b_h)
+                conv_h = _alloc_bf16_weight(backend, g.conv1d_weight, slot_id=slot_id)
+                allocated.append(conv_h)
+                alog_h = _alloc_bf16_weight(backend, g.a_log, slot_id=slot_id)
+                allocated.append(alog_h)
+                dt_h = _alloc_bf16_weight(backend, g.dt_bias, slot_id=slot_id)
+                allocated.append(dt_h)
+                norm_h = _alloc_bf16_weight(backend, g.norm_weight, slot_id=slot_id)
+                allocated.append(norm_h)
+                out_h = _alloc_bf16_weight(backend, g.out_proj, slot_id=slot_id)
+                allocated.append(out_h)
+                res_gdn = ResidentGdnWeights(
+                    in_proj_qkv=qkv_h,
+                    in_proj_z=z_h,
+                    in_proj_a=a_h,
+                    in_proj_b=b_h,
+                    conv1d_weight=conv_h,
+                    a_log=alog_h,
+                    dt_bias=dt_h,
+                    norm_weight=norm_h,
+                    out_proj=out_h,
+                )
+                del layer_w
+                return ResidentGdnLayerWeights(norms=norms, linear_attn=res_gdn, mlp=mlp)
+            a = layer_w.self_attn
+            qp_h = _alloc_bf16_weight(backend, a.q_proj, slot_id=slot_id)
+            allocated.append(qp_h)
+            kp_h = _alloc_bf16_weight(backend, a.k_proj, slot_id=slot_id)
+            allocated.append(kp_h)
+            vp_h = _alloc_bf16_weight(backend, a.v_proj, slot_id=slot_id)
+            allocated.append(vp_h)
+            op_h = _alloc_bf16_weight(backend, a.o_proj, slot_id=slot_id)
+            allocated.append(op_h)
+            qn_h = _alloc_bf16_weight(backend, a.q_norm, slot_id=slot_id)
+            allocated.append(qn_h)
+            kn_h = _alloc_bf16_weight(backend, a.k_norm, slot_id=slot_id)
+            allocated.append(kn_h)
+            res_attn = AttnWeightHandles(
+                q_proj=qp_h,
+                k_proj=kp_h,
+                v_proj=vp_h,
+                o_proj=op_h,
+                q_norm=qn_h,
+                k_norm=kn_h,
             )
             del layer_w
-            return ResidentGdnLayerWeights(norms=norms, linear_attn=res_gdn, mlp=mlp)
-        a = layer_w.self_attn
-        res_attn = AttnWeightHandles(
-            q_proj=_alloc_bf16_weight(backend, a.q_proj, slot_id=slot_id),
-            k_proj=_alloc_bf16_weight(backend, a.k_proj, slot_id=slot_id),
-            v_proj=_alloc_bf16_weight(backend, a.v_proj, slot_id=slot_id),
-            o_proj=_alloc_bf16_weight(backend, a.o_proj, slot_id=slot_id),
-            q_norm=_alloc_bf16_weight(backend, a.q_norm, slot_id=slot_id),
-            k_norm=_alloc_bf16_weight(backend, a.k_norm, slot_id=slot_id),
-        )
-        del layer_w
-        return ResidentAttnLayerWeights(norms=norms, self_attn=res_attn, mlp=mlp)
+            return ResidentAttnLayerWeights(norms=norms, self_attn=res_attn, mlp=mlp)
+        except Exception:
+            for handle in allocated:
+                if handle.is_valid:
+                    try:
+                        backend.free_buffer(handle)
+                    except Exception:
+                        pass
+            raise
 
     def stream_model_to_device(
         self,
@@ -987,8 +1412,84 @@ class StreamingSafetensorsLoader:
                         pass
             raise
 
+    def load_model_to_device(
+        self,
+        backend: PyPTOBackend,
+        *,
+        slot_id: int = 0,
+        validate_full_inventory: bool = True,
+    ) -> ResidentModelWeights:
+        """Alias for `stream_model_to_device` supporting safetensors and `.pt` layouts."""
+        return self.stream_model_to_device(
+            backend,
+            slot_id=slot_id,
+            validate_full_inventory=validate_full_inventory,
+        )
+
+    def load_cpu_model_weights(self) -> Qwen38ModelWeights:
+        """Load full validated CPU `Qwen38ModelWeights` from safetensors or `.pt` slices."""
+        self.validate_full_text_inventory()
+        embed = self.load_tensor("model.language_model.embed_tokens.weight")
+        final_norm = self.load_tensor("model.language_model.norm.weight")
+        lm_head = (
+            embed
+            if self._cfg.tie_word_embeddings
+            else self.load_tensor("lm_head.weight")
+        )
+        layers = tuple(
+            self.load_decoder_layer_weights(idx)
+            for idx in range(self._cfg.num_hidden_layers)
+        )
+        return Qwen38ModelWeights(
+            embed_tokens=embed,
+            layers=layers,
+            norm=final_norm,
+            lm_head=lm_head,
+        )
+
 
 StreamingCheckpointLoader = StreamingSafetensorsLoader
+
+
+def load_model_to_device(
+    weights_dir: str | Path,
+    backend: PyPTOBackend,
+    cfg: Qwen38FullConfig = QWEN3_8_27B_FULL_CONFIG,
+    *,
+    slot_id: int = 0,
+    expected_revision: str | None = QWEN3_8_27B_BF16_REVISION,
+    verify_sha256: bool = True,
+    validate_full_inventory: bool = True,
+) -> ResidentModelWeights:
+    """Validate and stream all text model weights into resident device HBM with zero leaks on error."""
+    loader = StreamingSafetensorsLoader(
+        weights_dir,
+        cfg,
+        expected_revision=expected_revision,
+        verify_cached_sha256=verify_sha256,
+    )
+    return loader.stream_model_to_device(
+        backend,
+        slot_id=slot_id,
+        validate_full_inventory=validate_full_inventory,
+    )
+
+
+def load_model_weights_from_dir(
+    weights_dir: str | Path,
+    cfg: Qwen38FullConfig = QWEN3_8_27B_FULL_CONFIG,
+    *,
+    expected_revision: str | None = QWEN3_8_27B_BF16_REVISION,
+    verify_sha256: bool = True,
+) -> Qwen38ModelWeights:
+    """Load validated full `Qwen38ModelWeights` on CPU from safetensors shards or `.pt` slices."""
+    loader = StreamingSafetensorsLoader(
+        weights_dir,
+        cfg,
+        expected_revision=expected_revision,
+        verify_cached_sha256=verify_sha256,
+    )
+    return loader.load_cpu_model_weights()
 
 
 def load_p2_layer_slice_weights(
@@ -1023,6 +1524,9 @@ __all__ = [
     "StreamingCheckpointLoader",
     "StreamingSafetensorsLoader",
     "free_resident_layer_weights",
+    "free_resident_model_weights",
     "load_cached_layer0_gdn_weights",
+    "load_model_to_device",
+    "load_model_weights_from_dir",
     "load_p2_layer_slice_weights",
 ]

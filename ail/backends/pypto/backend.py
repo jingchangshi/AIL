@@ -236,6 +236,7 @@ class PyPTOBackend:
         self._d2h_count = 0
         self._h2d_bytes = 0
         self._d2h_bytes = 0
+        self._run_count = 0
         self._last_aicpu_dlopen_count = 0
         self._last_host_dlopen_count = 0
 
@@ -980,6 +981,7 @@ class PyPTOBackend:
         self._h2d_bytes += run_h2d_bytes
         self._d2h_count += run_d2h_count
         self._d2h_bytes += run_d2h_bytes
+        self._run_count += 1
         self._refresh_dlopen_counts()
 
         wire_ids: list[int] = []
@@ -1013,6 +1015,19 @@ class PyPTOBackend:
             metadata=metadata,
             profile=None,
         )
+
+    @property
+    def run_count(self) -> int:
+        """Total number of executed kernel launches on this backend."""
+        return self._run_count
+
+    def buffer_bytes_by_role(self) -> dict[str, int]:
+        """Return live device buffer byte totals grouped by BufferSpec role."""
+        totals: dict[str, int] = {}
+        for rec in self._live_buffers.values():
+            if rec.valid:
+                totals[rec.role] = totals.get(rec.role, 0) + int(rec.nbytes)
+        return totals
 
     def stats(self) -> BackendStats:
         self._refresh_dlopen_counts()

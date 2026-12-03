@@ -1,0 +1,1390 @@
+"""Single-request 64-layer Qwen3.8-27B BF16 resident runner on Ascend950 (PyPTO A5)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+
+import torch
+
+from ail.backends.pypto.backend import PyPTOBackend, _resolve_runtime_name
+from ail.backends.pypto.checkpoint import (
+    ResidentAttnLayerWeights,
+    ResidentGdnLayerWeights,
+    ResidentModelWeights,
+    StreamingCheckpointLoader,
+    free_resident_model_weights,
+)
+from ail.backends.pypto.decoder_layer import (
+    DEFAULT_DECODER_CHUNK_TOKENS,
+    HybridDeviceState,
+    PyPTODecoderLayerRunner,
+    alloc_decoder_layer_weights,
+)
+from ail.backends.pypto.p2_contracts import (
+    MAX_REGISTERED_CALLABLE_IDS,
+    SharedActivationWorkspaceSpec,
+)
+from ail.backends.pypto.token_io import PyPTOTokenIO, deterministic_argmax
+from ail.contracts.backend import (
+    BufferHandle,
+    BufferSpec,
+    CompiledProgramHandle,
+    ExecutionResult,
+)
+from ail.contracts.errors import BackendError, CompilationError, DevicePoisonedError
+from ail.models.qwen3_8_gdn.full_config import QWEN3_8_27B_FULL_CONFIG, Qwen38FullConfig
+from ail.models.qwen3_8_gdn.full_state import DEFAULT_P2_MAX_SEQ, MIN_P2_MAX_SEQ
+from ail.models.qwen3_8_gdn.full_weights import (
+    Qwen38ModelWeights,
+    expected_group_tensor_specs,
+)
+from ail.models.qwen3_8_gdn.weights import QWEN3_8_27B_BF16_REVISION
+
+DEFAULT_HBM_SAFETY_MARGIN_BYTES = 4 * (1024 ** 3)  # 4 GiB reserve for runtime/kernels/temps.
+_MIB = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class LiveHbmInfo:
+    """Live device HBM and occupancy snapshot from `npu-smi info`."""
+
+    physical_device_id: int
+    device_model: str
+    health: str
+    total_bytes: int
+    used_bytes: int
+    free_bytes: int
+    occupancy: str
+    process_count: int
+    process_memory_bytes: int
+
+
+def resolve_physical_device_id(logical_device_id: int) -> int:
+    """Map logical `device_id` through `ASCEND_RT_VISIBLE_DEVICES` when set."""
+    raw = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip()
+    if not raw:
+        return logical_device_id
+    tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if 0 <= logical_device_id < len(tokens) and tokens[logical_device_id].isdigit():
+        return int(tokens[logical_device_id])
+    return logical_device_id
+
+
+def parse_npu_smi_hbm_info(smi_output: str, physical_device_id: int) -> LiveHbmInfo:
+    """Parse live HBM capacity, usage, health, and process occupancy for `physical_device_id`."""
+    lines = smi_output.splitlines()
+    row_head_re = re.compile(
+        r"^\|\s*(\d+)\s*(?:\|\s*)?(Ascend\S+)\s*\|\s*([A-Za-z0-9_-]+)\s*\|"
+    )
+    row_mem_re = re.compile(
+        r"(\d+)\s*/\s*(\d+)\s+(\d+)\s*/\s*(\d+)\s*\|$"
+    )
+    proc_re = re.compile(
+        r"^\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*([^|]+?)\s*\|\s*(\d+)\s*\|$"
+    )
+
+    found_model: str | None = None
+    found_health: str | None = None
+    hbm_used_mb: int | None = None
+    hbm_total_mb: int | None = None
+
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        m_head = row_head_re.match(stripped)
+        if m_head and int(m_head.group(1)) == physical_device_id:
+            found_model = m_head.group(2).strip()
+            found_health = m_head.group(3).strip()
+            if idx + 1 < len(lines):
+                next_line = lines[idx + 1].strip()
+                m_mem = row_mem_re.search(next_line)
+                if m_mem:
+                    hbm_used_mb = int(m_mem.group(3))
+                    hbm_total_mb = int(m_mem.group(4))
+            break
+
+    if found_model is None or found_health is None or hbm_used_mb is None or hbm_total_mb is None:
+        raise BackendError(
+            f"Unable to parse live HBM usage for physical NPU {physical_device_id} from npu-smi info"
+        )
+
+    proc_count = 0
+    proc_mem_mb = 0
+    for line in lines:
+        m_proc = proc_re.match(line.strip())
+        if m_proc and int(m_proc.group(1)) == physical_device_id:
+            proc_count += 1
+            proc_mem_mb += int(m_proc.group(4))
+
+    total_bytes = hbm_total_mb * _MIB
+    used_bytes = hbm_used_mb * _MIB
+    free_bytes = max(0, total_bytes - used_bytes)
+    occupancy = "free" if proc_count == 0 else f"shared({proc_count})"
+    return LiveHbmInfo(
+        physical_device_id=physical_device_id,
+        device_model=found_model,
+        health=found_health,
+        total_bytes=total_bytes,
+        used_bytes=used_bytes,
+        free_bytes=free_bytes,
+        occupancy=occupancy,
+        process_count=proc_count,
+        process_memory_bytes=proc_mem_mb * _MIB,
+    )
+
+
+def query_live_npu_hbm_info(physical_device_id: int) -> LiveHbmInfo:
+    """Query `npu-smi info` (with full physical visibility) for live free HBM."""
+    clean_env = dict(os.environ)
+    clean_env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
+    try:
+        proc = subprocess.run(
+            ["npu-smi", "info"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=clean_env,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BackendError(
+            f"Pre-flight live HBM check failed invoking npu-smi for NPU {physical_device_id}: {exc}"
+        ) from exc
+    if proc.returncode != 0:
+        detail = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        raise BackendError(
+            f"Pre-flight live HBM check failed (npu-smi exit={proc.returncode}): {detail}"
+        )
+    return parse_npu_smi_hbm_info(proc.stdout or "", physical_device_id)
+
+
+def _coerce_token_id_list(
+    token_ids: Sequence[int] | torch.Tensor,
+    vocab_size: int,
+) -> list[int]:
+    if isinstance(token_ids, torch.Tensor):
+        if token_ids.ndim != 1 or token_ids.numel() <= 0:
+            raise ValueError(
+                f"token_ids must be non-empty 1D tensor, got shape {tuple(token_ids.shape)}"
+            )
+        if token_ids.dtype not in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64):
+            raise ValueError(f"token_ids must have integer dtype, got {token_ids.dtype}")
+        raw_list = [int(v) for v in token_ids.detach().cpu().tolist()]
+    elif isinstance(token_ids, Sequence) and not isinstance(token_ids, (str, bytes)):
+        if not token_ids:
+            raise ValueError("token_ids must be non-empty")
+        raw_list = []
+        for item in token_ids:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise ValueError(f"token_ids must contain plain ints, got {type(item).__name__}")
+            raw_list.append(item)
+    else:
+        raise TypeError(f"token_ids must be Sequence[int] or Tensor, got {type(token_ids).__name__}")
+
+    for pos, tid in enumerate(raw_list):
+        if tid < 0 or tid >= vocab_size:
+            raise ValueError(
+                f"token_ids[{pos}]={tid} out of vocabulary range [0, {vocab_size})"
+            )
+    return raw_list
+
+
+def _coerce_single_token_id(token_id: int | torch.Tensor, vocab_size: int) -> int:
+    if isinstance(token_id, torch.Tensor):
+        if token_id.ndim == 0:
+            tid = int(token_id.item())
+        elif token_id.ndim == 1 and token_id.numel() == 1:
+            tid = int(token_id[0].item())
+        else:
+            raise ValueError(
+                f"decode_step token_id tensor must be scalar or [1], got {tuple(token_id.shape)}"
+            )
+        if token_id.dtype not in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64):
+            raise ValueError(f"token_id must have integer dtype, got {token_id.dtype}")
+    elif isinstance(token_id, bool) or not isinstance(token_id, int):
+        raise TypeError(f"decode_step token_id must be int or Tensor, got {type(token_id).__name__}")
+    else:
+        tid = token_id
+
+    if tid < 0 or tid >= vocab_size:
+        raise ValueError(f"token_id={tid} out of vocabulary range [0, {vocab_size})")
+    return tid
+
+
+def _alloc_model_weights_from_host(
+    backend: PyPTOBackend,
+    weights: Qwen38ModelWeights,
+    cfg: Qwen38FullConfig,
+    *,
+    slot_id: int = 0,
+) -> ResidentModelWeights:
+    t0 = time.perf_counter()
+    if len(weights.layers) != cfg.num_hidden_layers:
+        raise ValueError(
+            f"weights.layers length ({len(weights.layers)}) != num_hidden_layers ({cfg.num_hidden_layers})"
+        )
+    allocated: list[BufferHandle] = []
+    total_bytes = 0
+    tensor_count = 0
+    try:
+        embed_t = weights.embed_tokens.detach().cpu().contiguous()
+        embed_h = backend.alloc_buffer(
+            BufferSpec((cfg.vocab_size, cfg.hidden_size), "bf16", "weight"),
+            slot_id=slot_id,
+            init_data=embed_t,
+        )
+        allocated.append(embed_h)
+        total_bytes += int(embed_t.numel() * embed_t.element_size())
+        tensor_count += 1
+
+        layers: list[ResidentGdnLayerWeights | ResidentAttnLayerWeights] = []
+        for idx, lw in enumerate(weights.layers):
+            res_lw = alloc_decoder_layer_weights(backend, lw, cfg, slot_id=slot_id)
+            allocated.extend(res_lw.all_handles())
+            for spec in expected_group_tensor_specs(cfg, "full_layer", layer=idx):
+                total_bytes += spec.expected_bytes
+                tensor_count += 1
+            layers.append(res_lw)
+
+        norm_t = weights.norm.detach().cpu().contiguous()
+        norm_h = backend.alloc_buffer(
+            BufferSpec((cfg.hidden_size,), "bf16", "weight"),
+            slot_id=slot_id,
+            init_data=norm_t,
+        )
+        allocated.append(norm_h)
+        total_bytes += int(norm_t.numel() * norm_t.element_size())
+        tensor_count += 1
+
+        if cfg.tie_word_embeddings:
+            lm_head_h = embed_h
+        else:
+            lm_t = weights.lm_head.detach().cpu().contiguous()
+            lm_head_h = backend.alloc_buffer(
+                BufferSpec((cfg.vocab_size, cfg.hidden_size), "bf16", "weight"),
+                slot_id=slot_id,
+                init_data=lm_t,
+            )
+            allocated.append(lm_head_h)
+            total_bytes += int(lm_t.numel() * lm_t.element_size())
+            tensor_count += 1
+
+        return ResidentModelWeights(
+            embed_tokens=embed_h,
+            layers=tuple(layers),
+            final_norm=norm_h,
+            lm_head=lm_head_h,
+            total_bytes=total_bytes,
+            tensor_count=tensor_count,
+            load_seconds=time.perf_counter() - t0,
+        )
+    except Exception:
+        for handle in allocated:
+            if handle.is_valid:
+                try:
+                    backend.free_buffer(handle)
+                except Exception:
+                    pass
+        raise
+
+
+@dataclass
+class _DecodeBreakdownAccumulator:
+    steps: int = 0
+    total_step_ms: float = 0.0
+    last_step_ms: float = 0.0
+    min_step_ms: float = float("inf")
+    max_step_ms: float = 0.0
+    gdn_ms: float = 0.0
+    full_attn_ms: float = 0.0
+    ffn_ms: float = 0.0
+    norm_residual_ms: float = 0.0
+    lm_head_embed_argmax_ms: float = 0.0
+
+    def record_step(
+        self,
+        *,
+        step_ms: float,
+        gdn_ms: float,
+        full_attn_ms: float,
+        ffn_ms: float,
+        norm_residual_ms: float,
+        lm_head_embed_argmax_ms: float,
+    ) -> None:
+        self.steps += 1
+        self.total_step_ms += step_ms
+        self.last_step_ms = step_ms
+        self.min_step_ms = min(self.min_step_ms, step_ms)
+        self.max_step_ms = max(self.max_step_ms, step_ms)
+        self.gdn_ms += gdn_ms
+        self.full_attn_ms += full_attn_ms
+        self.ffn_ms += ffn_ms
+        self.norm_residual_ms += norm_residual_ms
+        self.lm_head_embed_argmax_ms += lm_head_embed_argmax_ms
+
+
+class PyPTOQwen38Runner:
+    """Device-resident 64-layer single-request runner for Qwen3.8-27B BF16 on Ascend950 PR."""
+
+    def __init__(
+        self,
+        backend: PyPTOBackend,
+        config: Qwen38FullConfig = QWEN3_8_27B_FULL_CONFIG,
+        *,
+        max_seq: int = DEFAULT_P2_MAX_SEQ,
+        prefill_chunk_tokens: int = DEFAULT_DECODER_CHUNK_TOKENS,
+        runtime: str = "tensormap_and_ringbuffer",
+        gdn_core_out_dtype: str = "bf16",
+        lm_head_out_dtype: str = "bf16",
+        hbm_safety_margin_bytes: int | None = None,
+        verify_live_hbm: bool | None = None,
+        hbm_query_fn: Callable[[int], LiveHbmInfo] | None = None,
+        owns_backend: bool = False,
+    ) -> None:
+        if not isinstance(backend, PyPTOBackend):
+            raise TypeError(f"Expected PyPTOBackend, got {type(backend).__name__}")
+        if not isinstance(config, Qwen38FullConfig):
+            raise TypeError(f"Expected Qwen38FullConfig, got {type(config).__name__}")
+        if isinstance(max_seq, bool) or not isinstance(max_seq, int) or max_seq < MIN_P2_MAX_SEQ:
+            raise ValueError(
+                f"max_seq must be an int >= {MIN_P2_MAX_SEQ}, got {max_seq!r}"
+            )
+        if max_seq > config.max_position_embeddings:
+            raise ValueError(
+                f"max_seq ({max_seq}) exceeds max_position_embeddings ({config.max_position_embeddings})"
+            )
+        req_rt = _resolve_runtime_name(runtime)
+        if req_rt != "tensormap_and_ringbuffer":
+            raise CompilationError(
+                f"PyPTOQwen38Runner requires runtime='tensormap_and_ringbuffer', got {runtime!r}"
+            )
+        if bool(backend.stats().get("poisoned", False)):
+            raise DevicePoisonedError("Cannot initialize PyPTOQwen38Runner on poisoned backend")
+
+        self._backend = backend
+        self._config = config
+        self._max_seq = max_seq
+        self._chunk_tokens = prefill_chunk_tokens
+        self._runtime = req_rt
+        self._owns_backend = bool(owns_backend)
+        self._closed = False
+
+        default_margin = (
+            DEFAULT_HBM_SAFETY_MARGIN_BYTES
+            if config.hidden_size >= 4096
+            else 16 * _MIB
+        )
+        self._hbm_safety_margin_bytes = (
+            default_margin if hbm_safety_margin_bytes is None else int(hbm_safety_margin_bytes)
+        )
+        if self._hbm_safety_margin_bytes < 0:
+            raise ValueError("hbm_safety_margin_bytes must be >= 0")
+        self._verify_live_hbm = verify_live_hbm
+        self._hbm_query_fn = hbm_query_fn
+
+        self._decoder_runner = PyPTODecoderLayerRunner(
+            backend,
+            config,
+            prefill_chunk_tokens=prefill_chunk_tokens,
+            max_seq=max_seq,
+            runtime=req_rt,
+            gdn_core_out_dtype=gdn_core_out_dtype,
+            owns_backend=False,
+        )
+        self._token_io = PyPTOTokenIO(
+            backend,
+            config,
+            runtime=req_rt,
+            out_dtype=lm_head_out_dtype,
+            owns_backend=False,
+        )
+
+        self._weights: ResidentModelWeights | None = None
+        self._owns_weights = False
+        self._default_state: HybridDeviceState | None = None
+        self._token_ids_ws: dict[int, BufferHandle] = {}
+        self._prepared = False
+
+        # Telemetry & profiling state
+        self._initial_run_count = backend.run_count
+        self._compile_and_register_time_ms = 0.0
+        self._weight_load_time_ms = 0.0
+        self._hbm_before_load: LiveHbmInfo | None = None
+        self._hbm_after_load: LiveHbmInfo | None = None
+        self._peak_hbm_bytes = 0
+        self._device_occupancy = "unknown"
+
+        self._last_prefill_ms = 0.0
+        self._last_prefill_tokens = 0
+        self._last_prefill_h2d_bytes = 0
+        self._last_prefill_d2h_bytes = 0
+        self._last_prefill_host_launches = 0
+
+        self._last_decode_h2d_bytes = 0
+        self._last_decode_d2h_bytes = 0
+        self._last_decode_host_launches = 0
+        self._inter_layer_h2d_bytes = 0
+        self._inter_layer_d2h_bytes = 0
+        self._decode_acc = _DecodeBreakdownAccumulator()
+
+        self._last_execution_result: ExecutionResult | None = None
+        self._last_layer_outputs: dict[int, torch.Tensor] | None = None
+
+    @property
+    def backend(self) -> PyPTOBackend:
+        return self._backend
+
+    @property
+    def config(self) -> Qwen38FullConfig:
+        return self._config
+
+    @property
+    def max_seq(self) -> int:
+        return self._max_seq
+
+    @property
+    def weights(self) -> ResidentModelWeights | None:
+        return self._weights
+
+    @property
+    def default_state(self) -> HybridDeviceState | None:
+        return self._default_state
+
+    @property
+    def last_execution_result(self) -> ExecutionResult | None:
+        return self._last_execution_result
+
+    @property
+    def last_layer_outputs(self) -> dict[int, torch.Tensor] | None:
+        return self._last_layer_outputs
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise BackendError("PyPTOQwen38Runner is closed")
+        if bool(self._backend.stats().get("poisoned", False)):
+            reason = self._backend.stats().get("poison_reason") or "device failure"
+            raise DevicePoisonedError(f"Underlying PyPTOBackend is poisoned: {reason}")
+
+    def _is_real_npu_backend(self) -> bool:
+        target = getattr(self._backend, "_target", None)
+        mode = getattr(target, "execution_mode", "onboard")
+        worker = getattr(self._backend, "_worker", None)
+        return mode == "onboard" and type(worker).__name__ == "ChipWorker"
+
+    def _should_verify_live_hbm(self) -> bool:
+        if self._hbm_query_fn is not None:
+            return True
+        if self._verify_live_hbm is not None:
+            return bool(self._verify_live_hbm)
+        return self._is_real_npu_backend()
+
+    def _query_live_hbm(self) -> LiveHbmInfo | None:
+        if not self._should_verify_live_hbm():
+            self._device_occupancy = "cpu_mock"
+            return None
+        target = getattr(self._backend, "_target", None)
+        logical_id = int(getattr(target, "device_id", 0))
+        physical_id = resolve_physical_device_id(logical_id)
+        if self._hbm_query_fn is not None:
+            info = self._hbm_query_fn(physical_id)
+        else:
+            info = query_live_npu_hbm_info(physical_id)
+        self._device_occupancy = info.occupancy
+        self._peak_hbm_bytes = max(self._peak_hbm_bytes, info.used_bytes)
+        return info
+
+    def _theoretical_state_breakdown_bytes(self, max_seq: int | None = None) -> tuple[int, int, int]:
+        ms = self._max_seq if max_seq is None else max_seq
+        cfg = self._config
+        n_gdn = cfg.num_linear_layers
+        n_attn = cfg.num_full_attention_layers
+        conv_b = n_gdn * cfg.gdn_config.conv_state_rows * cfg.gdn_config.qkv_width * 4
+        rec_b = (
+            n_gdn
+            * cfg.gdn_config.linear_num_value_heads
+            * cfg.gdn_config.linear_key_head_dim
+            * cfg.gdn_config.linear_value_head_dim
+            * 4
+        )
+        kv_b = n_attn * 2 * ms * cfg.num_key_value_heads * cfg.head_dim * 2
+        return conv_b, rec_b, kv_b
+
+    def _theoretical_weights_bytes(self) -> int:
+        return sum(s.expected_bytes for s in expected_group_tensor_specs(self._config, "text_only"))
+
+    def _ensure_token_ids_buf(self, tokens: int) -> BufferHandle:
+        buf = self._token_ids_ws.get(tokens)
+        if buf is not None and buf.is_valid:
+            return buf
+        buf = self._backend.alloc_buffer(BufferSpec((tokens,), "int32", "io", zero_init=True))
+        self._token_ids_ws[tokens] = buf
+        return buf
+
+    def registered_programs(self) -> dict[str, CompiledProgramHandle]:
+        """Return deduplicated registered CompiledProgramHandles across all sub-runners."""
+        out: dict[str, CompiledProgramHandle] = {}
+        out.update(self._decoder_runner.registered_programs())
+        out.update(self._token_io.registered_program_handles())
+        return {k: v for k, v in out.items() if v.is_registered}
+
+    def registered_callable_count(self) -> int:
+        return len(self.registered_programs())
+
+    def alloc_state(self, *, max_seq: int | None = None) -> HybridDeviceState:
+        """Allocate a resident device state for one request (48 GDN + 16 KV)."""
+        self._require_open()
+        ms = self._max_seq if max_seq is None else max_seq
+        if isinstance(ms, bool) or not isinstance(ms, int) or ms < MIN_P2_MAX_SEQ:
+            raise ValueError(f"max_seq must be an int >= {MIN_P2_MAX_SEQ}, got {ms!r}")
+        if ms > self._config.max_position_embeddings:
+            raise ValueError(
+                f"max_seq ({ms}) exceeds max_position_embeddings ({self._config.max_position_embeddings})"
+            )
+        return self._decoder_runner.alloc_model_state(self._config.layer_types, max_seq=ms)
+
+    def free_state(self, state: HybridDeviceState) -> None:
+        """Release all device buffers owned by `state`."""
+        self._decoder_runner.free_model_state(state)
+
+    def _ensure_default_state(self) -> HybridDeviceState:
+        if self._default_state is None:
+            self._default_state = self.alloc_state(max_seq=self._max_seq)
+        return self._default_state
+
+    def _resolve_state(self, state: HybridDeviceState | None) -> HybridDeviceState:
+        target = self._ensure_default_state() if state is None else state
+        if target.config != self._config:
+            raise ValueError("HybridDeviceState config does not match runner config")
+        if target.layer_types != self._config.layer_types:
+            raise ValueError("HybridDeviceState layer_types do not match runner config")
+        return target
+
+    def prepare(
+        self,
+        *,
+        prefill: bool = True,
+        decode: bool = True,
+        include_batched_lm_head: bool = False,
+    ) -> None:
+        """Compile & register all shared callables (`<= 31` core) and allocate resident state."""
+        self._require_open()
+        t0 = time.perf_counter()
+        self._decoder_runner.prepare(prefill=prefill, decode=decode, max_seq=self._max_seq)
+        self._token_io.prepare(include_batched_lm_head=include_batched_lm_head)
+        if decode:
+            self._ensure_token_ids_buf(1)
+        if prefill:
+            self._ensure_token_ids_buf(self._chunk_tokens)
+        self._ensure_default_state()
+        self._compile_and_register_time_ms += (time.perf_counter() - t0) * 1000.0
+        self._prepared = True
+        cid_count = self.registered_callable_count()
+        if cid_count >= MAX_REGISTERED_CALLABLE_IDS:
+            raise CompilationError(
+                f"Registered callable count {cid_count} violates MAX_REGISTERED_CALLABLE_IDS={MAX_REGISTERED_CALLABLE_IDS}"
+            )
+
+    def check_hbm_preflight(self) -> LiveHbmInfo | None:
+        """Verify live free HBM on target NPU suffices for resident weights + states + margin."""
+        info = self._query_live_hbm()
+        if info is None:
+            return None
+        if info.health.upper() != "OK":
+            raise BackendError(
+                f"Target NPU {info.physical_device_id} ({info.device_model}) health is {info.health!r} (expected 'OK')"
+            )
+        weights_bytes = self._theoretical_weights_bytes()
+        conv_b, rec_b, kv_b = self._theoretical_state_breakdown_bytes()
+        ws_bytes = SharedActivationWorkspaceSpec.from_config(
+            self._config, max_tokens=self._chunk_tokens
+        ).total_bytes()
+        pending_state = 0 if self._default_state is not None else (conv_b + rec_b + kv_b)
+        pending_ws = 0 if self._prepared else ws_bytes
+        required_bytes = weights_bytes + pending_state + pending_ws
+        needed_total = required_bytes + self._hbm_safety_margin_bytes
+        if info.free_bytes < needed_total:
+            raise BackendError(
+                f"Insufficient live HBM on NPU {info.physical_device_id} ({info.device_model}): "
+                f"free={info.free_bytes / (1024**3):.2f} GiB < "
+                f"required_resident={required_bytes / (1024**3):.2f} GiB + "
+                f"safety_margin={self._hbm_safety_margin_bytes / (1024**3):.2f} GiB "
+                f"(= {needed_total / (1024**3):.2f} GiB)"
+            )
+        return info
+
+    def load_weights(
+        self,
+        weights_or_dir: str | Path | ResidentModelWeights | Qwen38ModelWeights,
+        *,
+        expected_revision: str | None = QWEN3_8_27B_BF16_REVISION,
+        verify_sha256: bool = True,
+        validate_full_inventory: bool = True,
+    ) -> ResidentModelWeights:
+        """Validate and load all 64-layer text weights into resident HBM (with HBM preflight)."""
+        self._require_open()
+        if isinstance(weights_or_dir, ResidentModelWeights):
+            if len(weights_or_dir.layers) != self._config.num_hidden_layers:
+                raise ValueError(
+                    f"ResidentModelWeights has {len(weights_or_dir.layers)} layers, "
+                    f"expected {self._config.num_hidden_layers}"
+                )
+            if self._owns_weights and self._weights is not None:
+                free_resident_model_weights(self._backend, self._weights)
+            self._weights = weights_or_dir
+            self._owns_weights = False
+            self._weight_load_time_ms = float(weights_or_dir.load_seconds) * 1000.0
+            return weights_or_dir
+
+        if self._owns_weights and self._weights is not None:
+            free_resident_model_weights(self._backend, self._weights)
+            self._weights = None
+            self._owns_weights = False
+
+        hbm_before = self.check_hbm_preflight()
+        self._hbm_before_load = hbm_before
+
+        t0 = time.perf_counter()
+        if isinstance(weights_or_dir, Qwen38ModelWeights):
+            res_weights = _alloc_model_weights_from_host(
+                self._backend, weights_or_dir, self._config
+            )
+        elif isinstance(weights_or_dir, (str, Path)):
+            wdir = Path(weights_or_dir)
+            if not wdir.is_dir():
+                raise FileNotFoundError(f"Weights directory not found: {wdir}")
+            loader = StreamingCheckpointLoader(
+                wdir,
+                self._config,
+                expected_revision=expected_revision,
+                verify_cached_sha256=verify_sha256,
+            )
+            res_weights = loader.stream_model_to_device(
+                self._backend,
+                validate_full_inventory=validate_full_inventory,
+            )
+        else:
+            raise TypeError(
+                "weights_or_dir must be Path/str, Qwen38ModelWeights, or ResidentModelWeights, "
+                f"got {type(weights_or_dir).__name__}"
+            )
+
+        self._weight_load_time_ms = (time.perf_counter() - t0) * 1000.0
+        self._weights = res_weights
+        self._owns_weights = True
+        self._hbm_after_load = self._query_live_hbm()
+        return res_weights
+
+    def _require_weights(self) -> ResidentModelWeights:
+        if self._weights is None:
+            raise BackendError("Model weights not loaded; call load_weights() before inference")
+        return self._weights
+
+    def _validate_and_check_state_capacity(
+        self,
+        state: HybridDeviceState,
+        add_tokens: int,
+    ) -> None:
+        if not state.is_valid:
+            raise RuntimeError(
+                f"Request state is invalidated ({state.invalid_reason or 'error'}); "
+                "call reset() before reuse"
+            )
+        weights = self._require_weights()
+        if len(weights.layers) != len(state.layer_types):
+            state.is_valid = False
+            state.invalid_reason = (
+                f"layer count mismatch: {len(weights.layers)} != {len(state.layer_types)}"
+            )
+            raise RuntimeError(state.invalid_reason)
+        for handle in state.all_handles():
+            if not handle.is_valid:
+                state.is_valid = False
+                state.invalid_reason = f"state BufferHandle {handle.handle_id!r} invalidated"
+                raise RuntimeError(state.invalid_reason)
+        if state.seq_pos + add_tokens > state.max_seq:
+            state.is_valid = False
+            state.invalid_reason = (
+                f"capacity overflow: seq_pos={state.seq_pos} + add={add_tokens} > max_seq={state.max_seq}"
+            )
+            raise ValueError(state.invalid_reason)
+
+    def _run_chunk_device(
+        self,
+        chunk_ids: torch.Tensor,
+        weights: ResidentModelWeights,
+        state: HybridDeviceState,
+        *,
+        compute_logits: bool,
+        all_logits_in_chunk: bool,
+        capture_layer_outputs: bool,
+    ) -> tuple[
+        torch.Tensor | None,
+        dict[int, torch.Tensor] | None,
+        dict[str, float],
+        int,
+        int,
+        int,
+        int,
+    ]:
+        chunk_t = int(chunk_ids.shape[0])
+        if chunk_t not in (1, self._chunk_tokens):
+            raise ValueError(f"Internal chunk size must be 1 or {self._chunk_tokens}, got {chunk_t}")
+
+        cfg = self._config
+        mlp_norm = self._decoder_runner.mlp_norm_runner
+        gdn_exec = self._decoder_runner.gdn_executor
+        attn = self._decoder_runner.attn_runner
+        ws = self._decoder_runner._ensure_activation_buffers(chunk_t)
+        ids_buf = self._ensure_token_ids_buf(chunk_t)
+
+        t_gdn = 0.0
+        t_attn = 0.0
+        t_ffn = 0.0
+        t_norm_res = 0.0
+        t_lm_emb = 0.0
+        inter_h2d = 0
+        inter_d2h = 0
+
+        pre_stats = self._backend.stats()
+        pre_runs = self._backend.run_count
+
+        # 1. Embed token chunk directly into ws.hidden on device.
+        t_stage = time.perf_counter()
+        ids_i32 = chunk_ids.to(dtype=torch.int32).contiguous()
+        self._backend.copy_h2d(ids_buf, ids_i32)
+        self._token_io.embed_tokens(
+            ids_buf,
+            weights.embed_tokens,
+            out=ws.hidden,
+            return_device_buffer=True,
+        )
+        t_lm_emb += (time.perf_counter() - t_stage) * 1000.0
+
+        # 2. All 64 Decoder Layers strictly resident on device (`inter_layer h2d/d2h == 0`).
+        cur_buf = ws.hidden
+        cur_pos = state.seq_pos
+        captured: dict[int, torch.Tensor] | None = {} if capture_layer_outputs else None
+
+        for idx, (ltype, lw) in enumerate(zip(state.layer_types, weights.layers)):
+            t_s = time.perf_counter()
+            _, r_n1 = mlp_norm.rmsnorm_zero_centered(
+                cur_buf,
+                lw.norms.input_layernorm,
+                out=ws.normed,
+                valid_t=chunk_t,
+                zero_centered=cfg.zero_centered_rmsnorm,
+                return_device_buffer=True,
+            )
+            t_norm_res += (time.perf_counter() - t_s) * 1000.0
+            inter_h2d += int(r_n1.copy_bytes_h2d)
+            inter_d2h += int(r_n1.copy_bytes_d2h)
+
+            t_s = time.perf_counter()
+            if ltype == "linear_attention":
+                if not isinstance(lw, ResidentGdnLayerWeights):
+                    raise TypeError(f"Layer {idx} expects ResidentGdnLayerWeights, got {type(lw).__name__}")
+                if chunk_t == 1:
+                    _, r_mix = gdn_exec.forward_decode_step(
+                        ws.normed,
+                        lw.linear_attn,
+                        conv_state=state.gdn_conv_states[idx],
+                        recurrent_state=state.gdn_recurrent_states[idx],
+                        out_buf=ws.mixer_out,
+                        return_device_buffer=True,
+                    )
+                else:
+                    _, r_mix = gdn_exec.forward_prefill_chunk(
+                        ws.normed,
+                        lw.linear_attn,
+                        conv_state=state.gdn_conv_states[idx],
+                        recurrent_state=state.gdn_recurrent_states[idx],
+                        out_buf=ws.mixer_out,
+                        return_device_buffer=True,
+                    )
+                t_gdn += (time.perf_counter() - t_s) * 1000.0
+            else:
+                if not isinstance(lw, ResidentAttnLayerWeights):
+                    raise TypeError(f"Layer {idx} expects ResidentAttnLayerWeights, got {type(lw).__name__}")
+                if chunk_t == 1:
+                    _, r_mix = attn.forward_decode_step(
+                        ws.normed,
+                        weights=lw.self_attn,
+                        k_cache=state.attn_k_caches[idx],
+                        v_cache=state.attn_v_caches[idx],
+                        seq_pos=cur_pos,
+                        out_buf=ws.mixer_out,
+                        return_device_buffer=True,
+                    )
+                else:
+                    _, r_mix = attn.forward_prefill(
+                        ws.normed,
+                        weights=lw.self_attn,
+                        k_cache=state.attn_k_caches[idx],
+                        v_cache=state.attn_v_caches[idx],
+                        seq_pos=cur_pos,
+                        out_buf=ws.mixer_out,
+                        return_device_buffer=True,
+                    )
+                t_attn += (time.perf_counter() - t_s) * 1000.0
+            inter_h2d += int(r_mix.copy_bytes_h2d)
+            inter_d2h += int(r_mix.copy_bytes_d2h)
+
+            t_s = time.perf_counter()
+            _, r_res1 = mlp_norm.residual_add(
+                cur_buf, ws.mixer_out, out=ws.residual, return_device_buffer=True
+            )
+            _, r_n2 = mlp_norm.rmsnorm_zero_centered(
+                ws.residual,
+                lw.norms.post_attention_layernorm,
+                out=ws.normed,
+                valid_t=chunk_t,
+                zero_centered=cfg.zero_centered_rmsnorm,
+                return_device_buffer=True,
+            )
+            t_norm_res += (time.perf_counter() - t_s) * 1000.0
+            inter_h2d += int(r_res1.copy_bytes_h2d) + int(r_n2.copy_bytes_h2d)
+            inter_d2h += int(r_res1.copy_bytes_d2h) + int(r_n2.copy_bytes_d2h)
+
+            t_s = time.perf_counter()
+            _, r_ffn = mlp_norm.swiglu_mlp(
+                ws.normed,
+                lw.mlp,
+                residual=None,
+                out=ws.mixer_out,
+                valid_t=chunk_t,
+                return_device_buffer=True,
+            )
+            t_ffn += (time.perf_counter() - t_s) * 1000.0
+            inter_h2d += int(r_ffn.copy_bytes_h2d)
+            inter_d2h += int(r_ffn.copy_bytes_d2h)
+
+            t_s = time.perf_counter()
+            _, r_res2 = mlp_norm.residual_add(
+                ws.residual, ws.mixer_out, out=cur_buf, return_device_buffer=True
+            )
+            t_norm_res += (time.perf_counter() - t_s) * 1000.0
+            inter_h2d += int(r_res2.copy_bytes_h2d)
+            inter_d2h += int(r_res2.copy_bytes_d2h)
+
+            if captured is not None:
+                layer_out = self._backend.copy_d2h(cur_buf)
+                if not isinstance(layer_out, torch.Tensor):
+                    layer_out = torch.as_tensor(layer_out)
+                captured[idx] = layer_out.detach().cpu().clone()
+
+        state.seq_pos += chunk_t
+
+        # 3. Final RMSNorm + LM Head (only on requested rows).
+        logits_out: torch.Tensor | None = None
+        if compute_logits:
+            t_s = time.perf_counter()
+            mlp_norm.rmsnorm_zero_centered(
+                cur_buf,
+                weights.final_norm,
+                out=ws.normed,
+                valid_t=chunk_t,
+                zero_centered=cfg.zero_centered_rmsnorm,
+                return_device_buffer=True,
+            )
+            t_norm_res += (time.perf_counter() - t_s) * 1000.0
+
+            t_s = time.perf_counter()
+            use_all = bool(all_logits_in_chunk and chunk_t > 1)
+            raw_logits, _ = self._token_io.lm_head(
+                ws.normed,
+                weights.lm_head,
+                row_idx=None if use_all else (chunk_t - 1),
+                all_tokens=use_all,
+                return_device_buffer=False,
+            )
+            if not isinstance(raw_logits, torch.Tensor):
+                raw_logits = torch.as_tensor(raw_logits)
+            logits_out = raw_logits.detach().cpu()
+            t_lm_emb += (time.perf_counter() - t_s) * 1000.0
+
+        post_stats = self._backend.stats()
+        post_runs = self._backend.run_count
+        h2d_delta = int(post_stats.get("h2d_bytes", 0)) - int(pre_stats.get("h2d_bytes", 0))
+        d2h_delta = int(post_stats.get("d2h_bytes", 0)) - int(pre_stats.get("d2h_bytes", 0))
+        launches = post_runs - pre_runs
+
+        timings = {
+            "gdn_ms": t_gdn,
+            "full_attn_ms": t_attn,
+            "ffn_ms": t_ffn,
+            "norm_residual_ms": t_norm_res,
+            "lm_head_embed_argmax_ms": t_lm_emb,
+        }
+        return logits_out, captured, timings, h2d_delta, d2h_delta, inter_h2d, inter_d2h, launches
+
+    def prefill(
+        self,
+        token_ids: Sequence[int] | torch.Tensor,
+        *,
+        state: HybridDeviceState | None = None,
+        return_all_logits: bool = False,
+        capture_layer_outputs: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, dict[int, torch.Tensor]]:
+        """Run device-resident prefill for arbitrary length `T` and return `[1, V]` or `[T, V]` logits."""
+        self._require_open()
+        weights = self._require_weights()
+        target_state = self._resolve_state(state)
+
+        try:
+            ids_list = _coerce_token_id_list(token_ids, self._config.vocab_size)
+        except Exception as exc:
+            target_state.is_valid = False
+            target_state.invalid_reason = f"{type(exc).__name__}: {exc}"
+            raise
+
+        seq_len = len(ids_list)
+        self._validate_and_check_state_capacity(target_state, seq_len)
+
+        ct = self._chunk_tokens
+        full_end = (seq_len // ct) * ct
+        if full_end > 0:
+            self._decoder_runner.prepare_prefill(max_seq=target_state.max_seq)
+        if full_end < seq_len:
+            self._decoder_runner.prepare_decode(max_seq=target_state.max_seq)
+        self._token_io.prepare(include_batched_lm_head=(return_all_logits and full_end > 0))
+        self._prepared = True
+
+        ids_t = torch.tensor(ids_list, dtype=torch.int32)
+        chunk_slices: list[torch.Tensor] = []
+        for off in range(0, full_end, ct):
+            chunk_slices.append(ids_t[off : off + ct])
+        for pos in range(full_end, seq_len):
+            chunk_slices.append(ids_t[pos : pos + 1])
+
+        t0 = time.perf_counter()
+        logits_parts: list[torch.Tensor] = []
+        layer_chunks: dict[int, list[torch.Tensor]] | None = (
+            {i: [] for i in range(self._config.num_hidden_layers)}
+            if capture_layer_outputs
+            else None
+        )
+        total_h2d = 0
+        total_d2h = 0
+        total_inter_h2d = 0
+        total_inter_d2h = 0
+        total_launches = 0
+
+        try:
+            last_idx = len(chunk_slices) - 1
+            for c_idx, chunk in enumerate(chunk_slices):
+                is_last = c_idx == last_idx
+                need_logits = return_all_logits or is_last
+                c_logits, c_layers, _timings, h2d_b, d2h_b, ih2d, id2h, launches = (
+                    self._run_chunk_device(
+                        chunk,
+                        weights,
+                        target_state,
+                        compute_logits=need_logits,
+                        all_logits_in_chunk=return_all_logits,
+                        capture_layer_outputs=capture_layer_outputs,
+                    )
+                )
+                total_h2d += h2d_b
+                total_d2h += d2h_b
+                total_inter_h2d += ih2d
+                total_inter_d2h += id2h
+                total_launches += launches
+                if need_logits and c_logits is not None:
+                    logits_parts.append(c_logits)
+                if layer_chunks is not None and c_layers is not None:
+                    for l_idx, l_t in c_layers.items():
+                        layer_chunks[l_idx].append(l_t)
+
+            final_logits = (
+                torch.cat(logits_parts, dim=0)
+                if return_all_logits and len(logits_parts) > 1
+                else logits_parts[-1]
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self._last_prefill_ms = elapsed_ms
+            self._last_prefill_tokens = seq_len
+            self._last_prefill_h2d_bytes = total_h2d
+            self._last_prefill_d2h_bytes = total_d2h
+            self._last_prefill_host_launches = total_launches
+            self._inter_layer_h2d_bytes += total_inter_h2d
+            self._inter_layer_d2h_bytes += total_inter_d2h
+
+            layer_outputs: dict[int, torch.Tensor] | None = None
+            if layer_chunks is not None:
+                layer_outputs = {
+                    l_idx: (torch.cat(parts, dim=0) if len(parts) > 1 else parts[0])
+                    for l_idx, parts in layer_chunks.items()
+                }
+            self._last_layer_outputs = layer_outputs
+
+            stats = self._backend.stats()
+            self._last_execution_result = ExecutionResult(
+                outputs={"logits": final_logits},
+                host_time_ms=elapsed_ms,
+                device_time_ms=None,
+                copy_bytes_h2d=total_h2d,
+                copy_bytes_d2h=total_d2h,
+                metadata={
+                    "mode": "qwen3_8_prefill",
+                    "seq_len": seq_len,
+                    "seq_pos": target_state.seq_pos,
+                    "inter_layer_h2d_bytes": total_inter_h2d,
+                    "inter_layer_d2h_bytes": total_inter_d2h,
+                    "host_launch_count": total_launches,
+                    "registered_callable_count": self.registered_callable_count(),
+                    "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                },
+            )
+            if capture_layer_outputs:
+                assert layer_outputs is not None
+                return final_logits, layer_outputs
+            return final_logits
+        except Exception as exc:
+            target_state.is_valid = False
+            target_state.invalid_reason = f"{type(exc).__name__}: {exc}"
+            raise
+
+    def decode_step(
+        self,
+        token_id: int | torch.Tensor,
+        *,
+        state: HybridDeviceState | None = None,
+        capture_layer_outputs: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, dict[int, torch.Tensor]]:
+        """Run one device-resident `T=1` decode step and return `[1, vocab_size]` logits."""
+        self._require_open()
+        weights = self._require_weights()
+        target_state = self._resolve_state(state)
+
+        try:
+            tid = _coerce_single_token_id(token_id, self._config.vocab_size)
+        except Exception as exc:
+            target_state.is_valid = False
+            target_state.invalid_reason = f"{type(exc).__name__}: {exc}"
+            raise
+
+        self._validate_and_check_state_capacity(target_state, 1)
+        self._decoder_runner.prepare_decode(max_seq=target_state.max_seq)
+        self._token_io.prepare(include_batched_lm_head=False)
+        self._prepared = True
+
+        t0 = time.perf_counter()
+        try:
+            chunk = torch.tensor([tid], dtype=torch.int32)
+            logits, layer_outputs, timings, h2d_b, d2h_b, ih2d, id2h, launches = (
+                self._run_chunk_device(
+                    chunk,
+                    weights,
+                    target_state,
+                    compute_logits=True,
+                    all_logits_in_chunk=False,
+                    capture_layer_outputs=capture_layer_outputs,
+                )
+            )
+            assert logits is not None
+            step_ms = (time.perf_counter() - t0) * 1000.0
+            self._decode_acc.record_step(
+                step_ms=step_ms,
+                gdn_ms=timings["gdn_ms"],
+                full_attn_ms=timings["full_attn_ms"],
+                ffn_ms=timings["ffn_ms"],
+                norm_residual_ms=timings["norm_residual_ms"],
+                lm_head_embed_argmax_ms=timings["lm_head_embed_argmax_ms"],
+            )
+            self._last_decode_h2d_bytes = h2d_b
+            self._last_decode_d2h_bytes = d2h_b
+            self._last_decode_host_launches = launches
+            self._inter_layer_h2d_bytes += ih2d
+            self._inter_layer_d2h_bytes += id2h
+            self._last_layer_outputs = layer_outputs
+
+            stats = self._backend.stats()
+            self._last_execution_result = ExecutionResult(
+                outputs={"logits": logits},
+                host_time_ms=step_ms,
+                device_time_ms=None,
+                copy_bytes_h2d=h2d_b,
+                copy_bytes_d2h=d2h_b,
+                metadata={
+                    "mode": "qwen3_8_decode_t1",
+                    "seq_len": 1,
+                    "seq_pos": target_state.seq_pos,
+                    "inter_layer_h2d_bytes": ih2d,
+                    "inter_layer_d2h_bytes": id2h,
+                    "host_launch_count": launches,
+                    "registered_callable_count": self.registered_callable_count(),
+                    "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                },
+            )
+            if capture_layer_outputs:
+                assert layer_outputs is not None
+                return logits, layer_outputs
+            return logits
+        except Exception as exc:
+            target_state.is_valid = False
+            target_state.invalid_reason = f"{type(exc).__name__}: {exc}"
+            raise
+
+    def generate(
+        self,
+        prompt_ids: Sequence[int] | torch.Tensor,
+        max_new_tokens: int = 32,
+        *,
+        state: HybridDeviceState | None = None,
+        eos_token_ids: Sequence[int] | None = None,
+    ) -> list[int]:
+        """Run single-request greedy `argmax` generation (`prefill` + autoregressive `decode_step`)."""
+        if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 0:
+            raise ValueError(f"max_new_tokens must be a non-negative int, got {max_new_tokens!r}")
+        if max_new_tokens == 0:
+            return []
+
+        eos_set = set(
+            self._config.eos_token_ids if eos_token_ids is None else eos_token_ids
+        )
+        logits = self.prefill(
+            prompt_ids,
+            state=state,
+            return_all_logits=False,
+            capture_layer_outputs=False,
+        )
+        assert isinstance(logits, torch.Tensor)
+        next_tok = deterministic_argmax(logits)
+        generated: list[int] = [next_tok]
+        if next_tok in eos_set:
+            return generated
+
+        for _ in range(1, max_new_tokens):
+            step_logits = self.decode_step(
+                next_tok,
+                state=state,
+                capture_layer_outputs=False,
+            )
+            assert isinstance(step_logits, torch.Tensor)
+            t_sel = time.perf_counter()
+            next_tok = deterministic_argmax(step_logits)
+            argmax_ms = (time.perf_counter() - t_sel) * 1000.0
+            self._decode_acc.lm_head_embed_argmax_ms += argmax_ms
+            self._decode_acc.total_step_ms += argmax_ms
+            generated.append(next_tok)
+            if next_tok in eos_set:
+                break
+        return generated
+
+    def reset(self, state: HybridDeviceState | None = None) -> None:
+        """Zero all device state buffers (`48` GDN states + `16` KV caches) and restore validity."""
+        self._require_open()
+        target = self._resolve_state(state)
+        self._decoder_runner.reset_model_state(target)
+        self._last_layer_outputs = None
+
+    def snapshot_state(
+        self,
+        state: HybridDeviceState | None = None,
+        *,
+        allow_invalid: bool = False,
+    ) -> object:
+        """Copy device state back to host `Qwen38RequestState` (diagnostics/tests only)."""
+        self._require_open()
+        target = self._resolve_state(state)
+        return self._decoder_runner.snapshot_model_state(target, allow_invalid=allow_invalid)
+
+    def profile_summary(self, state: HybridDeviceState | None = None) -> dict[str, object]:
+        """Return comprehensive memory residency, transfer, callable, and decode breakdown metrics."""
+        self._require_open()
+        target = self._default_state if state is None else state
+        seq_pos = 0 if target is None else int(target.seq_pos)
+        max_seq = self._max_seq if target is None else int(target.max_seq)
+
+        conv_b, rec_b, kv_b = self._theoretical_state_breakdown_bytes(max_seq)
+        gdn_state_b = conv_b + rec_b
+        ws_spec_bytes = SharedActivationWorkspaceSpec.from_config(
+            self._config, max_tokens=self._chunk_tokens
+        ).total_bytes()
+        role_bytes = self._backend.buffer_bytes_by_role()
+        runtime_temp_bytes = int(role_bytes.get("io", 0))
+        weights_bytes = (
+            int(self._weights.total_bytes)
+            if self._weights is not None
+            else self._theoretical_weights_bytes()
+        )
+        measured_weight_bytes = int(role_bytes.get("weight", 0))
+        measured_state_bytes = int(role_bytes.get("state", 0))
+        tracked_total_bytes = measured_weight_bytes + measured_state_bytes + runtime_temp_bytes
+        peak_hbm = max(self._peak_hbm_bytes, tracked_total_bytes)
+
+        acc = self._decode_acc
+        steps = acc.steps
+        mean_dec_ms = (acc.total_step_ms / steps) if steps > 0 else 0.0
+        tokens_per_sec = (1000.0 / mean_dec_ms) if mean_dec_ms > 0.0 else 0.0
+        prefill_tps = (
+            (self._last_prefill_tokens * 1000.0 / self._last_prefill_ms)
+            if self._last_prefill_ms > 0.0 and self._last_prefill_tokens > 0
+            else 0.0
+        )
+
+        if steps > 0:
+            gdn_step = acc.gdn_ms / steps
+            attn_step = acc.full_attn_ms / steps
+            ffn_step = acc.ffn_ms / steps
+            norm_res_step = acc.norm_residual_ms / steps
+            lm_emb_step = acc.lm_head_embed_argmax_ms / steps
+            components_sum = gdn_step + attn_step + ffn_step + norm_res_step + lm_emb_step
+            overhead_step = max(0.0, mean_dec_ms - components_sum)
+            denom = mean_dec_ms if mean_dec_ms > 0.0 else 1.0
+            breakdown_ms = {
+                "gdn_48_layers_ms": gdn_step,
+                "full_attention_16_layers_ms": attn_step,
+                "ffn_64_layers_ms": ffn_step,
+                "norm_residual_129n_128r_ms": norm_res_step,
+                "lm_head_embed_argmax_ms": lm_emb_step,
+                "host_runtime_dispatch_overhead_ms": overhead_step,
+                "total_decode_step_ms": mean_dec_ms,
+            }
+            breakdown_pct = {
+                "gdn_48_layers_pct": 100.0 * gdn_step / denom,
+                "full_attention_16_layers_pct": 100.0 * attn_step / denom,
+                "ffn_64_layers_pct": 100.0 * ffn_step / denom,
+                "norm_residual_129n_128r_pct": 100.0 * norm_res_step / denom,
+                "lm_head_embed_argmax_pct": 100.0 * lm_emb_step / denom,
+                "host_runtime_dispatch_overhead_pct": 100.0 * overhead_step / denom,
+            }
+        else:
+            breakdown_ms = {
+                "gdn_48_layers_ms": 0.0,
+                "full_attention_16_layers_ms": 0.0,
+                "ffn_64_layers_ms": 0.0,
+                "norm_residual_129n_128r_ms": 0.0,
+                "lm_head_embed_argmax_ms": 0.0,
+                "host_runtime_dispatch_overhead_ms": 0.0,
+                "total_decode_step_ms": 0.0,
+            }
+            breakdown_pct = {
+                "gdn_48_layers_pct": 0.0,
+                "full_attention_16_layers_pct": 0.0,
+                "ffn_64_layers_pct": 0.0,
+                "norm_residual_129n_128r_pct": 0.0,
+                "lm_head_embed_argmax_pct": 0.0,
+                "host_runtime_dispatch_overhead_pct": 0.0,
+            }
+
+        progs = self.registered_programs()
+        stats = self._backend.stats()
+        hbm_before_b = None if self._hbm_before_load is None else self._hbm_before_load.used_bytes
+        hbm_after_b = None if self._hbm_after_load is None else self._hbm_after_load.used_bytes
+        hbm_delta_b = (
+            (hbm_after_b - hbm_before_b)
+            if (hbm_before_b is not None and hbm_after_b is not None)
+            else None
+        )
+        return {
+            # Required E2E contract keys
+            "resident_weights_bytes": weights_bytes,
+            "resident_gdn_state_bytes": gdn_state_b,
+            "resident_kv_cache_bytes": kv_b,
+            "shared_workspace_bytes": ws_spec_bytes,
+            "registered_callable_count": len(progs),
+            "prefill_latency_ms": self._last_prefill_ms,
+            "decode_latency_ms": mean_dec_ms,
+            "tokens_per_sec": tokens_per_sec,
+            "seq_pos": seq_pos,
+            # Extended residency, transfer, launch & breakdown metrics
+            "max_seq": max_seq,
+            "gdn_conv_state_bytes": conv_b,
+            "gdn_recurrent_state_bytes": rec_b,
+            "kv_cache_bytes": kv_b,
+            "runtime_workspace_and_temp_bytes": runtime_temp_bytes,
+            "measured_resident_weight_bytes": measured_weight_bytes,
+            "measured_resident_state_bytes": measured_state_bytes,
+            "peak_hbm_bytes": peak_hbm,
+            "hbm_before_load_bytes": hbm_before_b,
+            "hbm_after_load_bytes": hbm_after_b,
+            "hbm_delta_load_bytes": hbm_delta_b,
+            "hbm_free_before_load_bytes": (
+                None if self._hbm_before_load is None else self._hbm_before_load.free_bytes
+            ),
+            "hbm_free_after_load_bytes": (
+                None if self._hbm_after_load is None else self._hbm_after_load.free_bytes
+            ),
+            "device_total_hbm_bytes": (
+                None if self._hbm_before_load is None else self._hbm_before_load.total_bytes
+            ),
+            "device_occupancy": self._device_occupancy,
+            "compile_and_register_time_ms": self._compile_and_register_time_ms,
+            "weight_load_time_ms": self._weight_load_time_ms,
+            "prefill_tokens": self._last_prefill_tokens,
+            "prefill_tokens_per_sec": prefill_tps,
+            "decode_steps": steps,
+            "decode_last_step_ms": acc.last_step_ms,
+            "decode_min_step_ms": (0.0 if steps == 0 else acc.min_step_ms),
+            "decode_max_step_ms": acc.max_step_ms,
+            "total_h2d_bytes": int(stats.get("h2d_bytes", 0)),
+            "total_d2h_bytes": int(stats.get("d2h_bytes", 0)),
+            "last_prefill_h2d_bytes": self._last_prefill_h2d_bytes,
+            "last_prefill_d2h_bytes": self._last_prefill_d2h_bytes,
+            "last_decode_h2d_bytes": self._last_decode_h2d_bytes,
+            "last_decode_d2h_bytes": self._last_decode_d2h_bytes,
+            "inter_layer_h2d_bytes": self._inter_layer_h2d_bytes,
+            "inter_layer_d2h_bytes": self._inter_layer_d2h_bytes,
+            "host_launch_count": self._backend.run_count - self._initial_run_count,
+            "last_prefill_host_launches": self._last_prefill_host_launches,
+            "last_decode_host_launches": self._last_decode_host_launches,
+            "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+            "registered_program_ids": tuple(sorted(progs)),
+            "decode_latency_breakdown_ms": breakdown_ms,
+            "decode_latency_breakdown_pct": breakdown_pct,
+            "measurement_basis": {
+                "memory_capacity": "theoretical_from_config_plus_npu_smi_hbm_delta",
+                "logical_traffic": "backend_h2d_d2h_counters_and_inter_layer_delta",
+                "timing": "host_wall_clock_around_synchronous_simpler_dispatch",
+                "occupancy": self._device_occupancy,
+            },
+        }
+
+    def close(self) -> None:
+        """Release all resident weights, request states, workspaces, and optional backend."""
+        if self._closed:
+            return
+        try:
+            if not bool(self._backend.stats().get("poisoned", False)):
+                for handle in self._token_ids_ws.values():
+                    if handle.is_valid:
+                        try:
+                            self._backend.free_buffer(handle)
+                        except Exception:
+                            pass
+                if self._default_state is not None:
+                    try:
+                        self.free_state(self._default_state)
+                    except Exception:
+                        pass
+                if self._owns_weights and self._weights is not None:
+                    try:
+                        free_resident_model_weights(self._backend, self._weights)
+                    except Exception:
+                        pass
+                self._token_io.close()
+                self._decoder_runner.close()
+        finally:
+            self._token_ids_ws.clear()
+            self._default_state = None
+            self._weights = None
+            self._owns_weights = False
+            self._closed = True
+            if self._owns_backend:
+                self._backend.close()
+
+
+__all__ = [
+    "DEFAULT_HBM_SAFETY_MARGIN_BYTES",
+    "LiveHbmInfo",
+    "PyPTOQwen38Runner",
+    "parse_npu_smi_hbm_info",
+    "query_live_npu_hbm_info",
+    "resolve_physical_device_id",
+]
