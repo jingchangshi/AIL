@@ -1,0 +1,2574 @@
+"""Cross-layer shared GDN executor and composite GDN/FullAttn Decoder Layer runner (M3)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+import time
+from weakref import WeakKeyDictionary, WeakValueDictionary
+
+import torch
+
+from ail.backends.pypto.attn_block import ATTN_PREFILL_CHUNK_TOKENS
+from ail.backends.pypto.attn_runner import (
+    AttnWeightHandles,
+    PyPTOAttnRunner,
+    alloc_attn_weight_handles,
+    free_attn_weight_handles,
+)
+from ail.backends.pypto.backend import PyPTOBackend, _resolve_runtime_name
+from ail.backends.pypto.checkpoint import (
+    ResidentAttnLayerWeights,
+    ResidentDecoderNormWeights,
+    ResidentGdnLayerWeights,
+    free_resident_layer_weights,
+)
+from ail.backends.pypto.dtypes import normalize_dtype_name, to_host_torch_tensor
+from ail.backends.pypto.gdn_block import (
+    make_bf16_linear_kernel,
+    make_gated_rmsnorm_kernel,
+)
+from ail.backends.pypto.gdn_decode import PyPTOGdnDecode
+from ail.backends.pypto.gdn_prefill import PyPTOGdnPrefill
+from ail.backends.pypto.gdn_runner import ResidentGdnWeights
+from ail.backends.pypto.mlp_norm import PyPTOMlpNormRunner, ResidentMlpWeights
+from ail.contracts.backend import (
+    BufferHandle,
+    BufferSpec,
+    CompiledProgramHandle,
+    ExecutionResult,
+    HostArray,
+    ProgramSpec,
+)
+from ail.contracts.errors import (
+    BackendError,
+    CompilationError,
+    DevicePoisonedError,
+    InvalidBufferHandleError,
+    UnsupportedShapeError,
+)
+from ail.models.qwen3_8_gdn.config import Qwen38GdnConfig
+from ail.models.qwen3_8_gdn.full_config import QWEN3_8_27B_FULL_CONFIG, Qwen38FullConfig
+from ail.models.qwen3_8_gdn.full_state import DEFAULT_P2_MAX_SEQ, Qwen38RequestState, Qwen38StateSpec
+from ail.models.qwen3_8_gdn.full_weights import (
+    AttnDecoderLayerWeights,
+    DecoderLayerNormWeights,
+    FullAttnLayerWeights,
+    GdnDecoderLayerWeights,
+    MlpLayerWeights,
+)
+from ail.models.qwen3_8_gdn.state import GdnRequestState, GdnStateSpec
+from ail.models.qwen3_8_gdn.weights import GdnLayerWeights, validate_gdn_layer_weights
+
+DEFAULT_DECODER_CHUNK_TOKENS = ATTN_PREFILL_CHUNK_TOKENS  # 64
+
+_GDN_SHARED_PROGRAM_CACHE: WeakKeyDictionary[
+    PyPTOBackend, WeakValueDictionary[str, CompiledProgramHandle]
+] = WeakKeyDictionary()
+
+
+def _coerce_gdn_config(config: Qwen38GdnConfig | Qwen38FullConfig) -> Qwen38GdnConfig:
+    if isinstance(config, Qwen38FullConfig):
+        return config.gdn_config
+    if isinstance(config, Qwen38GdnConfig):
+        return config
+    raise TypeError(f"Expected Qwen38FullConfig or Qwen38GdnConfig, got {type(config).__name__}")
+
+
+def _validate_positive_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise UnsupportedShapeError(f"{name} must be a positive int, got {value!r}")
+    return value
+
+
+def _validate_handle(
+    handle: BufferHandle,
+    name: str,
+    expected_shape: tuple[int, ...],
+    expected_dtype: str,
+) -> BufferHandle:
+    if not isinstance(handle, BufferHandle):
+        raise UnsupportedShapeError(f"{name} must be a BufferHandle, got {type(handle).__name__}")
+    if not handle.is_valid:
+        raise InvalidBufferHandleError(f"{name} BufferHandle {handle.handle_id!r} is invalidated/freed")
+    if tuple(handle.shape) != expected_shape:
+        raise UnsupportedShapeError(
+            f"{name} shape {tuple(handle.shape)} != expected {expected_shape}"
+        )
+    if normalize_dtype_name(handle.dtype) != normalize_dtype_name(expected_dtype):
+        raise UnsupportedShapeError(
+            f"{name} dtype {handle.dtype!r} != expected {expected_dtype!r}"
+        )
+    return handle
+
+
+def _validate_resident_gdn_weights(
+    weights: ResidentGdnWeights,
+    cfg: Qwen38GdnConfig,
+) -> ResidentGdnWeights:
+    h = cfg.linear_num_value_heads
+    d = cfg.linear_value_head_dim
+    hidden = cfg.hidden_size
+    qkv = cfg.qkv_width
+    val = cfg.value_width
+    k_dim = cfg.linear_conv_kernel_dim
+    _validate_handle(weights.in_proj_qkv, "in_proj_qkv", (qkv, hidden), "bf16")
+    _validate_handle(weights.in_proj_z, "in_proj_z", (val, hidden), "bf16")
+    _validate_handle(weights.in_proj_a, "in_proj_a", (h, hidden), "bf16")
+    _validate_handle(weights.in_proj_b, "in_proj_b", (h, hidden), "bf16")
+    _validate_handle(weights.conv1d_weight, "conv1d_weight", (qkv, 1, k_dim), "bf16")
+    _validate_handle(weights.a_log, "a_log", (h,), "bf16")
+    _validate_handle(weights.dt_bias, "dt_bias", (h,), "bf16")
+    _validate_handle(weights.norm_weight, "norm_weight", (d,), "bf16")
+    _validate_handle(weights.out_proj, "out_proj", (hidden, val), "bf16")
+    return weights
+
+
+def alloc_gdn_weights(
+    backend: PyPTOBackend,
+    weights: GdnLayerWeights | Mapping[str, torch.Tensor],
+    cfg: Qwen38GdnConfig | Qwen38FullConfig = QWEN3_8_27B_FULL_CONFIG,
+    *,
+    slot_id: int = 0,
+) -> ResidentGdnWeights:
+    """Allocate device-resident BF16 weight BufferHandles for one GDN mixer."""
+    gdn_cfg = _coerce_gdn_config(cfg)
+    w = (
+        validate_gdn_layer_weights(weights.as_dict(), gdn_cfg, strict_bf16=True)
+        if isinstance(weights, GdnLayerWeights)
+        else validate_gdn_layer_weights(dict(weights), gdn_cfg, strict_bf16=True)
+    )
+
+    def _alloc(t: torch.Tensor) -> BufferHandle:
+        return backend.alloc_buffer(
+            BufferSpec(tuple(int(d) for d in t.shape), "bf16", "weight"),
+            slot_id=slot_id,
+            init_data=t.contiguous(),
+        )
+
+    allocated: list[BufferHandle] = []
+    try:
+        qkv = _alloc(w.in_proj_qkv)
+        allocated.append(qkv)
+        z = _alloc(w.in_proj_z)
+        allocated.append(z)
+        a = _alloc(w.in_proj_a)
+        allocated.append(a)
+        b = _alloc(w.in_proj_b)
+        allocated.append(b)
+        conv = _alloc(w.conv1d_weight)
+        allocated.append(conv)
+        alog = _alloc(w.a_log)
+        allocated.append(alog)
+        dt = _alloc(w.dt_bias)
+        allocated.append(dt)
+        norm = _alloc(w.norm_weight)
+        allocated.append(norm)
+        out = _alloc(w.out_proj)
+        allocated.append(out)
+        return ResidentGdnWeights(
+            in_proj_qkv=qkv,
+            in_proj_z=z,
+            in_proj_a=a,
+            in_proj_b=b,
+            conv1d_weight=conv,
+            a_log=alog,
+            dt_bias=dt,
+            norm_weight=norm,
+            out_proj=out,
+        )
+    except Exception:
+        for h in allocated:
+            if h.is_valid:
+                try:
+                    backend.free_buffer(h)
+                except Exception:
+                    pass
+        raise
+
+
+def free_gdn_weights(backend: PyPTOBackend, weights: ResidentGdnWeights) -> None:
+    """Free device BufferHandles of a `ResidentGdnWeights` bundle."""
+    for h in weights.all_handles():
+        if h.is_valid:
+            backend.free_buffer(h)
+
+
+def alloc_decoder_layer_weights(
+    backend: PyPTOBackend,
+    weights: GdnDecoderLayerWeights | AttnDecoderLayerWeights,
+    cfg: Qwen38FullConfig = QWEN3_8_27B_FULL_CONFIG,
+    *,
+    slot_id: int = 0,
+) -> ResidentGdnLayerWeights | ResidentAttnLayerWeights:
+    """Upload one GDN or Full Attention decoder layer's BF16 weights to device HBM."""
+    allocated: list[BufferHandle] = []
+    try:
+        in_ln = to_host_torch_tensor(
+            weights.norms.input_layernorm, expected_shape=(cfg.hidden_size,), expected_dtype="bf16"
+        )
+        post_ln = to_host_torch_tensor(
+            weights.norms.post_attention_layernorm,
+            expected_shape=(cfg.hidden_size,),
+            expected_dtype="bf16",
+        )
+        in_h = backend.alloc_buffer(
+            BufferSpec((cfg.hidden_size,), "bf16", "weight"), slot_id=slot_id, init_data=in_ln
+        )
+        allocated.append(in_h)
+        post_h = backend.alloc_buffer(
+            BufferSpec((cfg.hidden_size,), "bf16", "weight"), slot_id=slot_id, init_data=post_ln
+        )
+        allocated.append(post_h)
+        norms = ResidentDecoderNormWeights(input_layernorm=in_h, post_attention_layernorm=post_h)
+        mlp = ResidentMlpWeights.from_host(backend, weights.mlp, cfg)
+        allocated.extend(mlp.all_handles())
+
+        if isinstance(weights, GdnDecoderLayerWeights):
+            gdn = alloc_gdn_weights(backend, weights.linear_attn, cfg.gdn_config, slot_id=slot_id)
+            allocated.extend(gdn.all_handles())
+            return ResidentGdnLayerWeights(norms=norms, linear_attn=gdn, mlp=mlp)
+        if isinstance(weights, AttnDecoderLayerWeights):
+            attn = alloc_attn_weight_handles(backend, weights.self_attn, cfg)
+            allocated.extend(attn.all_handles())
+            return ResidentAttnLayerWeights(norms=norms, self_attn=attn, mlp=mlp)
+        raise TypeError(
+            f"weights must be GdnDecoderLayerWeights or AttnDecoderLayerWeights, got {type(weights).__name__}"
+        )
+    except Exception:
+        for h in allocated:
+            if h.is_valid:
+                try:
+                    backend.free_buffer(h)
+                except Exception:
+                    pass
+        raise
+
+
+@dataclass(frozen=True)
+class _GdnSharedStagePrograms:
+    seq_len: int
+    o_dtype: str
+    in_proj_qkv: CompiledProgramHandle
+    in_proj_z: CompiledProgramHandle
+    in_proj_ab: CompiledProgramHandle
+    gated_rmsnorm: CompiledProgramHandle
+    out_proj: CompiledProgramHandle
+
+    def all_programs(self) -> tuple[CompiledProgramHandle, ...]:
+        return (
+            self.in_proj_qkv,
+            self.in_proj_z,
+            self.in_proj_ab,
+            self.gated_rmsnorm,
+            self.out_proj,
+        )
+
+
+@dataclass(frozen=True)
+class _GdnSharedWorkspace:
+    seq_len: int
+    o_dtype: str
+    x: BufferHandle
+    qkv: BufferHandle
+    z: BufferHandle
+    a_proj: BufferHandle
+    b_proj: BufferHandle
+    o: BufferHandle
+    y: BufferHandle
+    out: BufferHandle
+
+    def all_handles(self) -> tuple[BufferHandle, ...]:
+        return (self.x, self.qkv, self.z, self.a_proj, self.b_proj, self.o, self.y, self.out)
+
+
+@dataclass
+class _GdnLayerStateSlot:
+    layer_idx: int
+    conv_state: BufferHandle
+    recurrent_state: BufferHandle
+    seq_pos: int = 0
+    is_valid: bool = True
+    invalid_reason: str | None = None
+
+
+class PyPTOGdnSharedExecutor:
+    """Cross-layer shared GDN executor reusing P1 kernels and BufferHandle swapping.
+
+    Standardizes on ``prefill_chunk_tokens = 64`` (matching FullAttn ``chunk_tokens = 64``)
+    and handles arbitrary sequence lengths ``T`` by executing full 64-token chunks via
+    ``PyPTOGdnPrefill(seq_len=64)`` and ``< 64`` tail tokens via ``PyPTOGdnDecode(T=1)`` steps.
+    Shares ``in_proj_a``/``in_proj_b`` into one linear callable per mode and exposes
+    ``out_proj`` (``[T, 6144] @ [5120, 6144]^T``) for sharing with ``PyPTOAttnRunner`` ``o_proj``.
+    """
+
+    def __init__(
+        self,
+        backend: PyPTOBackend,
+        config: Qwen38GdnConfig | Qwen38FullConfig = QWEN3_8_27B_FULL_CONFIG,
+        *,
+        prefill_chunk_tokens: int = DEFAULT_DECODER_CHUNK_TOKENS,
+        runtime: str = "tensormap_and_ringbuffer",
+        core_out_dtype: str = "bf16",
+        out_proj_prefill_program: CompiledProgramHandle | None = None,
+        out_proj_decode_program: CompiledProgramHandle | None = None,
+        owns_backend: bool = False,
+    ) -> None:
+        if not isinstance(backend, PyPTOBackend):
+            raise TypeError(f"Expected PyPTOBackend, got {type(backend).__name__}")
+        gdn_cfg = _coerce_gdn_config(config)
+        _validate_positive_int("prefill_chunk_tokens", prefill_chunk_tokens)
+        if prefill_chunk_tokens != 64:
+            raise UnsupportedShapeError(
+                f"PyPTOGdnSharedExecutor standardizes on prefill_chunk_tokens=64, got {prefill_chunk_tokens}"
+            )
+        req_rt = _resolve_runtime_name(runtime)
+        if req_rt != "tensormap_and_ringbuffer":
+            raise CompilationError(
+                f"PyPTOGdnSharedExecutor requires runtime='tensormap_and_ringbuffer', got {runtime!r}"
+            )
+        if bool(backend.stats().get("poisoned", False)):
+            raise DevicePoisonedError("Cannot initialize PyPTOGdnSharedExecutor on a poisoned backend")
+        backend_rt = getattr(backend, "_runtime_name", req_rt)
+        if backend_rt != req_rt:
+            raise CompilationError(
+                f"Backend runtime {backend_rt!r} does not match {req_rt!r}"
+            )
+        norm_out = normalize_dtype_name(core_out_dtype)
+        if norm_out not in ("bf16", "fp32"):
+            raise UnsupportedShapeError(
+                f"core_out_dtype must be 'bf16' or 'fp32', got {core_out_dtype!r}"
+            )
+
+        self._backend = backend
+        self._config = gdn_cfg
+        self._chunk_tokens = prefill_chunk_tokens
+        self._runtime = req_rt
+        self._core_out_dtype = norm_out
+        self._owns_backend = bool(owns_backend)
+        self._closed = False
+        self._state_spec = GdnStateSpec.from_config(
+            gdn_cfg, conv_dtype=torch.float32, recurrent_dtype=torch.float32
+        )
+
+        self._external_out_proj_prefill = out_proj_prefill_program
+        self._external_out_proj_decode = out_proj_decode_program
+
+        self._prefill_core = PyPTOGdnPrefill(
+            backend, gdn_cfg, runtime=req_rt, out_dtype=norm_out
+        )
+        self._decode_core = PyPTOGdnDecode(
+            backend, gdn_cfg, runtime=req_rt, out_dtype=norm_out
+        )
+
+        self._stage_programs: dict[tuple[int, str], _GdnSharedStagePrograms] = {}
+        self._workspaces: dict[tuple[int, str], _GdnSharedWorkspace] = {}
+        self._layer_states: dict[int, _GdnLayerStateSlot] = {}
+        self._registered_handles: dict[str, CompiledProgramHandle] = {}
+
+    @property
+    def backend(self) -> PyPTOBackend:
+        return self._backend
+
+    @property
+    def config(self) -> Qwen38GdnConfig:
+        return self._config
+
+    @property
+    def chunk_tokens(self) -> int:
+        return self._chunk_tokens
+
+    @property
+    def core_out_dtype(self) -> str:
+        return self._core_out_dtype
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise BackendError("PyPTOGdnSharedExecutor is closed")
+        if bool(self._backend.stats().get("poisoned", False)):
+            reason = self._backend.stats().get("poison_reason") or "device failure"
+            raise DevicePoisonedError(f"Underlying PyPTOBackend is poisoned: {reason}")
+
+    def _get_or_compile_program(
+        self,
+        spec: ProgramSpec,
+        build_fn: Callable[[], Callable[..., object]],
+        build_samples: Callable[[], tuple[object, ...]],
+    ) -> CompiledProgramHandle:
+        backend_cache = _GDN_SHARED_PROGRAM_CACHE.get(self._backend)
+        if backend_cache is None:
+            backend_cache = WeakValueDictionary()
+            _GDN_SHARED_PROGRAM_CACHE[self._backend] = backend_cache
+        cached = backend_cache.get(spec.program_id)
+        if cached is not None:
+            if cached.is_registered:
+                self._registered_handles[spec.program_id] = cached
+                return cached
+            try:
+                reg = self._backend.register(cached)
+                self._registered_handles[spec.program_id] = reg
+                return reg
+            except CompilationError as exc:
+                if "Unknown compiled program" not in str(exc):
+                    raise
+        prog = self._backend.compile(spec, build_fn(), build_samples())
+        handle = self._backend.register(prog)
+        backend_cache[spec.program_id] = handle
+        self._registered_handles[spec.program_id] = handle
+        return handle
+
+    def _compile_linear(
+        self,
+        *,
+        program_id: str,
+        kernel_name: str,
+        m: int,
+        k: int,
+        n: int,
+    ) -> CompiledProgramHandle:
+        spec = ProgramSpec(
+            program_id=program_id,
+            kernel_name=kernel_name,
+            dtype="bf16",
+            shape_bucket=(m, k, n),
+            extra_key=(f"rt={self._runtime}", "bf16_linear"),
+        )
+        return self._get_or_compile_program(
+            spec,
+            lambda: make_bf16_linear_kernel(m, k, n, out_dtype="bf16", name=kernel_name),
+            lambda: (
+                torch.empty((m, k), dtype=torch.bfloat16),
+                torch.empty((n, k), dtype=torch.bfloat16),
+                torch.empty((m, n), dtype=torch.bfloat16),
+            ),
+        )
+
+    def _ensure_stage_programs(self, seq_len: int) -> _GdnSharedStagePrograms:
+        if seq_len not in (1, self._chunk_tokens):
+            raise UnsupportedShapeError(
+                f"GDN stage programs only support seq_len in (1, {self._chunk_tokens}), got {seq_len}"
+            )
+        key = (seq_len, self._core_out_dtype)
+        cached = self._stage_programs.get(key)
+        if cached is not None and all(p.is_registered for p in cached.all_programs()):
+            return cached
+
+        cfg = self._config
+        h = cfg.linear_num_value_heads
+        dv = cfg.linear_value_head_dim
+        hidden = cfg.hidden_size
+        qkv_w = cfg.qkv_width
+        val_w = cfg.value_width
+        eps_key = f"{float(cfg.rms_norm_eps):.17g}"
+        eps_id = eps_key.replace("-", "m").replace("+", "p").replace(".", "d")
+
+        p_qkv = self._compile_linear(
+            program_id=f"p2_linear_t{seq_len}_k{hidden}_n{qkv_w}_{self._runtime}",
+            kernel_name="in_proj_qkv",
+            m=seq_len,
+            k=hidden,
+            n=qkv_w,
+        )
+        p_z = self._compile_linear(
+            program_id=f"p2_linear_t{seq_len}_k{hidden}_n{val_w}_{self._runtime}",
+            kernel_name="in_proj_z",
+            m=seq_len,
+            k=hidden,
+            n=val_w,
+        )
+        # Share ONE compiled linear program between in_proj_a & in_proj_b!
+        p_ab = self._compile_linear(
+            program_id=f"p2_linear_t{seq_len}_k{hidden}_n{h}_{self._runtime}",
+            kernel_name="in_proj_ab",
+            m=seq_len,
+            k=hidden,
+            n=h,
+        )
+
+        o_torch_dt = torch.float32 if self._core_out_dtype == "fp32" else torch.bfloat16
+        spec_norm = ProgramSpec(
+            program_id=(
+                f"p2_gdn_gated_rmsnorm_t{seq_len}_h{h}_d{dv}_eps{eps_id}"
+                f"_{self._core_out_dtype}_{self._runtime}"
+            ),
+            kernel_name="gated_rmsnorm",
+            dtype="bf16",
+            shape_bucket=(seq_len, h, dv),
+            extra_key=(f"o_dtype={self._core_out_dtype}", f"eps={eps_key}", f"rt={self._runtime}"),
+        )
+        p_norm = self._get_or_compile_program(
+            spec_norm,
+            lambda: make_gated_rmsnorm_kernel(
+                seq_len,
+                h,
+                dv,
+                eps=cfg.rms_norm_eps,
+                o_dtype=self._core_out_dtype,
+                out_dtype="bf16",
+            ),
+            lambda: (
+                torch.empty((seq_len, val_w), dtype=o_torch_dt),
+                torch.empty((seq_len, val_w), dtype=torch.bfloat16),
+                torch.empty((dv,), dtype=torch.bfloat16),
+                torch.empty((seq_len, val_w), dtype=torch.bfloat16),
+            ),
+        )
+
+        ext_out = self._external_out_proj_decode if seq_len == 1 else self._external_out_proj_prefill
+        if ext_out is not None:
+            p_out = ext_out
+            if not p_out.is_registered:
+                p_out = self._backend.register(p_out)
+            self._registered_handles[p_out.program_id] = p_out
+        else:
+            p_out = self._compile_linear(
+                program_id=f"p2_linear_t{seq_len}_k{val_w}_n{hidden}_{self._runtime}",
+                kernel_name="proj_6144_to_5120",
+                m=seq_len,
+                k=val_w,
+                n=hidden,
+            )
+
+        bundle = _GdnSharedStagePrograms(
+            seq_len=seq_len,
+            o_dtype=self._core_out_dtype,
+            in_proj_qkv=p_qkv,
+            in_proj_z=p_z,
+            in_proj_ab=p_ab,
+            gated_rmsnorm=p_norm,
+            out_proj=p_out,
+        )
+        self._stage_programs[key] = bundle
+        return bundle
+
+    def _ensure_workspace(self, seq_len: int) -> _GdnSharedWorkspace:
+        key = (seq_len, self._core_out_dtype)
+        ws = self._workspaces.get(key)
+        if ws is not None and all(h.is_valid for h in ws.all_handles()):
+            return ws
+        cfg = self._config
+        ws = _GdnSharedWorkspace(
+            seq_len=seq_len,
+            o_dtype=self._core_out_dtype,
+            x=self._backend.alloc_buffer(BufferSpec((seq_len, cfg.hidden_size), "bf16", "io", zero_init=True)),
+            qkv=self._backend.alloc_buffer(BufferSpec((seq_len, cfg.qkv_width), "bf16", "io", zero_init=True)),
+            z=self._backend.alloc_buffer(BufferSpec((seq_len, cfg.value_width), "bf16", "io", zero_init=True)),
+            a_proj=self._backend.alloc_buffer(
+                BufferSpec((seq_len, cfg.linear_num_value_heads), "bf16", "io", zero_init=True)
+            ),
+            b_proj=self._backend.alloc_buffer(
+                BufferSpec((seq_len, cfg.linear_num_value_heads), "bf16", "io", zero_init=True)
+            ),
+            o=self._backend.alloc_buffer(
+                BufferSpec((seq_len, cfg.value_width), self._core_out_dtype, "io", zero_init=True)
+            ),
+            y=self._backend.alloc_buffer(BufferSpec((seq_len, cfg.value_width), "bf16", "io", zero_init=True)),
+            out=self._backend.alloc_buffer(BufferSpec((seq_len, cfg.hidden_size), "bf16", "io", zero_init=True)),
+        )
+        self._workspaces[key] = ws
+        return ws
+
+    def prepare_prefill(self) -> None:
+        """Compile and register shared 64-token GDN prefill programs and workspace."""
+        self._require_open()
+        self._ensure_stage_programs(self._chunk_tokens)
+        self._ensure_workspace(self._chunk_tokens)
+        self._prefill_core.prepare(self._chunk_tokens, out_dtype=self._core_out_dtype)
+        for prog in self._prefill_core._conv_programs.values():
+            self._registered_handles[prog.program_id] = prog
+        for prog in self._prefill_core._delta_programs.values():
+            self._registered_handles[prog.program_id] = prog
+
+    def prepare_decode(self) -> None:
+        """Compile and register shared T=1 GDN decode programs (standalone units disabled)."""
+        self._require_open()
+        self._ensure_stage_programs(1)
+        self._ensure_workspace(1)
+        self._decode_core.prepare(compile_standalone_units=False)
+        if self._decode_core.decode_program is not None:
+            self._registered_handles[self._decode_core.decode_program.program_id] = (
+                self._decode_core.decode_program
+            )
+
+    def prepare(self, *, prefill: bool = True, decode: bool = True) -> None:
+        """Compile and register requested GDN modes upfront."""
+        if prefill:
+            self.prepare_prefill()
+        if decode:
+            self.prepare_decode()
+
+    def out_proj_program(self, mode: str) -> CompiledProgramHandle:
+        """Return compiled `[T, 6144] @ [5120, 6144]^T` handle for sharing with Attn `o_proj`."""
+        self._require_open()
+        if mode == "prefill":
+            return self._ensure_stage_programs(self._chunk_tokens).out_proj
+        if mode == "decode":
+            return self._ensure_stage_programs(1).out_proj
+        raise ValueError(f"mode must be 'prefill' or 'decode', got {mode!r}")
+
+    def registered_programs(self) -> dict[str, CompiledProgramHandle]:
+        """Return registered shared program handles used by this executor."""
+        return {k: v for k, v in self._registered_handles.items() if v.is_registered}
+
+    def alloc_layer_state(
+        self,
+        layer_idx: int,
+        *,
+        initial_state: GdnRequestState | None = None,
+    ) -> tuple[BufferHandle, BufferHandle]:
+        """Allocate or overwrite resident `(conv_state, recurrent_state)` for `layer_idx`."""
+        self._require_open()
+        if isinstance(layer_idx, bool) or not isinstance(layer_idx, int) or layer_idx < 0:
+            raise ValueError(f"layer_idx must be non-negative int, got {layer_idx!r}")
+        existing = self._layer_states.pop(layer_idx, None)
+        if existing is not None:
+            for h in (existing.conv_state, existing.recurrent_state):
+                if h.is_valid:
+                    self._backend.free_buffer(h)
+        if initial_state is not None:
+            initial_state.validate(require_valid=True)
+            conv_init = initial_state.conv_state.detach().cpu().to(torch.float32).contiguous()
+            rec_init = initial_state.recurrent_state.detach().cpu().to(torch.float32).contiguous()
+            conv_b = self._backend.alloc_buffer(
+                BufferSpec(self._state_spec.conv_shape, "fp32", "state"),
+                slot_id=layer_idx,
+                init_data=conv_init,
+            )
+            rec_b = self._backend.alloc_buffer(
+                BufferSpec(self._state_spec.recurrent_shape, "fp32", "state"),
+                slot_id=layer_idx,
+                init_data=rec_init,
+            )
+            seq_pos = initial_state.seq_pos
+        else:
+            conv_b = self._backend.alloc_buffer(
+                BufferSpec(self._state_spec.conv_shape, "fp32", "state", zero_init=True),
+                slot_id=layer_idx,
+            )
+            rec_b = self._backend.alloc_buffer(
+                BufferSpec(self._state_spec.recurrent_shape, "fp32", "state", zero_init=True),
+                slot_id=layer_idx,
+            )
+            seq_pos = 0
+        self._layer_states[layer_idx] = _GdnLayerStateSlot(
+            layer_idx=layer_idx,
+            conv_state=conv_b,
+            recurrent_state=rec_b,
+            seq_pos=seq_pos,
+            is_valid=True,
+            invalid_reason=None,
+        )
+        return conv_b, rec_b
+
+    def reset_layer_state(self, layer_idx: int) -> None:
+        self._require_open()
+        slot = self._layer_states.get(layer_idx)
+        if slot is None:
+            return
+        self._backend.reset_buffer(slot.conv_state, 0.0)
+        self._backend.reset_buffer(slot.recurrent_state, 0.0)
+        slot.seq_pos = 0
+        slot.is_valid = True
+        slot.invalid_reason = None
+
+    def reset_all_states(self) -> None:
+        for idx in list(self._layer_states):
+            self.reset_layer_state(idx)
+
+    def get_layer_state(self, layer_idx: int) -> GdnRequestState:
+        self._require_open()
+        slot = self._layer_states[layer_idx]
+        conv_h = to_host_torch_tensor(
+            self._backend.copy_d2h(slot.conv_state),
+            expected_shape=self._state_spec.conv_shape,
+            expected_dtype="fp32",
+        )
+        rec_h = to_host_torch_tensor(
+            self._backend.copy_d2h(slot.recurrent_state),
+            expected_shape=self._state_spec.recurrent_shape,
+            expected_dtype="fp32",
+        )
+        return GdnRequestState(
+            spec=self._state_spec,
+            conv_state=conv_h,
+            recurrent_state=rec_h,
+            slot_id=layer_idx,
+            seq_pos=slot.seq_pos,
+            is_valid=slot.is_valid,
+            invalid_reason=slot.invalid_reason,
+        )
+
+    def _resolve_weights(
+        self,
+        weights: ResidentGdnWeights | GdnLayerWeights | Mapping[str, torch.Tensor],
+    ) -> tuple[ResidentGdnWeights, bool]:
+        if isinstance(weights, ResidentGdnWeights):
+            return _validate_resident_gdn_weights(weights, self._config), False
+        return alloc_gdn_weights(self._backend, weights, self._config), True
+
+    def _resolve_state_handles(
+        self,
+        layer_idx: int,
+        conv_state: BufferHandle | None,
+        recurrent_state: BufferHandle | None,
+        initial_state: GdnRequestState | None,
+    ) -> tuple[BufferHandle, BufferHandle, _GdnLayerStateSlot | None]:
+        if conv_state is not None or recurrent_state is not None:
+            if conv_state is None or recurrent_state is None:
+                raise ValueError("Must pass both conv_state and recurrent_state, or neither")
+            _validate_handle(conv_state, "conv_state", self._state_spec.conv_shape, "fp32")
+            _validate_handle(recurrent_state, "recurrent_state", self._state_spec.recurrent_shape, "fp32")
+            return conv_state, recurrent_state, None
+        if initial_state is not None:
+            c_b, r_b = self.alloc_layer_state(layer_idx, initial_state=initial_state)
+            return c_b, r_b, self._layer_states[layer_idx]
+        slot = self._layer_states.get(layer_idx)
+        if slot is None:
+            self.alloc_layer_state(layer_idx)
+            slot = self._layer_states[layer_idx]
+        if not slot.is_valid:
+            raise BackendError(
+                f"GDN layer {layer_idx} state is invalidated: {slot.invalid_reason or 'error'}"
+            )
+        _validate_handle(slot.conv_state, "conv_state", self._state_spec.conv_shape, "fp32")
+        _validate_handle(slot.recurrent_state, "recurrent_state", self._state_spec.recurrent_shape, "fp32")
+        return slot.conv_state, slot.recurrent_state, slot
+
+    def forward_prefill_chunk(
+        self,
+        x: BufferHandle | HostArray,
+        weights: ResidentGdnWeights | GdnLayerWeights | Mapping[str, torch.Tensor],
+        *,
+        conv_state: BufferHandle,
+        recurrent_state: BufferHandle,
+        out_buf: BufferHandle | None = None,
+        return_device_buffer: bool = False,
+    ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
+        """Run one exact 64-token GDN prefill chunk on device without padding corruption."""
+        self._require_open()
+        ct = self._chunk_tokens
+        cfg = self._config
+        _validate_handle(conv_state, "conv_state", self._state_spec.conv_shape, "fp32")
+        _validate_handle(recurrent_state, "recurrent_state", self._state_spec.recurrent_shape, "fp32")
+        self.prepare_prefill()
+        progs = self._ensure_stage_programs(ct)
+        ws = self._ensure_workspace(ct)
+        res_w, owns_w = self._resolve_weights(weights)
+        try:
+            h2d_bytes = 0
+            if isinstance(x, BufferHandle):
+                _validate_handle(x, "x", (ct, cfg.hidden_size), "bf16")
+                x_buf = x
+            else:
+                hx = to_host_torch_tensor(x, expected_shape=(ct, cfg.hidden_size), expected_dtype="bf16")
+                self._backend.copy_h2d(ws.x, hx)
+                h2d_bytes += int(hx.numel() * hx.element_size())
+                x_buf = ws.x
+
+            target_out = ws.out if out_buf is None else _validate_handle(
+                out_buf, "out_buf", (ct, cfg.hidden_size), "bf16"
+            )
+            t0 = time.perf_counter()
+            r_qkv = self._backend.run(progs.in_proj_qkv, [x_buf, res_w.in_proj_qkv], [ws.qkv])
+            r_z = self._backend.run(progs.in_proj_z, [x_buf, res_w.in_proj_z], [ws.z])
+            r_a = self._backend.run(progs.in_proj_ab, [x_buf, res_w.in_proj_a], [ws.a_proj])
+            r_b = self._backend.run(progs.in_proj_ab, [x_buf, res_w.in_proj_b], [ws.b_proj])
+            r_core = self._prefill_core.run_prefill_core(
+                qkv_raw=ws.qkv,
+                a_proj=ws.a_proj,
+                b_proj=ws.b_proj,
+                conv1d_weight=res_w.conv1d_weight,
+                a_log=res_w.a_log,
+                dt_bias=res_w.dt_bias,
+                conv_state=conv_state,
+                recurrent_state=recurrent_state,
+                out_o=ws.o,
+                seq_len=ct,
+            )
+            r_norm = self._backend.run(
+                progs.gated_rmsnorm, [ws.o, ws.z, res_w.norm_weight], [ws.y]
+            )
+            r_out = self._backend.run(progs.out_proj, [ws.y, res_w.out_proj], [target_out])
+            d2h_bytes = (
+                r_qkv.copy_bytes_d2h
+                + r_z.copy_bytes_d2h
+                + r_a.copy_bytes_d2h
+                + r_b.copy_bytes_d2h
+                + r_core.copy_bytes_d2h
+                + r_norm.copy_bytes_d2h
+                + r_out.copy_bytes_d2h
+            )
+            h2d_bytes += (
+                r_qkv.copy_bytes_h2d
+                + r_z.copy_bytes_h2d
+                + r_a.copy_bytes_h2d
+                + r_b.copy_bytes_h2d
+                + r_core.copy_bytes_h2d
+                + r_norm.copy_bytes_h2d
+                + r_out.copy_bytes_h2d
+            )
+            if return_device_buffer:
+                result_out: torch.Tensor | BufferHandle = target_out
+            else:
+                result_out = to_host_torch_tensor(
+                    self._backend.copy_d2h(target_out),
+                    expected_shape=(ct, cfg.hidden_size),
+                    expected_dtype="bf16",
+                )
+                d2h_bytes += int(result_out.numel() * result_out.element_size())
+            stats = self._backend.stats()
+            return result_out, ExecutionResult(
+                outputs={"out": result_out},
+                host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                device_time_ms=None,
+                copy_bytes_h2d=h2d_bytes,
+                copy_bytes_d2h=d2h_bytes,
+                metadata={
+                    "mode": "prefill_chunk",
+                    "seq_len": ct,
+                    "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                },
+            )
+        finally:
+            if owns_w:
+                free_gdn_weights(self._backend, res_w)
+
+    def forward_decode_step(
+        self,
+        x_t: BufferHandle | HostArray,
+        weights: ResidentGdnWeights | GdnLayerWeights | Mapping[str, torch.Tensor],
+        *,
+        conv_state: BufferHandle,
+        recurrent_state: BufferHandle,
+        out_buf: BufferHandle | None = None,
+        return_device_buffer: bool = False,
+    ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
+        """Run one genuine T=1 GDN decode step using shared T=1 programs."""
+        self._require_open()
+        cfg = self._config
+        _validate_handle(conv_state, "conv_state", self._state_spec.conv_shape, "fp32")
+        _validate_handle(recurrent_state, "recurrent_state", self._state_spec.recurrent_shape, "fp32")
+        self.prepare_decode()
+        progs = self._ensure_stage_programs(1)
+        ws = self._ensure_workspace(1)
+        res_w, owns_w = self._resolve_weights(weights)
+        try:
+            h2d_bytes = 0
+            if isinstance(x_t, BufferHandle):
+                _validate_handle(x_t, "x_t", (1, cfg.hidden_size), "bf16")
+                x_buf = x_t
+            else:
+                hx = to_host_torch_tensor(x_t, expected_shape=(1, cfg.hidden_size), expected_dtype="bf16")
+                self._backend.copy_h2d(ws.x, hx)
+                h2d_bytes += int(hx.numel() * hx.element_size())
+                x_buf = ws.x
+
+            target_out = ws.out if out_buf is None else _validate_handle(
+                out_buf, "out_buf", (1, cfg.hidden_size), "bf16"
+            )
+            t0 = time.perf_counter()
+            r_qkv = self._backend.run(progs.in_proj_qkv, [x_buf, res_w.in_proj_qkv], [ws.qkv])
+            r_z = self._backend.run(progs.in_proj_z, [x_buf, res_w.in_proj_z], [ws.z])
+            r_a = self._backend.run(progs.in_proj_ab, [x_buf, res_w.in_proj_a], [ws.a_proj])
+            r_b = self._backend.run(progs.in_proj_ab, [x_buf, res_w.in_proj_b], [ws.b_proj])
+            r_core = self._decode_core.run_decode_step(
+                qkv_raw=ws.qkv,
+                a_proj=ws.a_proj,
+                b_proj=ws.b_proj,
+                conv1d_weight=res_w.conv1d_weight,
+                a_log=res_w.a_log,
+                dt_bias=res_w.dt_bias,
+                conv_state=conv_state,
+                recurrent_state=recurrent_state,
+                out_o=ws.o,
+            )
+            r_norm = self._backend.run(
+                progs.gated_rmsnorm, [ws.o, ws.z, res_w.norm_weight], [ws.y]
+            )
+            r_out = self._backend.run(progs.out_proj, [ws.y, res_w.out_proj], [target_out])
+            d2h_bytes = (
+                r_qkv.copy_bytes_d2h
+                + r_z.copy_bytes_d2h
+                + r_a.copy_bytes_d2h
+                + r_b.copy_bytes_d2h
+                + r_core.copy_bytes_d2h
+                + r_norm.copy_bytes_d2h
+                + r_out.copy_bytes_d2h
+            )
+            h2d_bytes += (
+                r_qkv.copy_bytes_h2d
+                + r_z.copy_bytes_h2d
+                + r_a.copy_bytes_h2d
+                + r_b.copy_bytes_h2d
+                + r_core.copy_bytes_h2d
+                + r_norm.copy_bytes_h2d
+                + r_out.copy_bytes_h2d
+            )
+            if return_device_buffer:
+                result_out: torch.Tensor | BufferHandle = target_out
+            else:
+                result_out = to_host_torch_tensor(
+                    self._backend.copy_d2h(target_out),
+                    expected_shape=(1, cfg.hidden_size),
+                    expected_dtype="bf16",
+                )
+                d2h_bytes += int(result_out.numel() * result_out.element_size())
+            stats = self._backend.stats()
+            return result_out, ExecutionResult(
+                outputs={"out": result_out},
+                host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                device_time_ms=None,
+                copy_bytes_h2d=h2d_bytes,
+                copy_bytes_d2h=d2h_bytes,
+                metadata={
+                    "mode": "decode_t1",
+                    "seq_len": 1,
+                    "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                },
+            )
+        finally:
+            if owns_w:
+                free_gdn_weights(self._backend, res_w)
+
+    def prefill_layer(
+        self,
+        layer_idx: int,
+        x: BufferHandle | HostArray,
+        weights: ResidentGdnWeights | GdnLayerWeights | Mapping[str, torch.Tensor],
+        *,
+        conv_state: BufferHandle | None = None,
+        recurrent_state: BufferHandle | None = None,
+        initial_state: GdnRequestState | None = None,
+        out_buf: BufferHandle | None = None,
+        return_device_buffer: bool = False,
+    ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
+        """Execute arbitrary-T GDN prefill via 64-token chunks + T=1 decode tail steps."""
+        self._require_open()
+        cfg = self._config
+        c_buf, r_buf, slot = self._resolve_state_handles(
+            layer_idx, conv_state, recurrent_state, initial_state
+        )
+        res_w, owns_w = self._resolve_weights(weights)
+        try:
+            if isinstance(x, BufferHandle):
+                if not x.is_valid:
+                    raise InvalidBufferHandleError("x BufferHandle is invalidated/freed")
+                if len(x.shape) != 2 or x.shape[0] <= 0 or x.shape[1] != cfg.hidden_size:
+                    raise UnsupportedShapeError(
+                        f"x BufferHandle must have shape [T>0, {cfg.hidden_size}], got {tuple(x.shape)}"
+                    )
+                seq_len = int(x.shape[0])
+                if return_device_buffer:
+                    if seq_len == 1:
+                        out, res = self.forward_decode_step(
+                            x,
+                            res_w,
+                            conv_state=c_buf,
+                            recurrent_state=r_buf,
+                            out_buf=out_buf,
+                            return_device_buffer=True,
+                        )
+                        if slot is not None:
+                            slot.seq_pos += 1
+                        return out, res
+                    if seq_len == self._chunk_tokens:
+                        out, res = self.forward_prefill_chunk(
+                            x,
+                            res_w,
+                            conv_state=c_buf,
+                            recurrent_state=r_buf,
+                            out_buf=out_buf,
+                            return_device_buffer=True,
+                        )
+                        if slot is not None:
+                            slot.seq_pos += seq_len
+                        return out, res
+                    raise UnsupportedShapeError(
+                        f"return_device_buffer=True requires T in (1, {self._chunk_tokens}), got T={seq_len}"
+                    )
+                host_x = to_host_torch_tensor(
+                    self._backend.copy_d2h(x),
+                    expected_shape=(seq_len, cfg.hidden_size),
+                    expected_dtype="bf16",
+                )
+            else:
+                if return_device_buffer or out_buf is not None:
+                    raise UnsupportedShapeError(
+                        "return_device_buffer=True / out_buf requires device BufferHandle x"
+                    )
+                host_x = to_host_torch_tensor(x, expected_dtype="bf16")
+                if host_x.ndim != 2 or host_x.shape[0] <= 0 or host_x.shape[1] != cfg.hidden_size:
+                    raise UnsupportedShapeError(
+                        f"x must have shape [T>0, {cfg.hidden_size}], got {tuple(host_x.shape)}"
+                    )
+                seq_len = int(host_x.shape[0])
+
+            t0 = time.perf_counter()
+            chunks_out: list[torch.Tensor] = []
+            h2d_total = 0
+            d2h_total = 0
+            ct = self._chunk_tokens
+            full_end = (seq_len // ct) * ct
+
+            for off in range(0, full_end, ct):
+                chunk_t, res = self.forward_prefill_chunk(
+                    host_x[off : off + ct].contiguous(),
+                    res_w,
+                    conv_state=c_buf,
+                    recurrent_state=r_buf,
+                    return_device_buffer=False,
+                )
+                assert isinstance(chunk_t, torch.Tensor)
+                chunks_out.append(chunk_t)
+                h2d_total += int(res.copy_bytes_h2d)
+                d2h_total += int(res.copy_bytes_d2h)
+
+            for pos in range(full_end, seq_len):
+                step_t, res = self.forward_decode_step(
+                    host_x[pos : pos + 1].contiguous(),
+                    res_w,
+                    conv_state=c_buf,
+                    recurrent_state=r_buf,
+                    return_device_buffer=False,
+                )
+                assert isinstance(step_t, torch.Tensor)
+                chunks_out.append(step_t)
+                h2d_total += int(res.copy_bytes_h2d)
+                d2h_total += int(res.copy_bytes_d2h)
+
+            if slot is not None:
+                slot.seq_pos += seq_len
+            out_full = torch.cat(chunks_out, dim=0)
+            stats = self._backend.stats()
+            return out_full, ExecutionResult(
+                outputs={"out": out_full},
+                host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                device_time_ms=None,
+                copy_bytes_h2d=h2d_total,
+                copy_bytes_d2h=d2h_total,
+                metadata={
+                    "mode": "prefill",
+                    "layer_idx": layer_idx,
+                    "seq_len": seq_len,
+                    "full_chunks": full_end // ct,
+                    "tail_decode_steps": seq_len - full_end,
+                    "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                },
+            )
+        except Exception as exc:
+            if slot is not None:
+                slot.is_valid = False
+                slot.invalid_reason = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            if owns_w:
+                free_gdn_weights(self._backend, res_w)
+
+    def decode_step_layer(
+        self,
+        layer_idx: int,
+        x_t: BufferHandle | HostArray,
+        weights: ResidentGdnWeights | GdnLayerWeights | Mapping[str, torch.Tensor],
+        *,
+        conv_state: BufferHandle | None = None,
+        recurrent_state: BufferHandle | None = None,
+        out_buf: BufferHandle | None = None,
+        return_device_buffer: bool = False,
+    ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
+        """Execute one T=1 GDN decode step for `layer_idx`."""
+        self._require_open()
+        c_buf, r_buf, slot = self._resolve_state_handles(
+            layer_idx, conv_state, recurrent_state, None
+        )
+        try:
+            out, res = self.forward_decode_step(
+                x_t,
+                weights,
+                conv_state=c_buf,
+                recurrent_state=r_buf,
+                out_buf=out_buf,
+                return_device_buffer=return_device_buffer,
+            )
+            if slot is not None:
+                slot.seq_pos += 1
+            return out, res
+        except Exception as exc:
+            if slot is not None:
+                slot.is_valid = False
+                slot.invalid_reason = f"{type(exc).__name__}: {exc}"
+            raise
+
+    def close(self) -> None:
+        """Release executor-owned state & scratch buffers without unregistering shared programs."""
+        if self._closed:
+            return
+        try:
+            if not bool(self._backend.stats().get("poisoned", False)):
+                for slot in self._layer_states.values():
+                    for h in (slot.conv_state, slot.recurrent_state):
+                        if h.is_valid:
+                            try:
+                                self._backend.free_buffer(h)
+                            except Exception:
+                                pass
+                for ws in self._workspaces.values():
+                    for h in ws.all_handles():
+                        if h.is_valid:
+                            try:
+                                self._backend.free_buffer(h)
+                            except Exception:
+                                pass
+        finally:
+            self._layer_states.clear()
+            self._workspaces.clear()
+            self._stage_programs.clear()
+            self._registered_handles.clear()
+            self._closed = True
+            if self._owns_backend:
+                self._backend.close()
+
+
+@dataclass(frozen=True)
+class _DecoderActivationBuffers:
+    tokens: int
+    hidden: BufferHandle
+    residual: BufferHandle
+    normed: BufferHandle
+    mixer_out: BufferHandle
+
+    def all_handles(self) -> tuple[BufferHandle, ...]:
+        return (self.hidden, self.residual, self.normed, self.mixer_out)
+
+
+@dataclass
+class HybridDeviceState:
+    """Device-resident single-request state across a sequence of GDN + FullAttn layers."""
+
+    config: Qwen38FullConfig
+    layer_types: tuple[str, ...]
+    max_seq: int
+    gdn_conv_states: dict[int, BufferHandle] = field(default_factory=dict)
+    gdn_recurrent_states: dict[int, BufferHandle] = field(default_factory=dict)
+    attn_k_caches: dict[int, BufferHandle] = field(default_factory=dict)
+    attn_v_caches: dict[int, BufferHandle] = field(default_factory=dict)
+    seq_pos: int = 0
+    is_valid: bool = True
+    invalid_reason: str | None = None
+
+    def all_handles(self) -> tuple[BufferHandle, ...]:
+        handles: list[BufferHandle] = []
+        for idx in sorted(self.gdn_conv_states):
+            handles.append(self.gdn_conv_states[idx])
+        for idx in sorted(self.gdn_recurrent_states):
+            handles.append(self.gdn_recurrent_states[idx])
+        for idx in sorted(self.attn_k_caches):
+            handles.append(self.attn_k_caches[idx])
+        for idx in sorted(self.attn_v_caches):
+            handles.append(self.attn_v_caches[idx])
+        return tuple(handles)
+
+
+class PyPTODecoderLayerRunner:
+    """Device-resident composite runner for GDN and Full Attention decoder layers.
+
+    Composes shared `PyPTOMlpNormRunner(prefill_chunk_tokens=64)`, `PyPTOGdnSharedExecutor`,
+    and `PyPTOAttnRunner(chunk_tokens=64)` sharing `o_proj`/`out_proj` callables and distinct
+    `SharedActivationWorkspaceSpec` handles (`hidden`, `residual`, `normed`, `mixer_out`).
+    """
+
+    def __init__(
+        self,
+        backend: PyPTOBackend,
+        config: Qwen38FullConfig = QWEN3_8_27B_FULL_CONFIG,
+        *,
+        prefill_chunk_tokens: int = DEFAULT_DECODER_CHUNK_TOKENS,
+        max_seq: int = DEFAULT_P2_MAX_SEQ,
+        runtime: str = "tensormap_and_ringbuffer",
+        gdn_core_out_dtype: str = "bf16",
+        owns_backend: bool = False,
+    ) -> None:
+        if not isinstance(backend, PyPTOBackend):
+            raise TypeError(f"Expected PyPTOBackend, got {type(backend).__name__}")
+        if not isinstance(config, Qwen38FullConfig):
+            raise TypeError(f"Expected Qwen38FullConfig, got {type(config).__name__}")
+        _validate_positive_int("prefill_chunk_tokens", prefill_chunk_tokens)
+        if prefill_chunk_tokens != 64:
+            raise UnsupportedShapeError(
+                f"PyPTODecoderLayerRunner standardizes on prefill_chunk_tokens=64, got {prefill_chunk_tokens}"
+            )
+        _validate_positive_int("max_seq", max_seq)
+        req_rt = _resolve_runtime_name(runtime)
+        if req_rt != "tensormap_and_ringbuffer":
+            raise CompilationError(
+                f"PyPTODecoderLayerRunner requires runtime='tensormap_and_ringbuffer', got {runtime!r}"
+            )
+        if bool(backend.stats().get("poisoned", False)):
+            raise DevicePoisonedError("Cannot initialize PyPTODecoderLayerRunner on poisoned backend")
+
+        self._backend = backend
+        self._config = config
+        self._chunk_tokens = prefill_chunk_tokens
+        self._max_seq = max_seq
+        self._runtime = req_rt
+        self._owns_backend = bool(owns_backend)
+        self._closed = False
+
+        self._mlp_norm = PyPTOMlpNormRunner(
+            backend,
+            config,
+            prefill_chunk_tokens=prefill_chunk_tokens,
+            runtime=req_rt,
+            owns_backend=False,
+        )
+        self._gdn_executor = PyPTOGdnSharedExecutor(
+            backend,
+            config,
+            prefill_chunk_tokens=prefill_chunk_tokens,
+            runtime=req_rt,
+            core_out_dtype=gdn_core_out_dtype,
+            owns_backend=False,
+        )
+        self._attn_runner: PyPTOAttnRunner | None = None
+        self._activation_buffers: dict[int, _DecoderActivationBuffers] = {}
+
+    @property
+    def backend(self) -> PyPTOBackend:
+        return self._backend
+
+    @property
+    def config(self) -> Qwen38FullConfig:
+        return self._config
+
+    @property
+    def chunk_tokens(self) -> int:
+        return self._chunk_tokens
+
+    @property
+    def max_seq(self) -> int:
+        return self._max_seq
+
+    @property
+    def mlp_norm_runner(self) -> PyPTOMlpNormRunner:
+        return self._mlp_norm
+
+    @property
+    def gdn_executor(self) -> PyPTOGdnSharedExecutor:
+        return self._gdn_executor
+
+    def _ensure_attn_runner(self) -> PyPTOAttnRunner:
+        if self._attn_runner is not None:
+            return self._attn_runner
+        share_o_proj = self._config.gdn_config.value_width == self._config.q_width
+        self._attn_runner = PyPTOAttnRunner(
+            self._backend,
+            self._config,
+            max_seq=self._max_seq,
+            chunk_tokens=self._chunk_tokens,
+            runtime=self._runtime,
+            o_proj_prefill_program=(
+                self._gdn_executor.out_proj_program("prefill") if share_o_proj else None
+            ),
+            o_proj_decode_program=(
+                self._gdn_executor.out_proj_program("decode") if share_o_proj else None
+            ),
+            owns_backend=False,
+        )
+        return self._attn_runner
+
+    @property
+    def attn_runner(self) -> PyPTOAttnRunner:
+        self._require_open()
+        return self._ensure_attn_runner()
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise BackendError("PyPTODecoderLayerRunner is closed")
+        if bool(self._backend.stats().get("poisoned", False)):
+            reason = self._backend.stats().get("poison_reason") or "device failure"
+            raise DevicePoisonedError(f"Underlying PyPTOBackend is poisoned: {reason}")
+
+    def _ensure_activation_buffers(self, tokens: int) -> _DecoderActivationBuffers:
+        if tokens not in (1, self._chunk_tokens):
+            raise UnsupportedShapeError(
+                f"Activation buffers support tokens in (1, {self._chunk_tokens}), got {tokens}"
+            )
+        cached = self._activation_buffers.get(tokens)
+        if cached is not None and all(h.is_valid for h in cached.all_handles()):
+            return cached
+        h = self._config.hidden_size
+        bufs = _DecoderActivationBuffers(
+            tokens=tokens,
+            hidden=self._backend.alloc_buffer(BufferSpec((tokens, h), "bf16", "io", zero_init=True)),
+            residual=self._backend.alloc_buffer(BufferSpec((tokens, h), "bf16", "io", zero_init=True)),
+            normed=self._backend.alloc_buffer(BufferSpec((tokens, h), "bf16", "io", zero_init=True)),
+            mixer_out=self._backend.alloc_buffer(BufferSpec((tokens, h), "bf16", "io", zero_init=True)),
+        )
+        self._activation_buffers[tokens] = bufs
+        return bufs
+
+    def prepare_prefill(self, *, max_seq: int | None = None) -> None:
+        self._require_open()
+        ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
+        self._mlp_norm.prepare_prefill(self._chunk_tokens)
+        self._gdn_executor.prepare_prefill()
+        self._ensure_attn_runner().prepare_prefill(chunk_tokens=self._chunk_tokens, max_seq=ms)
+        self._ensure_activation_buffers(self._chunk_tokens)
+
+    def prepare_decode(self, *, max_seq: int | None = None) -> None:
+        self._require_open()
+        ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
+        self._mlp_norm.prepare_decode()
+        self._gdn_executor.prepare_decode()
+        self._ensure_attn_runner().prepare_decode(max_seq=ms)
+        self._ensure_activation_buffers(1)
+
+    def prepare(self, *, prefill: bool = True, decode: bool = True, max_seq: int | None = None) -> None:
+        """Compile and register all shared GDN, Attention, MLP, and Norm callables upfront."""
+        if prefill:
+            self.prepare_prefill(max_seq=max_seq)
+        if decode:
+            self.prepare_decode(max_seq=max_seq)
+
+    def registered_programs(self) -> dict[str, CompiledProgramHandle]:
+        """Return deduplicated registered CompiledProgramHandles across all sub-runners."""
+        out: dict[str, CompiledProgramHandle] = {}
+        out.update(self._mlp_norm.registered_program_handles())
+        out.update(self._gdn_executor.registered_programs())
+        if self._attn_runner is not None:
+            out.update(self._attn_runner.registered_programs())
+        return {k: v for k, v in out.items() if v.is_registered}
+
+    def registered_program_count(self) -> int:
+        return len(self.registered_programs())
+
+    def alloc_model_state(
+        self,
+        layer_types: Sequence[str] | None = None,
+        *,
+        max_seq: int | None = None,
+        initial_state: Qwen38RequestState | None = None,
+    ) -> HybridDeviceState:
+        """Allocate resident device states for a hybrid sequence of GDN + FullAttn layers."""
+        self._require_open()
+        ltypes = tuple(self._config.layer_types if layer_types is None else layer_types)
+        if not ltypes:
+            raise ValueError("layer_types must be non-empty")
+        for lt in ltypes:
+            if lt not in ("linear_attention", "full_attention"):
+                raise ValueError(f"Unsupported layer_type {lt!r}")
+        ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
+
+        gdn_spec = GdnStateSpec.from_config(
+            self._config.gdn_config, conv_dtype=torch.float32, recurrent_dtype=torch.float32
+        )
+        kv_shape = (ms, self._config.num_key_value_heads, self._config.head_dim)
+
+        gdn_conv: dict[int, BufferHandle] = {}
+        gdn_rec: dict[int, BufferHandle] = {}
+        attn_k: dict[int, BufferHandle] = {}
+        attn_v: dict[int, BufferHandle] = {}
+        allocated: list[BufferHandle] = []
+
+        try:
+            gdn_idx = 0
+            attn_idx = 0
+            seq_pos = 0
+            if initial_state is not None:
+                initial_state.validate(require_valid=True)
+                if initial_state.max_seq != ms:
+                    raise ValueError(
+                        f"initial_state.max_seq ({initial_state.max_seq}) != max_seq ({ms})"
+                    )
+                seq_pos = initial_state.seq_pos
+
+            for layer_idx, lt in enumerate(ltypes):
+                if lt == "linear_attention":
+                    if initial_state is not None:
+                        c_init = initial_state.conv_states[layer_idx].detach().cpu().to(torch.float32).contiguous()
+                        r_init = initial_state.recurrent_states[layer_idx].detach().cpu().to(torch.float32).contiguous()
+                        cb = self._backend.alloc_buffer(
+                            BufferSpec(gdn_spec.conv_shape, "fp32", "state"),
+                            slot_id=layer_idx,
+                            init_data=c_init,
+                        )
+                        rb = self._backend.alloc_buffer(
+                            BufferSpec(gdn_spec.recurrent_shape, "fp32", "state"),
+                            slot_id=layer_idx,
+                            init_data=r_init,
+                        )
+                    else:
+                        cb = self._backend.alloc_buffer(
+                            BufferSpec(gdn_spec.conv_shape, "fp32", "state", zero_init=True),
+                            slot_id=layer_idx,
+                        )
+                        rb = self._backend.alloc_buffer(
+                            BufferSpec(gdn_spec.recurrent_shape, "fp32", "state", zero_init=True),
+                            slot_id=layer_idx,
+                        )
+                    allocated.extend((cb, rb))
+                    gdn_conv[layer_idx] = cb
+                    gdn_rec[layer_idx] = rb
+                else:
+                    if initial_state is not None:
+                        k_init = initial_state.k_caches[layer_idx].detach().cpu().to(torch.bfloat16).contiguous()
+                        v_init = initial_state.v_caches[layer_idx].detach().cpu().to(torch.bfloat16).contiguous()
+                        kb = self._backend.alloc_buffer(
+                            BufferSpec(kv_shape, "bf16", "state"),
+                            slot_id=layer_idx,
+                            init_data=k_init,
+                        )
+                        vb = self._backend.alloc_buffer(
+                            BufferSpec(kv_shape, "bf16", "state"),
+                            slot_id=layer_idx,
+                            init_data=v_init,
+                        )
+                    else:
+                        kb = self._backend.alloc_buffer(
+                            BufferSpec(kv_shape, "bf16", "state", zero_init=True),
+                            slot_id=layer_idx,
+                        )
+                        vb = self._backend.alloc_buffer(
+                            BufferSpec(kv_shape, "bf16", "state", zero_init=True),
+                            slot_id=layer_idx,
+                        )
+                    allocated.extend((kb, vb))
+                    attn_k[layer_idx] = kb
+                    attn_v[layer_idx] = vb
+
+            return HybridDeviceState(
+                config=self._config,
+                layer_types=ltypes,
+                max_seq=ms,
+                gdn_conv_states=gdn_conv,
+                gdn_recurrent_states=gdn_rec,
+                attn_k_caches=attn_k,
+                attn_v_caches=attn_v,
+                seq_pos=seq_pos,
+                is_valid=True,
+                invalid_reason=None,
+            )
+        except Exception:
+            for h in allocated:
+                if h.is_valid:
+                    try:
+                        self._backend.free_buffer(h)
+                    except Exception:
+                        pass
+            raise
+
+    def reset_model_state(self, state: HybridDeviceState) -> None:
+        """Zero all resident GDN states and KV caches and restore request validity."""
+        self._require_open()
+        for h in state.all_handles():
+            if not h.is_valid:
+                raise InvalidBufferHandleError(f"State handle {h.handle_id!r} was freed")
+            self._backend.reset_buffer(h, 0.0)
+        state.seq_pos = 0
+        state.is_valid = True
+        state.invalid_reason = None
+
+    def free_model_state(self, state: HybridDeviceState) -> None:
+        """Free all device buffers owned by `state`."""
+        for h in state.all_handles():
+            if h.is_valid:
+                try:
+                    self._backend.free_buffer(h)
+                except Exception:
+                    pass
+        state.gdn_conv_states.clear()
+        state.gdn_recurrent_states.clear()
+        state.attn_k_caches.clear()
+        state.attn_v_caches.clear()
+        state.is_valid = False
+        state.invalid_reason = "freed"
+
+    def snapshot_model_state(
+        self,
+        state: HybridDeviceState,
+        *,
+        allow_invalid: bool = False,
+    ) -> Qwen38RequestState:
+        """Copy resident device states back to host `Qwen38RequestState` (test inspection only)."""
+        self._require_open()
+        if not allow_invalid and not state.is_valid:
+            raise BackendError(f"HybridDeviceState is invalidated: {state.invalid_reason or 'error'}")
+        gdn_spec = GdnStateSpec.from_config(
+            self._config.gdn_config, conv_dtype=torch.float32, recurrent_dtype=torch.float32
+        )
+        kv_shape = (state.max_seq, self._config.num_key_value_heads, self._config.head_dim)
+        conv_dict: dict[int, torch.Tensor] = {}
+        rec_dict: dict[int, torch.Tensor] = {}
+        k_dict: dict[int, torch.Tensor] = {}
+        v_dict: dict[int, torch.Tensor] = {}
+        for idx, lt in enumerate(state.layer_types):
+            if lt == "linear_attention":
+                conv_dict[idx] = to_host_torch_tensor(
+                    self._backend.copy_d2h(state.gdn_conv_states[idx]),
+                    expected_shape=gdn_spec.conv_shape,
+                    expected_dtype="fp32",
+                )
+                rec_dict[idx] = to_host_torch_tensor(
+                    self._backend.copy_d2h(state.gdn_recurrent_states[idx]),
+                    expected_shape=gdn_spec.recurrent_shape,
+                    expected_dtype="fp32",
+                )
+            else:
+                k_dict[idx] = to_host_torch_tensor(
+                    self._backend.copy_d2h(state.attn_k_caches[idx]),
+                    expected_shape=kv_shape,
+                    expected_dtype="bf16",
+                )
+                v_dict[idx] = to_host_torch_tensor(
+                    self._backend.copy_d2h(state.attn_v_caches[idx]),
+                    expected_shape=kv_shape,
+                    expected_dtype="bf16",
+                )
+        spec = Qwen38StateSpec(
+            layer_types=state.layer_types,
+            max_seq=state.max_seq,
+            gdn_spec=gdn_spec,
+            kv_cache_shape=kv_shape,
+            kv_dtype=torch.bfloat16,
+        )
+        return Qwen38RequestState(
+            spec=spec,
+            conv_states=conv_dict,
+            recurrent_states=rec_dict,
+            k_caches=k_dict,
+            v_caches=v_dict,
+            seq_pos=state.seq_pos,
+            is_valid=state.is_valid,
+            invalid_reason=state.invalid_reason,
+        )
+
+    def _resolve_gdn_layer_weights(
+        self,
+        layer_weights: ResidentGdnLayerWeights | GdnDecoderLayerWeights,
+    ) -> tuple[ResidentGdnLayerWeights, bool]:
+        if isinstance(layer_weights, ResidentGdnLayerWeights):
+            return layer_weights, False
+        if isinstance(layer_weights, GdnDecoderLayerWeights):
+            res = alloc_decoder_layer_weights(self._backend, layer_weights, self._config)
+            assert isinstance(res, ResidentGdnLayerWeights)
+            return res, True
+        raise TypeError(
+            f"Expected ResidentGdnLayerWeights or GdnDecoderLayerWeights, got {type(layer_weights).__name__}"
+        )
+
+    def _resolve_attn_layer_weights(
+        self,
+        layer_weights: ResidentAttnLayerWeights | AttnDecoderLayerWeights,
+    ) -> tuple[ResidentAttnLayerWeights, bool]:
+        if isinstance(layer_weights, ResidentAttnLayerWeights):
+            return layer_weights, False
+        if isinstance(layer_weights, AttnDecoderLayerWeights):
+            res = alloc_decoder_layer_weights(self._backend, layer_weights, self._config)
+            assert isinstance(res, ResidentAttnLayerWeights)
+            return res, True
+        raise TypeError(
+            f"Expected ResidentAttnLayerWeights or AttnDecoderLayerWeights, got {type(layer_weights).__name__}"
+        )
+
+    def _run_gdn_decoder_block_device(
+        self,
+        hidden_buf: BufferHandle,
+        weights: ResidentGdnLayerWeights,
+        conv_state: BufferHandle,
+        recurrent_state: BufferHandle,
+        *,
+        tokens: int,
+        out_buf: BufferHandle | None = None,
+    ) -> tuple[BufferHandle, int, int]:
+        """Run one GDN Decoder Layer completely on device using distinct workspace handles."""
+        ws = self._ensure_activation_buffers(tokens)
+        target_out = hidden_buf if out_buf is None else out_buf
+        h2d = 0
+        d2h = 0
+
+        _, r1 = self._mlp_norm.rmsnorm_zero_centered(
+            hidden_buf,
+            weights.norms.input_layernorm,
+            out=ws.normed,
+            valid_t=tokens,
+            zero_centered=self._config.zero_centered_rmsnorm,
+            return_device_buffer=True,
+        )
+        h2d += int(r1.copy_bytes_h2d)
+        d2h += int(r1.copy_bytes_d2h)
+
+        if tokens == 1:
+            _, r2 = self._gdn_executor.forward_decode_step(
+                ws.normed,
+                weights.linear_attn,
+                conv_state=conv_state,
+                recurrent_state=recurrent_state,
+                out_buf=ws.mixer_out,
+                return_device_buffer=True,
+            )
+        else:
+            _, r2 = self._gdn_executor.forward_prefill_chunk(
+                ws.normed,
+                weights.linear_attn,
+                conv_state=conv_state,
+                recurrent_state=recurrent_state,
+                out_buf=ws.mixer_out,
+                return_device_buffer=True,
+            )
+        h2d += int(r2.copy_bytes_h2d)
+        d2h += int(r2.copy_bytes_d2h)
+
+        _, r3 = self._mlp_norm.residual_add(
+            hidden_buf, ws.mixer_out, out=ws.residual, return_device_buffer=True
+        )
+        h2d += int(r3.copy_bytes_h2d)
+        d2h += int(r3.copy_bytes_d2h)
+
+        _, r4 = self._mlp_norm.rmsnorm_zero_centered(
+            ws.residual,
+            weights.norms.post_attention_layernorm,
+            out=ws.normed,
+            valid_t=tokens,
+            zero_centered=self._config.zero_centered_rmsnorm,
+            return_device_buffer=True,
+        )
+        h2d += int(r4.copy_bytes_h2d)
+        d2h += int(r4.copy_bytes_d2h)
+
+        _, r5 = self._mlp_norm.swiglu_mlp(
+            ws.normed,
+            weights.mlp,
+            residual=ws.residual,
+            out=target_out,
+            valid_t=tokens,
+            return_device_buffer=True,
+        )
+        h2d += int(r5.copy_bytes_h2d)
+        d2h += int(r5.copy_bytes_d2h)
+
+        return target_out, h2d, d2h
+
+    def _run_attn_decoder_block_device(
+        self,
+        hidden_buf: BufferHandle,
+        weights: ResidentAttnLayerWeights,
+        k_cache: BufferHandle,
+        v_cache: BufferHandle,
+        *,
+        seq_pos: int,
+        tokens: int,
+        out_buf: BufferHandle | None = None,
+    ) -> tuple[BufferHandle, int, int]:
+        """Run one Full Attention Decoder Layer completely on device using distinct handles."""
+        ws = self._ensure_activation_buffers(tokens)
+        attn = self._ensure_attn_runner()
+        target_out = hidden_buf if out_buf is None else out_buf
+        h2d = 0
+        d2h = 0
+
+        _, r1 = self._mlp_norm.rmsnorm_zero_centered(
+            hidden_buf,
+            weights.norms.input_layernorm,
+            out=ws.normed,
+            valid_t=tokens,
+            zero_centered=self._config.zero_centered_rmsnorm,
+            return_device_buffer=True,
+        )
+        h2d += int(r1.copy_bytes_h2d)
+        d2h += int(r1.copy_bytes_d2h)
+
+        if tokens == 1:
+            _, r2 = attn.forward_decode_step(
+                ws.normed,
+                weights=weights.self_attn,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                seq_pos=seq_pos,
+                out_buf=ws.mixer_out,
+                return_device_buffer=True,
+            )
+        else:
+            _, r2 = attn.forward_prefill(
+                ws.normed,
+                weights=weights.self_attn,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                seq_pos=seq_pos,
+                out_buf=ws.mixer_out,
+                return_device_buffer=True,
+            )
+        h2d += int(r2.copy_bytes_h2d)
+        d2h += int(r2.copy_bytes_d2h)
+
+        _, r3 = self._mlp_norm.residual_add(
+            hidden_buf, ws.mixer_out, out=ws.residual, return_device_buffer=True
+        )
+        h2d += int(r3.copy_bytes_h2d)
+        d2h += int(r3.copy_bytes_d2h)
+
+        _, r4 = self._mlp_norm.rmsnorm_zero_centered(
+            ws.residual,
+            weights.norms.post_attention_layernorm,
+            out=ws.normed,
+            valid_t=tokens,
+            zero_centered=self._config.zero_centered_rmsnorm,
+            return_device_buffer=True,
+        )
+        h2d += int(r4.copy_bytes_h2d)
+        d2h += int(r4.copy_bytes_d2h)
+
+        _, r5 = self._mlp_norm.swiglu_mlp(
+            ws.normed,
+            weights.mlp,
+            residual=ws.residual,
+            out=target_out,
+            valid_t=tokens,
+            return_device_buffer=True,
+        )
+        h2d += int(r5.copy_bytes_h2d)
+        d2h += int(r5.copy_bytes_d2h)
+
+        return target_out, h2d, d2h
+
+    def run_gdn_layer_prefill(
+        self,
+        x: BufferHandle | HostArray,
+        layer_weights: ResidentGdnLayerWeights | GdnDecoderLayerWeights,
+        *,
+        conv_state: BufferHandle | None = None,
+        recurrent_state: BufferHandle | None = None,
+        initial_state: GdnRequestState | None = None,
+        layer_idx: int = 0,
+        return_device_buffer: bool = False,
+    ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
+        """Run one full GDN Decoder Layer for arbitrary `T` (64-token chunks + T=1 tail steps)."""
+        self._require_open()
+        res_w, owns_w = self._resolve_gdn_layer_weights(layer_weights)
+        c_buf, r_buf, slot = self._gdn_executor._resolve_state_handles(
+            layer_idx, conv_state, recurrent_state, initial_state
+        )
+        try:
+            cfg = self._config
+            ct = self._chunk_tokens
+            if isinstance(x, BufferHandle):
+                _validate_handle(x, "x", (int(x.shape[0]), cfg.hidden_size), "bf16")
+                seq_len = int(x.shape[0])
+                if return_device_buffer:
+                    if seq_len not in (1, ct):
+                        raise UnsupportedShapeError(
+                            f"return_device_buffer=True requires T in (1, {ct}), got {seq_len}"
+                        )
+                    self.prepare_decode() if seq_len == 1 else self.prepare_prefill()
+                    ws = self._ensure_activation_buffers(seq_len)
+                    t0 = time.perf_counter()
+                    out_b, h2d, d2h = self._run_gdn_decoder_block_device(
+                        x, res_w, c_buf, r_buf, tokens=seq_len, out_buf=ws.hidden
+                    )
+                    if slot is not None:
+                        slot.seq_pos += seq_len
+                    stats = self._backend.stats()
+                    return out_b, ExecutionResult(
+                        outputs={"out": out_b},
+                        host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                        device_time_ms=None,
+                        copy_bytes_h2d=h2d,
+                        copy_bytes_d2h=d2h,
+                        metadata={
+                            "mode": "gdn_layer_prefill",
+                            "seq_len": seq_len,
+                            "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                        },
+                    )
+                host_x = to_host_torch_tensor(
+                    self._backend.copy_d2h(x),
+                    expected_shape=(seq_len, cfg.hidden_size),
+                    expected_dtype="bf16",
+                )
+            else:
+                if return_device_buffer:
+                    raise UnsupportedShapeError("return_device_buffer=True requires BufferHandle x")
+                host_x = to_host_torch_tensor(x, expected_dtype="bf16")
+                if host_x.ndim != 2 or host_x.shape[0] <= 0 or host_x.shape[1] != cfg.hidden_size:
+                    raise UnsupportedShapeError(
+                        f"x must have shape [T>0, {cfg.hidden_size}], got {tuple(host_x.shape)}"
+                    )
+                seq_len = int(host_x.shape[0])
+
+            t0 = time.perf_counter()
+            full_end = (seq_len // ct) * ct
+            if full_end > 0:
+                self.prepare_prefill()
+            if full_end < seq_len:
+                self.prepare_decode()
+
+            chunks: list[torch.Tensor] = []
+            h2d_total = 0
+            d2h_total = 0
+            if full_end > 0:
+                ws_c = self._ensure_activation_buffers(ct)
+                for off in range(0, full_end, ct):
+                    chunk_host = host_x[off : off + ct].contiguous()
+                    self._backend.copy_h2d(ws_c.hidden, chunk_host)
+                    h2d_total += int(chunk_host.numel() * chunk_host.element_size())
+                    out_b, h2d, d2h = self._run_gdn_decoder_block_device(
+                        ws_c.hidden, res_w, c_buf, r_buf, tokens=ct, out_buf=ws_c.hidden
+                    )
+                    h2d_total += h2d
+                    d2h_total += d2h
+                    out_t = to_host_torch_tensor(
+                        self._backend.copy_d2h(out_b),
+                        expected_shape=(ct, cfg.hidden_size),
+                        expected_dtype="bf16",
+                    )
+                    d2h_total += int(out_t.numel() * out_t.element_size())
+                    chunks.append(out_t)
+
+            if full_end < seq_len:
+                ws_1 = self._ensure_activation_buffers(1)
+                for pos in range(full_end, seq_len):
+                    tok_host = host_x[pos : pos + 1].contiguous()
+                    self._backend.copy_h2d(ws_1.hidden, tok_host)
+                    h2d_total += int(tok_host.numel() * tok_host.element_size())
+                    out_b, h2d, d2h = self._run_gdn_decoder_block_device(
+                        ws_1.hidden, res_w, c_buf, r_buf, tokens=1, out_buf=ws_1.hidden
+                    )
+                    h2d_total += h2d
+                    d2h_total += d2h
+                    out_t = to_host_torch_tensor(
+                        self._backend.copy_d2h(out_b),
+                        expected_shape=(1, cfg.hidden_size),
+                        expected_dtype="bf16",
+                    )
+                    d2h_total += int(out_t.numel() * out_t.element_size())
+                    chunks.append(out_t)
+
+            if slot is not None:
+                slot.seq_pos += seq_len
+            out_full = torch.cat(chunks, dim=0)
+            stats = self._backend.stats()
+            return out_full, ExecutionResult(
+                outputs={"out": out_full},
+                host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                device_time_ms=None,
+                copy_bytes_h2d=h2d_total,
+                copy_bytes_d2h=d2h_total,
+                metadata={
+                    "mode": "gdn_layer_prefill",
+                    "seq_len": seq_len,
+                    "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                },
+            )
+        except Exception as exc:
+            if slot is not None:
+                slot.is_valid = False
+                slot.invalid_reason = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            if owns_w:
+                free_resident_layer_weights(self._backend, res_w)
+
+    def run_gdn_layer_decode_step(
+        self,
+        x_t: BufferHandle | HostArray,
+        layer_weights: ResidentGdnLayerWeights | GdnDecoderLayerWeights,
+        *,
+        conv_state: BufferHandle | None = None,
+        recurrent_state: BufferHandle | None = None,
+        layer_idx: int = 0,
+        return_device_buffer: bool = False,
+    ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
+        """Run one T=1 GDN Decoder Layer decode step."""
+        self._require_open()
+        self.prepare_decode()
+        res_w, owns_w = self._resolve_gdn_layer_weights(layer_weights)
+        c_buf, r_buf, slot = self._gdn_executor._resolve_state_handles(
+            layer_idx, conv_state, recurrent_state, None
+        )
+        try:
+            cfg = self._config
+            ws_1 = self._ensure_activation_buffers(1)
+            h2d_total = 0
+            if isinstance(x_t, BufferHandle):
+                _validate_handle(x_t, "x_t", (1, cfg.hidden_size), "bf16")
+                x_buf = x_t
+            else:
+                hx = to_host_torch_tensor(x_t, expected_shape=(1, cfg.hidden_size), expected_dtype="bf16")
+                self._backend.copy_h2d(ws_1.hidden, hx)
+                h2d_total += int(hx.numel() * hx.element_size())
+                x_buf = ws_1.hidden
+
+            t0 = time.perf_counter()
+            out_b, h2d, d2h = self._run_gdn_decoder_block_device(
+                x_buf, res_w, c_buf, r_buf, tokens=1, out_buf=ws_1.hidden
+            )
+            h2d_total += h2d
+            d2h_total = d2h
+            if slot is not None:
+                slot.seq_pos += 1
+            if return_device_buffer:
+                result_out: torch.Tensor | BufferHandle = out_b
+            else:
+                result_out = to_host_torch_tensor(
+                    self._backend.copy_d2h(out_b),
+                    expected_shape=(1, cfg.hidden_size),
+                    expected_dtype="bf16",
+                )
+                d2h_total += int(result_out.numel() * result_out.element_size())
+            stats = self._backend.stats()
+            return result_out, ExecutionResult(
+                outputs={"out": result_out},
+                host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                device_time_ms=None,
+                copy_bytes_h2d=h2d_total,
+                copy_bytes_d2h=d2h_total,
+                metadata={
+                    "mode": "gdn_layer_decode_t1",
+                    "seq_len": 1,
+                    "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                },
+            )
+        except Exception as exc:
+            if slot is not None:
+                slot.is_valid = False
+                slot.invalid_reason = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            if owns_w:
+                free_resident_layer_weights(self._backend, res_w)
+
+    def run_attn_layer_prefill(
+        self,
+        x: BufferHandle | HostArray,
+        layer_weights: ResidentAttnLayerWeights | AttnDecoderLayerWeights,
+        k_cache: BufferHandle | torch.Tensor,
+        v_cache: BufferHandle | torch.Tensor,
+        *,
+        seq_pos: int = 0,
+        return_device_buffer: bool = False,
+    ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
+        """Run one Full Attention Decoder Layer prefill (supports arbitrary T)."""
+        self._require_open()
+        cfg = self._config
+        ct = self._chunk_tokens
+        res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
+
+        owns_kv = False
+        if isinstance(k_cache, BufferHandle) and isinstance(v_cache, BufferHandle):
+            k_buf = k_cache
+            v_buf = v_cache
+            max_seq = int(k_buf.shape[0])
+        elif isinstance(k_cache, torch.Tensor) and isinstance(v_cache, torch.Tensor):
+            max_seq = int(k_cache.shape[0])
+            kv_shape = (max_seq, cfg.num_key_value_heads, cfg.head_dim)
+            k_host = to_host_torch_tensor(k_cache, expected_shape=kv_shape, expected_dtype="bf16")
+            v_host = to_host_torch_tensor(v_cache, expected_shape=kv_shape, expected_dtype="bf16")
+            k_buf = self._backend.alloc_buffer(BufferSpec(kv_shape, "bf16", "state"), init_data=k_host)
+            v_buf = self._backend.alloc_buffer(BufferSpec(kv_shape, "bf16", "state"), init_data=v_host)
+            owns_kv = True
+        else:
+            raise TypeError("k_cache and v_cache must both be BufferHandles or both be torch.Tensors")
+
+        try:
+            if isinstance(seq_pos, bool) or not isinstance(seq_pos, int) or seq_pos < 0:
+                raise UnsupportedShapeError(f"seq_pos must be non-negative int, got {seq_pos!r}")
+            if isinstance(x, BufferHandle):
+                _validate_handle(x, "x", (int(x.shape[0]), cfg.hidden_size), "bf16")
+                seq_len = int(x.shape[0])
+                if seq_pos + seq_len > max_seq:
+                    raise UnsupportedShapeError(
+                        f"KV cache capacity exceeded: seq_pos={seq_pos} + T={seq_len} > max_seq={max_seq}"
+                    )
+                if return_device_buffer:
+                    if seq_len not in (1, ct):
+                        raise UnsupportedShapeError(
+                            f"return_device_buffer=True requires T in (1, {ct}), got {seq_len}"
+                        )
+                    self.prepare_decode(max_seq=max_seq) if seq_len == 1 else self.prepare_prefill(max_seq=max_seq)
+                    ws = self._ensure_activation_buffers(seq_len)
+                    t0 = time.perf_counter()
+                    out_b, h2d, d2h = self._run_attn_decoder_block_device(
+                        x,
+                        res_w,
+                        k_buf,
+                        v_buf,
+                        seq_pos=seq_pos,
+                        tokens=seq_len,
+                        out_buf=ws.hidden,
+                    )
+                    stats = self._backend.stats()
+                    return out_b, ExecutionResult(
+                        outputs={"out": out_b},
+                        host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                        device_time_ms=None,
+                        copy_bytes_h2d=h2d,
+                        copy_bytes_d2h=d2h,
+                        metadata={
+                            "mode": "attn_layer_prefill",
+                            "seq_len": seq_len,
+                            "seq_pos_end": seq_pos + seq_len,
+                            "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                        },
+                    )
+                host_x = to_host_torch_tensor(
+                    self._backend.copy_d2h(x),
+                    expected_shape=(seq_len, cfg.hidden_size),
+                    expected_dtype="bf16",
+                )
+            else:
+                if return_device_buffer:
+                    raise UnsupportedShapeError("return_device_buffer=True requires BufferHandle x")
+                host_x = to_host_torch_tensor(x, expected_dtype="bf16")
+                if host_x.ndim != 2 or host_x.shape[0] <= 0 or host_x.shape[1] != cfg.hidden_size:
+                    raise UnsupportedShapeError(
+                        f"x must have shape [T>0, {cfg.hidden_size}], got {tuple(host_x.shape)}"
+                    )
+                seq_len = int(host_x.shape[0])
+                if seq_pos + seq_len > max_seq:
+                    raise UnsupportedShapeError(
+                        f"KV cache capacity exceeded: seq_pos={seq_pos} + T={seq_len} > max_seq={max_seq}"
+                    )
+
+            t0 = time.perf_counter()
+            full_end = (seq_len // ct) * ct
+            if full_end > 0:
+                self.prepare_prefill(max_seq=max_seq)
+            if full_end < seq_len:
+                self.prepare_decode(max_seq=max_seq)
+
+            chunks: list[torch.Tensor] = []
+            h2d_total = 0
+            d2h_total = 0
+            cur_pos = seq_pos
+
+            if full_end > 0:
+                ws_c = self._ensure_activation_buffers(ct)
+                for off in range(0, full_end, ct):
+                    chunk_host = host_x[off : off + ct].contiguous()
+                    self._backend.copy_h2d(ws_c.hidden, chunk_host)
+                    h2d_total += int(chunk_host.numel() * chunk_host.element_size())
+                    out_b, h2d, d2h = self._run_attn_decoder_block_device(
+                        ws_c.hidden,
+                        res_w,
+                        k_buf,
+                        v_buf,
+                        seq_pos=cur_pos,
+                        tokens=ct,
+                        out_buf=ws_c.hidden,
+                    )
+                    h2d_total += h2d
+                    d2h_total += d2h
+                    out_t = to_host_torch_tensor(
+                        self._backend.copy_d2h(out_b),
+                        expected_shape=(ct, cfg.hidden_size),
+                        expected_dtype="bf16",
+                    )
+                    d2h_total += int(out_t.numel() * out_t.element_size())
+                    chunks.append(out_t)
+                    cur_pos += ct
+
+            if full_end < seq_len:
+                ws_1 = self._ensure_activation_buffers(1)
+                for pos in range(full_end, seq_len):
+                    tok_host = host_x[pos : pos + 1].contiguous()
+                    self._backend.copy_h2d(ws_1.hidden, tok_host)
+                    h2d_total += int(tok_host.numel() * tok_host.element_size())
+                    out_b, h2d, d2h = self._run_attn_decoder_block_device(
+                        ws_1.hidden,
+                        res_w,
+                        k_buf,
+                        v_buf,
+                        seq_pos=cur_pos,
+                        tokens=1,
+                        out_buf=ws_1.hidden,
+                    )
+                    h2d_total += h2d
+                    d2h_total += d2h
+                    out_t = to_host_torch_tensor(
+                        self._backend.copy_d2h(out_b),
+                        expected_shape=(1, cfg.hidden_size),
+                        expected_dtype="bf16",
+                    )
+                    d2h_total += int(out_t.numel() * out_t.element_size())
+                    chunks.append(out_t)
+                    cur_pos += 1
+
+            if owns_kv:
+                assert isinstance(k_cache, torch.Tensor) and isinstance(v_cache, torch.Tensor)
+                k_cache.copy_(
+                    to_host_torch_tensor(
+                        self._backend.copy_d2h(k_buf),
+                        expected_shape=tuple(k_cache.shape),
+                        expected_dtype="bf16",
+                    )
+                )
+                v_cache.copy_(
+                    to_host_torch_tensor(
+                        self._backend.copy_d2h(v_buf),
+                        expected_shape=tuple(v_cache.shape),
+                        expected_dtype="bf16",
+                    )
+                )
+
+            out_full = torch.cat(chunks, dim=0)
+            stats = self._backend.stats()
+            return out_full, ExecutionResult(
+                outputs={"out": out_full},
+                host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                device_time_ms=None,
+                copy_bytes_h2d=h2d_total,
+                copy_bytes_d2h=d2h_total,
+                metadata={
+                    "mode": "attn_layer_prefill",
+                    "seq_len": seq_len,
+                    "seq_pos_end": cur_pos,
+                    "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                },
+            )
+        finally:
+            if owns_w:
+                free_resident_layer_weights(self._backend, res_w)
+            if owns_kv:
+                if k_buf.is_valid:
+                    self._backend.free_buffer(k_buf)
+                if v_buf.is_valid:
+                    self._backend.free_buffer(v_buf)
+
+    def run_attn_layer_decode_step(
+        self,
+        x_t: BufferHandle | HostArray,
+        layer_weights: ResidentAttnLayerWeights | AttnDecoderLayerWeights,
+        k_cache: BufferHandle,
+        v_cache: BufferHandle,
+        *,
+        seq_pos: int,
+        return_device_buffer: bool = False,
+    ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
+        """Run one T=1 Full Attention Decoder Layer decode step."""
+        self._require_open()
+        if isinstance(seq_pos, bool) or not isinstance(seq_pos, int) or seq_pos < 0:
+            raise UnsupportedShapeError(f"seq_pos must be non-negative int, got {seq_pos!r}")
+        max_seq = int(k_cache.shape[0])
+        if seq_pos + 1 > max_seq:
+            raise UnsupportedShapeError(
+                f"KV cache capacity exceeded: seq_pos={seq_pos} + 1 > max_seq={max_seq}"
+            )
+        self.prepare_decode(max_seq=max_seq)
+        res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
+        try:
+            cfg = self._config
+            ws_1 = self._ensure_activation_buffers(1)
+            h2d_total = 0
+            if isinstance(x_t, BufferHandle):
+                _validate_handle(x_t, "x_t", (1, cfg.hidden_size), "bf16")
+                x_buf = x_t
+            else:
+                hx = to_host_torch_tensor(x_t, expected_shape=(1, cfg.hidden_size), expected_dtype="bf16")
+                self._backend.copy_h2d(ws_1.hidden, hx)
+                h2d_total += int(hx.numel() * hx.element_size())
+                x_buf = ws_1.hidden
+
+            t0 = time.perf_counter()
+            out_b, h2d, d2h = self._run_attn_decoder_block_device(
+                x_buf, res_w, k_cache, v_cache, seq_pos=seq_pos, tokens=1, out_buf=ws_1.hidden
+            )
+            h2d_total += h2d
+            d2h_total = d2h
+            if return_device_buffer:
+                result_out: torch.Tensor | BufferHandle = out_b
+            else:
+                result_out = to_host_torch_tensor(
+                    self._backend.copy_d2h(out_b),
+                    expected_shape=(1, cfg.hidden_size),
+                    expected_dtype="bf16",
+                )
+                d2h_total += int(result_out.numel() * result_out.element_size())
+            stats = self._backend.stats()
+            return result_out, ExecutionResult(
+                outputs={"out": result_out},
+                host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                device_time_ms=None,
+                copy_bytes_h2d=h2d_total,
+                copy_bytes_d2h=d2h_total,
+                metadata={
+                    "mode": "attn_layer_decode_t1",
+                    "seq_len": 1,
+                    "seq_pos": seq_pos,
+                    "next_seq_pos": seq_pos + 1,
+                    "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                },
+            )
+        finally:
+            if owns_w:
+                free_resident_layer_weights(self._backend, res_w)
+
+    def _validate_layers_and_state(
+        self,
+        layers_weights: Sequence[ResidentGdnLayerWeights | ResidentAttnLayerWeights],
+        state: HybridDeviceState,
+        add_tokens: int,
+    ) -> None:
+        if not state.is_valid:
+            raise BackendError(
+                f"HybridDeviceState is invalidated ({state.invalid_reason or 'error'}); "
+                "call reset_model_state() before reuse"
+            )
+        if len(layers_weights) != len(state.layer_types):
+            raise ValueError(
+                f"Expected {len(state.layer_types)} layers, got {len(layers_weights)}"
+            )
+        for idx, (lt, lw) in enumerate(zip(state.layer_types, layers_weights)):
+            if lt == "linear_attention" and not isinstance(lw, ResidentGdnLayerWeights):
+                raise TypeError(f"Layer {idx} expects ResidentGdnLayerWeights, got {type(lw).__name__}")
+            if lt == "full_attention" and not isinstance(lw, ResidentAttnLayerWeights):
+                raise TypeError(f"Layer {idx} expects ResidentAttnLayerWeights, got {type(lw).__name__}")
+        for h in state.all_handles():
+            if not h.is_valid:
+                state.is_valid = False
+                state.invalid_reason = f"state buffer {h.handle_id!r} invalidated"
+                raise InvalidBufferHandleError(state.invalid_reason)
+        if state.seq_pos + add_tokens > state.max_seq:
+            state.is_valid = False
+            state.invalid_reason = (
+                f"capacity overflow: seq_pos={state.seq_pos} + add={add_tokens} > max_seq={state.max_seq}"
+            )
+            raise UnsupportedShapeError(state.invalid_reason)
+
+    def _run_all_layers_device_step(
+        self,
+        hidden_buf: BufferHandle,
+        layers_weights: Sequence[ResidentGdnLayerWeights | ResidentAttnLayerWeights],
+        state: HybridDeviceState,
+        *,
+        seq_pos: int,
+        tokens: int,
+    ) -> tuple[BufferHandle, int, int]:
+        """Run all layers on device keeping hidden states 100% resident (`inter_layer h2d/d2h == 0`)."""
+        cur = hidden_buf
+        inter_h2d = 0
+        inter_d2h = 0
+        for idx, (lt, lw) in enumerate(zip(state.layer_types, layers_weights)):
+            if lt == "linear_attention":
+                assert isinstance(lw, ResidentGdnLayerWeights)
+                cur, h2d, d2h = self._run_gdn_decoder_block_device(
+                    cur,
+                    lw,
+                    state.gdn_conv_states[idx],
+                    state.gdn_recurrent_states[idx],
+                    tokens=tokens,
+                    out_buf=cur,
+                )
+            else:
+                assert isinstance(lw, ResidentAttnLayerWeights)
+                cur, h2d, d2h = self._run_attn_decoder_block_device(
+                    cur,
+                    lw,
+                    state.attn_k_caches[idx],
+                    state.attn_v_caches[idx],
+                    seq_pos=seq_pos,
+                    tokens=tokens,
+                    out_buf=cur,
+                )
+            inter_h2d += h2d
+            inter_d2h += d2h
+        return cur, inter_h2d, inter_d2h
+
+    def prefill_layers(
+        self,
+        x: BufferHandle | HostArray,
+        layers_weights: Sequence[ResidentGdnLayerWeights | ResidentAttnLayerWeights],
+        state: HybridDeviceState,
+        *,
+        return_device_buffer: bool = False,
+    ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
+        """Run device-resident prefill across a sequence of hybrid GDN + FullAttn layers."""
+        self._require_open()
+        cfg = self._config
+        ct = self._chunk_tokens
+
+        if isinstance(x, BufferHandle):
+            _validate_handle(x, "x", (int(x.shape[0]), cfg.hidden_size), "bf16")
+            seq_len = int(x.shape[0])
+        else:
+            host_check = to_host_torch_tensor(x, expected_dtype="bf16")
+            if host_check.ndim != 2 or host_check.shape[0] <= 0 or host_check.shape[1] != cfg.hidden_size:
+                raise UnsupportedShapeError(
+                    f"x must have shape [T>0, {cfg.hidden_size}], got {tuple(host_check.shape)}"
+                )
+            seq_len = int(host_check.shape[0])
+            x = host_check
+
+        self._validate_layers_and_state(layers_weights, state, seq_len)
+
+        try:
+            t0 = time.perf_counter()
+            if isinstance(x, BufferHandle):
+                if return_device_buffer:
+                    if seq_len not in (1, ct):
+                        raise UnsupportedShapeError(
+                            f"return_device_buffer=True requires T in (1, {ct}), got {seq_len}"
+                        )
+                    self.prepare_decode(max_seq=state.max_seq) if seq_len == 1 else self.prepare_prefill(max_seq=state.max_seq)
+                    ws = self._ensure_activation_buffers(seq_len)
+                    # Copy into ws.hidden only if x is not already ws.hidden? No: run in-place on ws.hidden or x!
+                    # To keep caller's input BufferHandle untouched if desired, stage into ws.hidden if x != ws.hidden?
+                    # Actually, running directly from x into ws.hidden on layer 0 preserves caller's x AND avoids H2D!
+                    first_out = ws.hidden
+                    cur = first_out
+                    inter_h2d = 0
+                    inter_d2h = 0
+                    for idx, (lt, lw) in enumerate(zip(state.layer_types, layers_weights)):
+                        src_buf = x if idx == 0 else cur
+                        if lt == "linear_attention":
+                            assert isinstance(lw, ResidentGdnLayerWeights)
+                            cur, h2d, d2h = self._run_gdn_decoder_block_device(
+                                src_buf,
+                                lw,
+                                state.gdn_conv_states[idx],
+                                state.gdn_recurrent_states[idx],
+                                tokens=seq_len,
+                                out_buf=first_out,
+                            )
+                        else:
+                            assert isinstance(lw, ResidentAttnLayerWeights)
+                            cur, h2d, d2h = self._run_attn_decoder_block_device(
+                                src_buf,
+                                lw,
+                                state.attn_k_caches[idx],
+                                state.attn_v_caches[idx],
+                                seq_pos=state.seq_pos,
+                                tokens=seq_len,
+                                out_buf=first_out,
+                            )
+                        inter_h2d += h2d
+                        inter_d2h += d2h
+                    state.seq_pos += seq_len
+                    stats = self._backend.stats()
+                    return cur, ExecutionResult(
+                        outputs={"out": cur},
+                        host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                        device_time_ms=None,
+                        copy_bytes_h2d=inter_h2d,
+                        copy_bytes_d2h=inter_d2h,
+                        metadata={
+                            "mode": "layers_prefill",
+                            "seq_len": seq_len,
+                            "seq_pos": state.seq_pos,
+                            "inter_layer_h2d_bytes": inter_h2d,
+                            "inter_layer_d2h_bytes": inter_d2h,
+                            "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                        },
+                    )
+                host_x = to_host_torch_tensor(
+                    self._backend.copy_d2h(x),
+                    expected_shape=(seq_len, cfg.hidden_size),
+                    expected_dtype="bf16",
+                )
+            else:
+                if return_device_buffer:
+                    raise UnsupportedShapeError("return_device_buffer=True requires BufferHandle x")
+                host_x = x
+
+            full_end = (seq_len // ct) * ct
+            if full_end > 0:
+                self.prepare_prefill(max_seq=state.max_seq)
+            if full_end < seq_len:
+                self.prepare_decode(max_seq=state.max_seq)
+
+            chunks_out: list[torch.Tensor] = []
+            boundary_h2d = 0
+            boundary_d2h = 0
+            inter_h2d_total = 0
+            inter_d2h_total = 0
+            cur_pos = state.seq_pos
+
+            if full_end > 0:
+                ws_c = self._ensure_activation_buffers(ct)
+                for off in range(0, full_end, ct):
+                    chunk_host = host_x[off : off + ct].contiguous()
+                    self._backend.copy_h2d(ws_c.hidden, chunk_host)
+                    boundary_h2d += int(chunk_host.numel() * chunk_host.element_size())
+                    out_b, ih2d, id2h = self._run_all_layers_device_step(
+                        ws_c.hidden, layers_weights, state, seq_pos=cur_pos, tokens=ct
+                    )
+                    inter_h2d_total += ih2d
+                    inter_d2h_total += id2h
+                    out_t = to_host_torch_tensor(
+                        self._backend.copy_d2h(out_b),
+                        expected_shape=(ct, cfg.hidden_size),
+                        expected_dtype="bf16",
+                    )
+                    boundary_d2h += int(out_t.numel() * out_t.element_size())
+                    chunks_out.append(out_t)
+                    cur_pos += ct
+
+            if full_end < seq_len:
+                ws_1 = self._ensure_activation_buffers(1)
+                for pos in range(full_end, seq_len):
+                    tok_host = host_x[pos : pos + 1].contiguous()
+                    self._backend.copy_h2d(ws_1.hidden, tok_host)
+                    boundary_h2d += int(tok_host.numel() * tok_host.element_size())
+                    out_b, ih2d, id2h = self._run_all_layers_device_step(
+                        ws_1.hidden, layers_weights, state, seq_pos=cur_pos, tokens=1
+                    )
+                    inter_h2d_total += ih2d
+                    inter_d2h_total += id2h
+                    out_t = to_host_torch_tensor(
+                        self._backend.copy_d2h(out_b),
+                        expected_shape=(1, cfg.hidden_size),
+                        expected_dtype="bf16",
+                    )
+                    boundary_d2h += int(out_t.numel() * out_t.element_size())
+                    chunks_out.append(out_t)
+                    cur_pos += 1
+
+            state.seq_pos = cur_pos
+            out_full = torch.cat(chunks_out, dim=0)
+            stats = self._backend.stats()
+            return out_full, ExecutionResult(
+                outputs={"out": out_full},
+                host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                device_time_ms=None,
+                copy_bytes_h2d=boundary_h2d + inter_h2d_total,
+                copy_bytes_d2h=boundary_d2h + inter_d2h_total,
+                metadata={
+                    "mode": "layers_prefill",
+                    "seq_len": seq_len,
+                    "seq_pos": state.seq_pos,
+                    "full_chunks": full_end // ct,
+                    "tail_decode_steps": seq_len - full_end,
+                    "inter_layer_h2d_bytes": inter_h2d_total,
+                    "inter_layer_d2h_bytes": inter_d2h_total,
+                    "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                },
+            )
+        except Exception as exc:
+            state.is_valid = False
+            state.invalid_reason = f"{type(exc).__name__}: {exc}"
+            raise
+
+    def decode_step_layers(
+        self,
+        x_t: BufferHandle | HostArray,
+        layers_weights: Sequence[ResidentGdnLayerWeights | ResidentAttnLayerWeights],
+        state: HybridDeviceState,
+        *,
+        return_device_buffer: bool = False,
+    ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
+        """Run one T=1 device-resident decode step across all hybrid layers."""
+        self._require_open()
+        cfg = self._config
+        self._validate_layers_and_state(layers_weights, state, 1)
+
+        try:
+            self.prepare_decode(max_seq=state.max_seq)
+            ws_1 = self._ensure_activation_buffers(1)
+            boundary_h2d = 0
+            if isinstance(x_t, BufferHandle):
+                _validate_handle(x_t, "x_t", (1, cfg.hidden_size), "bf16")
+                first_in = x_t
+            else:
+                hx = to_host_torch_tensor(x_t, expected_shape=(1, cfg.hidden_size), expected_dtype="bf16")
+                self._backend.copy_h2d(ws_1.hidden, hx)
+                boundary_h2d += int(hx.numel() * hx.element_size())
+                first_in = ws_1.hidden
+
+            t0 = time.perf_counter()
+            cur = ws_1.hidden
+            inter_h2d = 0
+            inter_d2h = 0
+            for idx, (lt, lw) in enumerate(zip(state.layer_types, layers_weights)):
+                src_buf = first_in if idx == 0 else cur
+                if lt == "linear_attention":
+                    assert isinstance(lw, ResidentGdnLayerWeights)
+                    cur, h2d, d2h = self._run_gdn_decoder_block_device(
+                        src_buf,
+                        lw,
+                        state.gdn_conv_states[idx],
+                        state.gdn_recurrent_states[idx],
+                        tokens=1,
+                        out_buf=ws_1.hidden,
+                    )
+                else:
+                    assert isinstance(lw, ResidentAttnLayerWeights)
+                    cur, h2d, d2h = self._run_attn_decoder_block_device(
+                        src_buf,
+                        lw,
+                        state.attn_k_caches[idx],
+                        state.attn_v_caches[idx],
+                        seq_pos=state.seq_pos,
+                        tokens=1,
+                        out_buf=ws_1.hidden,
+                    )
+                inter_h2d += h2d
+                inter_d2h += d2h
+
+            state.seq_pos += 1
+            boundary_d2h = 0
+            if return_device_buffer:
+                result_out: torch.Tensor | BufferHandle = cur
+            else:
+                result_out = to_host_torch_tensor(
+                    self._backend.copy_d2h(cur),
+                    expected_shape=(1, cfg.hidden_size),
+                    expected_dtype="bf16",
+                )
+                boundary_d2h = int(result_out.numel() * result_out.element_size())
+
+            stats = self._backend.stats()
+            return result_out, ExecutionResult(
+                outputs={"out": result_out},
+                host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                device_time_ms=None,
+                copy_bytes_h2d=boundary_h2d + inter_h2d,
+                copy_bytes_d2h=boundary_d2h + inter_d2h,
+                metadata={
+                    "mode": "layers_decode_t1",
+                    "seq_len": 1,
+                    "seq_pos": state.seq_pos,
+                    "inter_layer_h2d_bytes": inter_h2d,
+                    "inter_layer_d2h_bytes": inter_d2h,
+                    "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                },
+            )
+        except Exception as exc:
+            state.is_valid = False
+            state.invalid_reason = f"{type(exc).__name__}: {exc}"
+            raise
+
+    def close(self) -> None:
+        """Close owned sub-runners and free activation workspace handles."""
+        if self._closed:
+            return
+        try:
+            if not bool(self._backend.stats().get("poisoned", False)):
+                for bufs in self._activation_buffers.values():
+                    for h in bufs.all_handles():
+                        if h.is_valid:
+                            try:
+                                self._backend.free_buffer(h)
+                            except Exception:
+                                pass
+                if self._attn_runner is not None:
+                    self._attn_runner.close()
+                self._gdn_executor.close()
+                self._mlp_norm.close()
+        finally:
+            self._activation_buffers.clear()
+            self._attn_runner = None
+            self._closed = True
+            if self._owns_backend:
+                self._backend.close()
+
+
+__all__ = [
+    "DEFAULT_DECODER_CHUNK_TOKENS",
+    "HybridDeviceState",
+    "PyPTODecoderLayerRunner",
+    "PyPTOGdnSharedExecutor",
+    "ResidentAttnLayerWeights",
+    "ResidentDecoderNormWeights",
+    "ResidentGdnLayerWeights",
+    "alloc_decoder_layer_weights",
+    "alloc_gdn_weights",
+    "free_gdn_weights",
+    "free_resident_layer_weights",
+]

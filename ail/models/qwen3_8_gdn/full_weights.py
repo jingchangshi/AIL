@@ -380,15 +380,39 @@ def make_synthetic_model_weights(
 def _default_http_get(url: str, byte_range: tuple[int, int] | None = None) -> bytes:
     headers: dict[str, str] = {}
     if byte_range is not None:
-        headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+        lo, hi = int(byte_range[0]), int(byte_range[1])
+        if lo < 0 or hi < lo:
+            raise ValueError(f"Invalid HTTP byte range {byte_range!r} for {url}")
+        headers["Range"] = f"bytes={lo}-{hi}"
     request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=120) as response:
-        if byte_range is not None and response.status != 206:
-            raise RuntimeError(
-                f"HTTP Range request not honoured (status={response.status}) for {url}; "
-                "refusing full shard download"
-            )
-        return response.read()
+        if byte_range is not None:
+            if response.status != 206:
+                raise RuntimeError(
+                    f"HTTP Range request not honoured (status={response.status}) for {url}; "
+                    "refusing full shard download"
+                )
+            content_range = (response.headers.get("Content-Range") or "").strip()
+            expected_prefix = f"bytes {byte_range[0]}-{byte_range[1]}/"
+            if not content_range.startswith(expected_prefix):
+                raise RuntimeError(
+                    f"HTTP 206 Content-Range mismatch for {url}: got {content_range!r}, "
+                    f"expected prefix {expected_prefix!r}"
+                )
+            suffix = content_range[len(expected_prefix) :]
+            if suffix != "*" and (not suffix.isdigit() or int(suffix) <= byte_range[1]):
+                raise RuntimeError(
+                    f"HTTP 206 Content-Range total size invalid for {url}: {content_range!r}"
+                )
+        payload = response.read()
+        if byte_range is not None:
+            expected_len = byte_range[1] - byte_range[0] + 1
+            if len(payload) != expected_len:
+                raise RuntimeError(
+                    f"HTTP 206 payload length mismatch for {url}: got {len(payload)} bytes != "
+                    f"expected {expected_len} bytes"
+                )
+        return payload
 
 
 def plan_range_from_headers(
