@@ -713,14 +713,15 @@ class PyPTOGdnDecode:
             samples,
         )
 
-    def prepare(self) -> None:
-        """Compile and register all T=1 decode programs once for resident reuse."""
+    def prepare(self, *, compile_standalone_units: bool = True) -> None:
+        """Compile and register T=1 decode programs once for resident reuse."""
         if self._decode_program is None or not self._decode_program.is_registered:
             self._decode_program = self._compile_and_register_decode()
-        if self._short_conv_program is None or not self._short_conv_program.is_registered:
-            self._short_conv_program = self._compile_and_register_short_conv()
-        if self._delta_rule_program is None or not self._delta_rule_program.is_registered:
-            self._delta_rule_program = self._compile_and_register_delta_rule()
+        if compile_standalone_units:
+            if self._short_conv_program is None or not self._short_conv_program.is_registered:
+                self._short_conv_program = self._compile_and_register_short_conv()
+            if self._delta_rule_program is None or not self._delta_rule_program.is_registered:
+                self._delta_rule_program = self._compile_and_register_delta_rule()
 
     def run_decode_step(
         self,
