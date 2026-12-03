@@ -404,6 +404,18 @@ def test_load_cached_layer0_gdn_weights_and_manifest_validation(tmp_path: Path) 
     with pytest.raises(ValueError, match="revision mismatch"):
         load_cached_layer0_gdn_weights(pt_path, mf_path, cfg=cfg)
 
+    # Duplicate tensor entry rejected even if set(names) matches
+    dup_tensors = list(manifest["tensors"])
+    dup_tensors.append(dict(dup_tensors[0]))
+    dup_mf = dict(
+        manifest,
+        tensors=dup_tensors,
+        totalTensorBytes=int(manifest["totalTensorBytes"]) + int(dup_tensors[0]["bytes"]),
+    )
+    mf_path.write_text(json.dumps(dup_mf), encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate tensor"):
+        load_cached_layer0_gdn_weights(pt_path, mf_path, cfg=cfg)
+
     # Also verify real cached Layer 0 weights if present on host.
     real_pt, real_mf = _resolve_cached_layer0_paths()
     if real_pt.is_file() and real_mf.is_file():
@@ -488,6 +500,130 @@ def test_streaming_safetensors_loader_and_slice_loader(
     bad_loader = StreamingSafetensorsLoader(tmp_path, cfg, expected_revision="wrong-rev")
     with pytest.raises(ValueError, match="revision"):
         bad_loader.inspect_text_manifest()
+
+
+@pytest.mark.cpu
+def test_load_p2_layer_slice_weights_option_b_pt_manifests(tmp_path: Path) -> None:
+    cfg = make_test_full_config()
+    model_w = make_synthetic_model_weights(cfg, seed=91)
+    pt_dir = tmp_path / "opt_b"
+    pt_dir.mkdir()
+
+    def _save_with_manifest(
+        pt_name: str,
+        mf_name: str,
+        tensors: dict[str, torch.Tensor],
+        *,
+        group: str,
+        layer: int,
+        mixer: str | None = None,
+    ) -> tuple[Path, dict[str, object]]:
+        pt_file = pt_dir / pt_name
+        torch.save(tensors, pt_file)
+        sha = hashlib.sha256(pt_file.read_bytes()).hexdigest()
+        total_bytes = sum(t.numel() * t.element_size() for t in tensors.values())
+        manifest: dict[str, object] = {
+            "repo": QWEN3_8_27B_BF16_REPO,
+            "revision": QWEN3_8_27B_BF16_REVISION,
+            "group": group,
+            "layer": layer,
+            "totalTensorBytes": total_bytes,
+            "outputSha256": sha,
+            "tensors": [
+                {
+                    "name": name,
+                    "shape": list(tensor.shape),
+                    "dtype": str(tensor.dtype),
+                    "bytes": tensor.numel() * tensor.element_size(),
+                }
+                for name, tensor in sorted(tensors.items())
+            ],
+        }
+        if mixer is not None:
+            manifest["mixer"] = mixer
+        (pt_dir / mf_name).write_text(json.dumps(manifest), encoding="utf-8")
+        return pt_file, manifest
+
+    l0_gdn = model_w.layers[0].linear_attn.as_dict()
+    _save_with_manifest(
+        "linear_attn_layer0.pt",
+        "linear_attn_layer0.manifest.json",
+        l0_gdn,
+        group="linear_attn",
+        layer=0,
+        mixer="linear_attn",
+    )
+    l0_prefix = "model.language_model.layers.0."
+    _save_with_manifest(
+        "layer0_norms.pt",
+        "layer0_norms.manifest.json",
+        {
+            l0_prefix + "input_layernorm.weight": model_w.layers[0].norms.input_layernorm,
+            l0_prefix + "post_attention_layernorm.weight": model_w.layers[0].norms.post_attention_layernorm,
+        },
+        group="norms",
+        layer=0,
+    )
+    _save_with_manifest(
+        "layer0_mlp.pt",
+        "layer0_mlp.manifest.json",
+        {l0_prefix + "mlp." + k: v for k, v in model_w.layers[0].mlp.as_dict().items()},
+        group="mlp",
+        layer=0,
+    )
+    for idx in (1, 2, 3):
+        lw = model_w.layers[idx]
+        p = f"model.language_model.layers.{idx}."
+        payload: dict[str, torch.Tensor] = {
+            p + "input_layernorm.weight": lw.norms.input_layernorm,
+            p + "post_attention_layernorm.weight": lw.norms.post_attention_layernorm,
+        }
+        for k, v in lw.mlp.as_dict().items():
+            payload[p + "mlp." + k] = v
+        if isinstance(lw, GdnDecoderLayerWeights):
+            for k, v in lw.linear_attn.as_dict().items():
+                payload[p + "linear_attn." + k] = v
+        else:
+            for k, v in lw.self_attn.as_dict().items():
+                payload[p + "self_attn." + k] = v
+        _save_with_manifest(
+            f"layer{idx}.pt",
+            f"layer{idx}.manifest.json",
+            payload,
+            group="full_layer",
+            layer=idx,
+        )
+
+    loaded = load_p2_layer_slice_weights(pt_dir, layer_indices=(0, 1, 2, 3), cfg=cfg)
+    assert isinstance(loaded[0], GdnDecoderLayerWeights)
+    assert isinstance(loaded[1], GdnDecoderLayerWeights)
+    assert isinstance(loaded[2], GdnDecoderLayerWeights)
+    assert isinstance(loaded[3], AttnDecoderLayerWeights)
+    assert torch.equal(loaded[0].norms.input_layernorm, model_w.layers[0].norms.input_layernorm)
+    assert torch.equal(loaded[3].self_attn.q_proj, model_w.layers[3].self_attn.q_proj)
+
+    # Wrong revision in slice manifest rejected
+    with pytest.raises(ValueError, match="revision"):
+        load_p2_layer_slice_weights(pt_dir, layer_indices=(0, 1, 2, 3), cfg=cfg, expected_revision="bad-rev")
+
+    # Tampered SHA-256 in slice manifest rejected
+    l3_mf = pt_dir / "layer3.manifest.json"
+    orig_l3_mf = l3_mf.read_text(encoding="utf-8")
+    l3_data = json.loads(orig_l3_mf)
+    l3_data["outputSha256"] = "0" * 64
+    l3_mf.write_text(json.dumps(l3_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_p2_layer_slice_weights(pt_dir, layer_indices=(3,), cfg=cfg)
+
+    # Duplicate tensor entry in slice manifest rejected
+    l3_mf.write_text(orig_l3_mf, encoding="utf-8")
+    l3_dup = json.loads(orig_l3_mf)
+    first_entry = dict(l3_dup["tensors"][0])
+    l3_dup["tensors"].append(first_entry)
+    l3_dup["totalTensorBytes"] = int(l3_dup["totalTensorBytes"]) + int(first_entry["bytes"])
+    l3_mf.write_text(json.dumps(l3_dup), encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate tensor"):
+        load_p2_layer_slice_weights(pt_dir, layer_indices=(3,), cfg=cfg)
 
 
 @pytest.mark.cpu

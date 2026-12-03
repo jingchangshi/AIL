@@ -274,6 +274,8 @@ def load_cached_layer0_gdn_weights(
             if not isinstance(item, dict):
                 raise ValueError(f"Invalid tensor entry in manifest: {item!r}")
             tname = str(item.get("name", ""))
+            if tname in seen_names:
+                raise ValueError(f"Duplicate tensor {tname!r} in Layer 0 manifest")
             seen_names.add(tname)
             spec = expected_specs.get(tname)
             if spec is None:
@@ -292,9 +294,10 @@ def load_cached_layer0_gdn_weights(
                     f"Manifest bytes mismatch for {tname!r}: {tbytes} != {spec.expected_bytes}"
                 )
             total_manifest_bytes += tbytes
-        if seen_names != set(expected_specs):
+        if len(manifest_tensors) != len(expected_specs) or seen_names != set(expected_specs):
             raise ValueError(
-                f"Manifest tensor inventory mismatch: missing={sorted(set(expected_specs) - seen_names)}"
+                f"Manifest tensor inventory mismatch: count={len(manifest_tensors)}/{len(expected_specs)}, "
+                f"missing={sorted(set(expected_specs) - seen_names)}"
             )
         if int(manifest.get("totalTensorBytes", -1)) != total_manifest_bytes:
             raise ValueError(
@@ -405,6 +408,128 @@ def _load_pt_dict(path: Path) -> dict[str, torch.Tensor]:
             raise ValueError(f"Expected str->Tensor entries in {path}")
         out[k] = v
     return out
+
+
+def _infer_slice_group_from_filename(pt_name: str, layer_idx: int) -> str | None:
+    mapping = {
+        f"layer{layer_idx}.pt": "full_layer",
+        f"layer{layer_idx}_norms.pt": "norms",
+        f"layer{layer_idx}_mlp.pt": "mlp",
+        f"layer{layer_idx}_linear_attn.pt": "linear_attn",
+        f"layer{layer_idx}_self_attn.pt": "self_attn",
+    }
+    return mapping.get(pt_name)
+
+
+def _verify_pt_slice_manifest(
+    pt_file: Path,
+    *,
+    cfg: Qwen38FullConfig,
+    layer_idx: int,
+    expected_repo: str,
+    expected_revision: str | None,
+    verify_sha256: bool,
+) -> None:
+    manifest_path = pt_file.with_suffix(".manifest.json")
+    if not manifest_path.is_file():
+        if verify_sha256:
+            raise FileNotFoundError(
+                f"Manifest required for SHA-256 verification not found next to {pt_file}: {manifest_path}"
+            )
+        return
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Expected JSON dict in {manifest_path}")
+    if manifest.get("repo") != expected_repo:
+        raise ValueError(
+            f"Slice manifest repo mismatch in {manifest_path}: "
+            f"got {manifest.get('repo')!r}, expected {expected_repo!r}"
+        )
+    if expected_revision is not None and manifest.get("revision") != expected_revision:
+        raise ValueError(
+            f"Slice manifest revision mismatch in {manifest_path}: "
+            f"got {manifest.get('revision')!r}, expected {expected_revision!r}"
+        )
+    if manifest.get("layer") != layer_idx:
+        raise ValueError(
+            f"Slice manifest layer mismatch in {manifest_path}: "
+            f"got {manifest.get('layer')!r}, expected {layer_idx!r}"
+        )
+    if verify_sha256:
+        expected_sha = manifest.get("outputSha256")
+        if not isinstance(expected_sha, str) or not expected_sha:
+            raise ValueError(f"Slice manifest {manifest_path} missing outputSha256")
+        actual_sha = _compute_file_sha256(pt_file)
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"SHA-256 mismatch for {pt_file}: got {actual_sha}, expected {expected_sha}"
+            )
+
+    group_raw = manifest.get("group") or _infer_slice_group_from_filename(pt_file.name, layer_idx)
+    if not isinstance(group_raw, str) or group_raw not in (
+        "norms",
+        "mlp",
+        "linear_attn",
+        "self_attn",
+        "full_layer",
+    ):
+        raise ValueError(f"Slice manifest {manifest_path} has invalid group {group_raw!r}")
+
+    manifest_tensors = manifest.get("tensors")
+    if not isinstance(manifest_tensors, list):
+        raise ValueError(f"Slice manifest {manifest_path} missing 'tensors' list")
+
+    expected_list = list(expected_group_tensor_specs(cfg, group_raw, layer=layer_idx))
+    if (
+        group_raw == "full_layer"
+        and layer_idx == 0
+        and cfg.layer_types[0] == "linear_attention"
+        and len(manifest_tensors) < len(expected_list)
+    ):
+        expected_list = [s for s in expected_list if ".linear_attn." not in s.name]
+    expected_specs = {s.name: s for s in expected_list}
+
+    seen_names: set[str] = set()
+    total_manifest_bytes = 0
+    for item in manifest_tensors:
+        if not isinstance(item, dict):
+            raise ValueError(f"Invalid tensor entry in slice manifest {manifest_path}: {item!r}")
+        tname = str(item.get("name", ""))
+        if tname in seen_names:
+            raise ValueError(f"Duplicate tensor {tname!r} in slice manifest {manifest_path}")
+        seen_names.add(tname)
+        spec = expected_specs.get(tname)
+        if spec is None:
+            raise ValueError(f"Unexpected tensor {tname!r} in slice manifest {manifest_path}")
+        if tuple(int(d) for d in item.get("shape", ())) != spec.shape:
+            raise ValueError(
+                f"Slice manifest shape mismatch for {tname!r}: "
+                f"{item.get('shape')} != {list(spec.shape)}"
+            )
+        if str(item.get("dtype", "")) != str(spec.dtype):
+            raise ValueError(
+                f"Slice manifest dtype mismatch for {tname!r}: "
+                f"{item.get('dtype')} != {spec.dtype}"
+            )
+        tbytes = int(item.get("bytes", -1))
+        if tbytes != spec.expected_bytes:
+            raise ValueError(
+                f"Slice manifest bytes mismatch for {tname!r}: {tbytes} != {spec.expected_bytes}"
+            )
+        total_manifest_bytes += tbytes
+
+    if len(manifest_tensors) != len(expected_specs) or seen_names != set(expected_specs):
+        raise ValueError(
+            f"Slice manifest {manifest_path} tensor inventory mismatch: "
+            f"count={len(manifest_tensors)}/{len(expected_specs)}, "
+            f"missing={sorted(set(expected_specs) - seen_names)}"
+        )
+    if int(manifest.get("totalTensorBytes", -1)) != total_manifest_bytes:
+        raise ValueError(
+            f"Slice manifest {manifest_path} totalTensorBytes mismatch: "
+            f"{manifest.get('totalTensorBytes')} != {total_manifest_bytes}"
+        )
 
 
 class StreamingSafetensorsLoader:
@@ -670,6 +795,14 @@ class StreamingSafetensorsLoader:
         ):
             pt_file = self._weights_dir / pt_name
             if pt_file.is_file():
+                _verify_pt_slice_manifest(
+                    pt_file,
+                    cfg=self._cfg,
+                    layer_idx=layer_idx,
+                    expected_repo=QWEN3_8_27B_BF16_REPO,
+                    expected_revision=self._expected_revision,
+                    verify_sha256=self._verify_cached_sha256,
+                )
                 for k, v in _load_pt_dict(pt_file).items():
                     if k.startswith("model.language_model."):
                         raw.setdefault(k, v)
@@ -700,6 +833,11 @@ class StreamingSafetensorsLoader:
                         l0_path,
                         cfg=self._cfg,
                         verify_sha256=self._verify_cached_sha256,
+                        expected_revision=(
+                            self._expected_revision
+                            if self._expected_revision is not None
+                            else QWEN3_8_27B_BF16_REVISION
+                        ),
                     )
                     for short_k, t in gdn_w.as_dict().items():
                         raw[gdn_prefix + short_k] = t
@@ -858,6 +996,7 @@ def load_p2_layer_slice_weights(
     *,
     layer_indices: Sequence[int] = (0, 1, 2, 3),
     cfg: Qwen38FullConfig = QWEN3_8_27B_FULL_CONFIG,
+    expected_revision: str | None = QWEN3_8_27B_BF16_REVISION,
     cached_layer0_gdn_path: str | Path | None = None,
     verify_cached_sha256: bool = True,
 ) -> dict[int, GdnDecoderLayerWeights | AttnDecoderLayerWeights]:
@@ -865,7 +1004,7 @@ def load_p2_layer_slice_weights(
     loader = StreamingSafetensorsLoader(
         weights_dir,
         cfg,
-        expected_revision=None,
+        expected_revision=expected_revision,
         cached_layer0_gdn_path=cached_layer0_gdn_path,
         verify_cached_sha256=verify_cached_sha256,
     )
