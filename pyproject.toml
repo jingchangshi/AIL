@@ -30,4 +30,5 @@ markers = [
     "npu: Real Ascend NPU device tests (requires authorized Card lease)",
     "probe: Research probe tests (P0-DT, P0-MK0, P0-MK1, P0-GDN)",
     "e2e: End-to-end acceptance tests",
+    "requires_p2_weights: Requires downloaded P2 real layer/model weights outside repo",
 ]
