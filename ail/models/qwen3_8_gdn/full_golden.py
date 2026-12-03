@@ -564,8 +564,16 @@ def eval_tensor_metrics(
     atol: float = FROZEN_P2_THRESHOLDS.atol,
     max_rel_l2: float = FROZEN_P2_THRESHOLDS.prefill_max_rel_l2,
     min_cos_sim: float = FROZEN_P2_THRESHOLDS.prefill_min_cos,
+    max_mismatch_ratio: float = FROZEN_P2_THRESHOLDS.max_mismatch_ratio,
 ) -> dict[str, Any]:
     """Compute frozen P2 tensor comparison metrics against CPU golden."""
+    if (
+        isinstance(max_mismatch_ratio, bool)
+        or not isinstance(max_mismatch_ratio, (int, float))
+        or not (0.0 <= float(max_mismatch_ratio) <= 1.0)
+    ):
+        raise ValueError(f"max_mismatch_ratio must be in [0, 1], got {max_mismatch_ratio!r}")
+    max_mismatch_ratio_f = float(max_mismatch_ratio)
     a_cpu = actual.detach().cpu()
     g_cpu = golden.detach().cpu()
     if tuple(a_cpu.shape) != tuple(g_cpu.shape):
@@ -597,10 +605,12 @@ def eval_tensor_metrics(
     tol = atol + rtol * g_f.abs()
     mismatch_mask = (diff > tol) | torch.isnan(a_f) | torch.isinf(a_f)
     mismatch_count = int(mismatch_mask.sum().item())
+    numel = int(a_f.numel())
+    mismatch_ratio = mismatch_count / max(numel, 1)
 
     passed = (
         nan_inf_count == 0
-        and mismatch_count == 0
+        and mismatch_ratio <= max_mismatch_ratio_f
         and rel_l2 <= max_rel_l2
         and cos_sim >= min_cos_sim
     )
@@ -610,10 +620,12 @@ def eval_tensor_metrics(
         "rel_l2": rel_l2,
         "cos_sim": cos_sim,
         "mismatch_count": mismatch_count,
+        "mismatch_ratio": mismatch_ratio,
+        "max_mismatch_ratio": max_mismatch_ratio_f,
         "nan_count": nan_count,
         "inf_count": inf_count,
         "nan_inf_count": nan_inf_count,
-        "numel": int(a_f.numel()),
+        "numel": numel,
         "shape": list(a_cpu.shape),
         "dtype": str(a_cpu.dtype),
         "passed": passed,

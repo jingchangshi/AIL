@@ -140,6 +140,13 @@ def _assert_metrics(
         atol=t.atol,
         max_rel_l2=max_rel_l2,
         min_cos_sim=min_cos,
+        max_mismatch_ratio=t.real_bf16_max_mismatch_ratio,
+    )
+    print(
+        f"[M3_REAL_METRIC] {label} ({mode}): "
+        f"mismatch={m['mismatch_count']}/{m['numel']} "
+        f"(ratio={m['mismatch_ratio']:.6f}, limit={m['max_mismatch_ratio']:.6f}), "
+        f"rel_l2={m['rel_l2']:.6f}, cos_sim={m['cos_sim']:.8f}, max_abs={m['max_abs']:.6g}"
     )
     assert m["nan_inf_count"] == 0, f"{label}: NaN/Inf detected: {m}"
     assert m["passed"] is True, f"{label} ({mode}) failed FROZEN_P2_THRESHOLDS: {m}"

@@ -185,6 +185,15 @@ def test_p2_r0_frozen_thresholds_and_logits_metrics() -> None:
     assert t.core_prefill_min_cos == 0.998
     assert t.decode_step_max_rel_l2 == 2e-2
     assert t.decode_step_min_cos == 0.999
+    assert t.max_mismatch_ratio == 0.0
+    assert t.real_bf16_max_mismatch_ratio == 1e-3
+
+    with pytest.raises(ValueError, match="max_mismatch_ratio"):
+        P2NumericalThresholds(max_mismatch_ratio=-0.01)
+    with pytest.raises(ValueError, match="max_mismatch_ratio"):
+        P2NumericalThresholds(max_mismatch_ratio=1.01)
+    with pytest.raises(ValueError, match="real_bf16_max_mismatch_ratio"):
+        P2NumericalThresholds(real_bf16_max_mismatch_ratio=1.5)
 
     gold = torch.tensor([[10.0, 8.0, 5.0, 2.0, 1.0, 0.0]], dtype=torch.float32)
     actual_good = torch.tensor([[10.02, 7.98, 5.01, 2.0, 1.01, 0.0]], dtype=torch.float32)
@@ -929,3 +938,86 @@ print("TRANSFORMERS_ORACLE_OK")
     gdn_metrics = eval_tensor_metrics(ail_gdn_p, refs["ref_gdn_p"])
     assert gdn_metrics["passed"] is True, gdn_metrics
     assert gdn_metrics["cos_sim"] >= 0.9999, gdn_metrics
+
+
+@pytest.mark.cpu
+def test_p2_r0_eval_tensor_metrics_max_mismatch_ratio() -> None:
+    gold = torch.ones((1000,), dtype=torch.float32)
+
+    # 1. Default max_mismatch_ratio=0.0 strictly rejects even 1 mismatched element.
+    one_err = gold.clone()
+    one_err[0] = 1.07  # diff=0.07 > tol=0.03+0.03=0.06, while rel_l2 ~ 0.0022 << 0.03
+    m_strict = eval_tensor_metrics(one_err, gold)
+    assert m_strict["numel"] == 1000
+    assert m_strict["mismatch_count"] == 1
+    assert m_strict["mismatch_ratio"] == pytest.approx(1e-3)
+    assert m_strict["max_mismatch_ratio"] == 0.0
+    assert m_strict["rel_l2"] <= FROZEN_P2_THRESHOLDS.prefill_max_rel_l2
+    assert m_strict["cos_sim"] >= FROZEN_P2_THRESHOLDS.prefill_min_cos
+    assert m_strict["passed"] is False
+
+    # 2. Explicit real_bf16_max_mismatch_ratio=1e-3 passes at boundary 1/1000 and fails at 2/1000.
+    real_ratio = FROZEN_P2_THRESHOLDS.real_bf16_max_mismatch_ratio
+    assert real_ratio == 1e-3
+    m_pass_boundary = eval_tensor_metrics(one_err, gold, max_mismatch_ratio=real_ratio)
+    assert m_pass_boundary["mismatch_count"] == 1
+    assert m_pass_boundary["mismatch_ratio"] == pytest.approx(1e-3)
+    assert m_pass_boundary["max_mismatch_ratio"] == 1e-3
+    assert m_pass_boundary["passed"] is True
+
+    two_err = gold.clone()
+    two_err[0] = 1.07
+    two_err[1] = 1.07  # 2/1000 = 2e-3 > 1e-3, still within rel_l2 (~0.0031) and cos_sim
+    m_fail_boundary = eval_tensor_metrics(two_err, gold, max_mismatch_ratio=real_ratio)
+    assert m_fail_boundary["mismatch_count"] == 2
+    assert m_fail_boundary["mismatch_ratio"] == pytest.approx(2e-3)
+    assert m_fail_boundary["rel_l2"] <= FROZEN_P2_THRESHOLDS.prefill_max_rel_l2
+    assert m_fail_boundary["cos_sim"] >= FROZEN_P2_THRESHOLDS.prefill_min_cos
+    assert m_fail_boundary["passed"] is False
+
+    # 3. rel_l2, cos_sim, nan_count==0, inf_count==0 remain strictly enforced with max_mismatch_ratio=1e-3.
+    big_uniform_err = torch.full((1000,), 1.04, dtype=torch.float32)  # within element tol 0.06, rel_l2=0.04 > 0.03
+    m_rel = eval_tensor_metrics(big_uniform_err, gold, max_mismatch_ratio=real_ratio)
+    assert m_rel["mismatch_count"] == 0
+    assert m_rel["rel_l2"] > FROZEN_P2_THRESHOLDS.prefill_max_rel_l2
+    assert m_rel["passed"] is False
+
+    ortho_gold = torch.zeros((2000,), dtype=torch.float32)
+    ortho_gold[0] = 0.02
+    ortho_act = torch.zeros((2000,), dtype=torch.float32)
+    ortho_act[1] = 0.02  # within atol=0.03 -> mismatch_count=0; isolate cos_sim < min_cos_sim
+    m_cos = eval_tensor_metrics(
+        ortho_act,
+        ortho_gold,
+        max_rel_l2=2.0,
+        max_mismatch_ratio=real_ratio,
+    )
+    assert m_cos["mismatch_count"] == 0
+    assert m_cos["rel_l2"] <= 2.0
+    assert m_cos["cos_sim"] < FROZEN_P2_THRESHOLDS.prefill_min_cos
+    assert m_cos["passed"] is False
+
+    nan_tensor = gold.clone()
+    nan_tensor[0] = float("nan")
+    m_nan = eval_tensor_metrics(nan_tensor, gold, max_mismatch_ratio=real_ratio)
+    assert m_nan["nan_count"] == 1
+    assert m_nan["passed"] is False
+
+    inf_tensor = gold.clone()
+    inf_tensor[0] = float("inf")
+    m_inf = eval_tensor_metrics(inf_tensor, gold, max_mismatch_ratio=real_ratio)
+    assert m_inf["inf_count"] == 1
+    assert m_inf["passed"] is False
+
+    # 4. Invalid max_mismatch_ratio values raise ValueError.
+    bad_ratios: tuple[Any, ...] = (-0.001, 1.001, True, float("nan"))
+    for bad in bad_ratios:
+        with pytest.raises(ValueError, match="max_mismatch_ratio"):
+            eval_tensor_metrics(gold, gold, max_mismatch_ratio=bad)
+
+    # 5. Empty tensor edge case avoids ZeroDivisionError.
+    empty = torch.empty((0,), dtype=torch.bfloat16)
+    m_empty = eval_tensor_metrics(empty, empty)
+    assert m_empty["numel"] == 0
+    assert m_empty["mismatch_ratio"] == 0.0
+    assert m_empty["passed"] is True

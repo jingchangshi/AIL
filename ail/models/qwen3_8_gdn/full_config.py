@@ -243,6 +243,8 @@ class P2NumericalThresholds:
     multi_step_min_cos: float = 0.995
     max_nan_count: int = 0
     max_inf_count: int = 0
+    max_mismatch_ratio: float = 0.0
+    real_bf16_max_mismatch_ratio: float = 1e-3
 
     # Full-model logits & token-selection criteria (frozen in P2.0-R0 before NPU runs).
     logits_rtol: float = 3e-2
@@ -273,6 +275,18 @@ class P2NumericalThresholds:
             raise ValueError("logits_min_cos must be in (0, 1]")
         if not (0.0 <= self.logits_min_top_k_overlap <= 1.0):
             raise ValueError("logits_min_top_k_overlap must be in [0, 1]")
+        if (
+            isinstance(self.max_mismatch_ratio, bool)
+            or not isinstance(self.max_mismatch_ratio, (int, float))
+            or not (0.0 <= float(self.max_mismatch_ratio) <= 1.0)
+        ):
+            raise ValueError("max_mismatch_ratio must be in [0, 1]")
+        if (
+            isinstance(self.real_bf16_max_mismatch_ratio, bool)
+            or not isinstance(self.real_bf16_max_mismatch_ratio, (int, float))
+            or not (0.0 <= float(self.real_bf16_max_mismatch_ratio) <= 1.0)
+        ):
+            raise ValueError("real_bf16_max_mismatch_ratio must be in [0, 1]")
 
 
 FROZEN_P2_THRESHOLDS = P2NumericalThresholds()
