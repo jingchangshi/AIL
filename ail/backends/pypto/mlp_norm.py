@@ -1,0 +1,1241 @@
+"""Ascend950 (A5) PyPTO Zero-Centered RMSNorm, Residual Add, and SwiGLU MLP runner."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+import math
+import time
+from weakref import WeakKeyDictionary, WeakValueDictionary
+
+import pypto.language as pl
+import torch
+
+from ail.backends.pypto.backend import PyPTOBackend
+from ail.backends.pypto.dtypes import (
+    A5_CUBE_FRACTAL_ALIGN,
+    normalize_dtype_name,
+    to_host_torch_tensor,
+)
+from ail.backends.pypto.gdn_block import make_bf16_linear_kernel
+from ail.backends.pypto.p2_contracts import DEFAULT_PREFILL_CHUNK_TOKENS
+from ail.contracts.backend import (
+    BufferHandle,
+    BufferSpec,
+    CompiledProgramHandle,
+    ExecutionResult,
+    HostArray,
+    MetadataValue,
+    ProgramSpec,
+)
+from ail.contracts.errors import (
+    BackendError,
+    CompilationError,
+    DevicePoisonedError,
+    UnsupportedShapeError,
+)
+from ail.models.qwen3_8_gdn.full_config import Qwen38FullConfig
+from ail.models.qwen3_8_gdn.full_weights import MlpLayerWeights
+
+_MLP_NORM_PROGRAM_CACHE: WeakKeyDictionary[
+    PyPTOBackend, WeakValueDictionary[str, CompiledProgramHandle]
+] = WeakKeyDictionary()
+
+_T_DYN = pl.dynamic("T_DYN")
+_VEC_ROW_TILE = 8
+_MAX_DYN_WORKERS = 32
+
+
+def _validate_positive_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise UnsupportedShapeError(f"{name} must be a positive int, got {value!r}")
+    return value
+
+
+def _validate_aligned_dim(name: str, value: int) -> int:
+    _validate_positive_int(name, value)
+    if value < A5_CUBE_FRACTAL_ALIGN or value % A5_CUBE_FRACTAL_ALIGN != 0:
+        raise UnsupportedShapeError(
+            f"{name} must be a multiple of {A5_CUBE_FRACTAL_ALIGN} for Ascend950 A5 alignment, "
+            f"got {value}"
+        )
+    return value
+
+
+def _eps_id(eps: float) -> str:
+    return f"{float(eps):.17g}".replace("-", "m").replace("+", "p").replace(".", "d")
+
+
+def _backend_runtime_name(backend: PyPTOBackend) -> str:
+    runtime = getattr(backend, "_runtime_name", None)
+    if isinstance(runtime, str) and runtime.strip():
+        return runtime.strip()
+    target = getattr(backend, "_target", None)
+    if target is not None and hasattr(target, "runtime_kind"):
+        kind = str(target.runtime_kind).strip()
+        return "tensormap_and_ringbuffer" if kind == "simpler" else kind
+    raise CompilationError("Unable to determine PyPTOBackend runtime")
+
+
+def make_rmsnorm_kernel(
+    seq_len: int,
+    hidden_size: int,
+    *,
+    eps: float = 1e-6,
+    zero_centered: bool = True,
+) -> Callable[..., object]:
+    """Build A5 BF16 RMSNorm kernel in FP32 accumulation.
+
+    When ``zero_centered=True`` (Qwen3.5/3.8 standard pre/post/final/qk norm),
+    computes ``(x_fp32 * rsqrt(mean(x_fp32^2) + eps) * (1.0 + weight_fp32)).bf16``.
+    When ``zero_centered=False``, computes ``(... * weight_fp32).bf16``.
+    Supports ``seq_len == 1`` (Decode) and chunked ``seq_len % 8 == 0`` (Prefill
+    with runtime scalar ``valid_t <= seq_len``).
+    """
+    _validate_positive_int("seq_len", seq_len)
+    _validate_aligned_dim("hidden_size", hidden_size)
+    if (
+        isinstance(eps, bool)
+        or not isinstance(eps, (int, float))
+        or not math.isfinite(float(eps))
+        or float(eps) <= 0.0
+    ):
+        raise UnsupportedShapeError(f"eps must be a finite positive float, got {eps!r}")
+
+    h_tile = math.gcd(512, hidden_size)
+    n_h = hidden_size // h_tile
+    row_tile = _VEC_ROW_TILE
+    inv_h = 1.0 / float(hidden_size)
+    eps_f = float(eps)
+
+    if seq_len == 1:
+        sub_rows = 8
+        sub_cols = h_tile // sub_rows
+
+        @pl.jit
+        def rmsnorm_decode(
+            x: pl.Tensor[[1, hidden_size], pl.BF16],
+            weight: pl.Tensor[[hidden_size], pl.BF16],
+            y: pl.Out[pl.Tensor[[1, hidden_size], pl.BF16]],
+        ) -> pl.Tensor[[1, hidden_size], pl.BF16]:
+            w_2d = pl.reshape(weight, [1, hidden_size])
+            with_spmd_zero = 0
+            for blk in pl.spmd(1, name_hint="rmsnorm_t1"):
+                if blk == with_spmd_zero:
+                    sq_8 = pl.full([1, sub_rows], dtype=pl.FP32, value=0.0)
+                    for hb in pl.range(n_h):
+                        h0 = hb * h_tile
+                        xf_r = pl.reshape(
+                            pl.cast(x[0:1, h0 : h0 + h_tile], target_type=pl.FP32),
+                            [sub_rows, sub_cols],
+                        )
+                        sq_part = pl.reshape(pl.row_sum(pl.mul(xf_r, xf_r)), [1, sub_rows])
+                        sq_8 = pl.add(sq_8, sq_part)
+                    sq_8x8 = pl.col_expand_add(
+                        pl.full([sub_rows, sub_rows], dtype=pl.FP32, value=0.0), sq_8
+                    )
+                    sum_1x8 = pl.reshape(pl.row_sum(sq_8x8), [1, sub_rows])
+                    inv_rms_8 = pl.rsqrt(
+                        pl.add(pl.mul(sum_1x8, inv_h), eps_f), high_precision=True
+                    )
+                    inv_rms_col = pl.reshape(inv_rms_8, [sub_rows, 1])
+                    for hb in pl.range(n_h):
+                        h0 = hb * h_tile
+                        xf_r = pl.reshape(
+                            pl.cast(x[0:1, h0 : h0 + h_tile], target_type=pl.FP32),
+                            [sub_rows, sub_cols],
+                        )
+                        w_r = pl.reshape(
+                            pl.cast(w_2d[0:1, h0 : h0 + h_tile], target_type=pl.FP32),
+                            [sub_rows, sub_cols],
+                        )
+                        if zero_centered:
+                            scale = pl.add(w_r, 1.0)
+                        else:
+                            scale = w_r
+                        normed = pl.row_expand_mul(xf_r, inv_rms_col)
+                        scaled = pl.mul(normed, scale)
+                        out_bf = pl.cast(scaled, target_type=pl.BF16, mode="rint")
+                        y[0:1, h0 : h0 + h_tile] = pl.reshape(out_bf, [1, h_tile])
+            return y
+
+        return rmsnorm_decode
+
+    if seq_len % row_tile != 0:
+        raise UnsupportedShapeError(
+            f"Prefill RMSNorm capacity seq_len must be 1 or a multiple of {row_tile}, got {seq_len}"
+        )
+    n_blk = seq_len // row_tile
+
+    @pl.jit
+    def rmsnorm_prefill(
+        x: pl.Tensor[[seq_len, hidden_size], pl.BF16],
+        weight: pl.Tensor[[hidden_size], pl.BF16],
+        valid_t: pl.Scalar[pl.INT32],
+        y: pl.Out[pl.Tensor[[seq_len, hidden_size], pl.BF16]],
+    ) -> pl.Tensor[[seq_len, hidden_size], pl.BF16]:
+        w_2d = pl.reshape(weight, [1, hidden_size])
+        for blk in pl.spmd(n_blk, name_hint="rmsnorm_prefill"):
+            t0 = blk * row_tile
+            if t0 < valid_t:
+                t_eff = pl.min(row_tile, valid_t - t0)
+                sq_sum = pl.full([1, row_tile], dtype=pl.FP32, value=0.0)
+                for hb in pl.range(n_h):
+                    h0 = hb * h_tile
+                    xf = pl.cast(x[t0 : t0 + row_tile, h0 : h0 + h_tile], target_type=pl.FP32)
+                    sq_part = pl.reshape(pl.row_sum(pl.mul(xf, xf)), [1, row_tile])
+                    sq_sum = pl.add(sq_sum, sq_part)
+                inv_rms = pl.reshape(
+                    pl.rsqrt(pl.add(pl.mul(sq_sum, inv_h), eps_f), high_precision=True),
+                    [row_tile, 1],
+                )
+                for hb in pl.range(n_h):
+                    h0 = hb * h_tile
+                    xf = pl.cast(x[t0 : t0 + row_tile, h0 : h0 + h_tile], target_type=pl.FP32)
+                    w_ch = pl.cast(w_2d[0:1, h0 : h0 + h_tile], target_type=pl.FP32)
+                    if zero_centered:
+                        scale = pl.add(w_ch, 1.0)
+                    else:
+                        scale = w_ch
+                    normed = pl.row_expand_mul(xf, inv_rms)
+                    scaled = pl.col_expand_mul(normed, scale)
+                    out_bf = pl.cast(scaled, target_type=pl.BF16, mode="rint")
+                    y = pl.assemble(y, pl.set_validshape(out_bf, t_eff, h_tile), [t0, h0])
+        return y
+
+    return rmsnorm_prefill
+
+
+def make_residual_add_kernel(hidden_size: int) -> Callable[..., object]:
+    """Build dynamic-T A5 BF16 residual add kernel: ``(x_fp32 + y_fp32).bf16``."""
+    _validate_aligned_dim("hidden_size", hidden_size)
+    h_tile = math.gcd(512, hidden_size)
+    n_h = hidden_size // h_tile
+
+    @pl.jit
+    def residual_add_dyn(
+        x: pl.Tensor[[_T_DYN, hidden_size], pl.BF16],
+        y: pl.Tensor[[_T_DYN, hidden_size], pl.BF16],
+        out: pl.Out[pl.Tensor[[_T_DYN, hidden_size], pl.BF16]],
+    ) -> pl.Tensor[[_T_DYN, hidden_size], pl.BF16]:
+        x.bind_dynamic(0, _T_DYN)
+        y.bind_dynamic(0, _T_DYN)
+        out.bind_dynamic(0, _T_DYN)
+        t_dim = pl.tensor.dim(x, 0)
+        n_work = t_dim * n_h
+        workers = pl.min(n_work, _MAX_DYN_WORKERS)
+        for blk in pl.spmd(workers, name_hint="residual_add_dyn"):
+            for work_id in pl.range(blk, n_work, workers):
+                ti = work_id // n_h
+                h0 = (work_id % n_h) * h_tile
+                xf = pl.cast(x[ti : ti + 1, h0 : h0 + h_tile], target_type=pl.FP32)
+                yf = pl.cast(y[ti : ti + 1, h0 : h0 + h_tile], target_type=pl.FP32)
+                out[ti : ti + 1, h0 : h0 + h_tile] = pl.cast(
+                    pl.add(xf, yf), target_type=pl.BF16, mode="rint"
+                )
+        return out
+
+    return residual_add_dyn
+
+
+def make_swiglu_kernel(intermediate_size: int) -> Callable[..., object]:
+    """Build dynamic-T A5 SwiGLU kernel: ``(silu(gate_fp32) * up_fp32).bf16``."""
+    _validate_aligned_dim("intermediate_size", intermediate_size)
+    c_tile = math.gcd(256, intermediate_size)
+    n_c = intermediate_size // c_tile
+
+    @pl.jit
+    def swiglu_dyn(
+        gate: pl.Tensor[[_T_DYN, intermediate_size], pl.BF16],
+        up: pl.Tensor[[_T_DYN, intermediate_size], pl.BF16],
+        out: pl.Out[pl.Tensor[[_T_DYN, intermediate_size], pl.BF16]],
+    ) -> pl.Tensor[[_T_DYN, intermediate_size], pl.BF16]:
+        gate.bind_dynamic(0, _T_DYN)
+        up.bind_dynamic(0, _T_DYN)
+        out.bind_dynamic(0, _T_DYN)
+        t_dim = pl.tensor.dim(gate, 0)
+        n_work = t_dim * n_c
+        workers = pl.min(n_work, _MAX_DYN_WORKERS)
+        for blk in pl.spmd(workers, name_hint="swiglu_dyn"):
+            for work_id in pl.range(blk, n_work, workers):
+                ti = work_id // n_c
+                c0 = (work_id % n_c) * c_tile
+                gf = pl.cast(gate[ti : ti + 1, c0 : c0 + c_tile], target_type=pl.FP32)
+                uf = pl.cast(up[ti : ti + 1, c0 : c0 + c_tile], target_type=pl.FP32)
+                sig = pl.recip(pl.add(pl.exp(pl.neg(gf)), 1.0), high_precision=True)
+                act = pl.mul(pl.mul(gf, sig), uf)
+                out[ti : ti + 1, c0 : c0 + c_tile] = pl.cast(
+                    act, target_type=pl.BF16, mode="rint"
+                )
+        return out
+
+    return swiglu_dyn
+
+
+@dataclass(frozen=True)
+class ResidentMlpWeights:
+    """Device-resident BF16 weight BufferHandles for one Qwen3.8 SwiGLU MLP block."""
+
+    gate_proj: BufferHandle
+    up_proj: BufferHandle
+    down_proj: BufferHandle
+
+    def all_handles(self) -> tuple[BufferHandle, ...]:
+        return (self.gate_proj, self.up_proj, self.down_proj)
+
+    @classmethod
+    def from_host(
+        cls,
+        backend: PyPTOBackend,
+        weights: MlpLayerWeights | Mapping[str, torch.Tensor],
+        config: Qwen38FullConfig,
+    ) -> ResidentMlpWeights:
+        gate, up, down = _coerce_host_mlp_weights(weights, config)
+        return cls(
+            gate_proj=backend.alloc_buffer(
+                BufferSpec((config.intermediate_size, config.hidden_size), "bf16", "weight"),
+                init_data=gate,
+            ),
+            up_proj=backend.alloc_buffer(
+                BufferSpec((config.intermediate_size, config.hidden_size), "bf16", "weight"),
+                init_data=up,
+            ),
+            down_proj=backend.alloc_buffer(
+                BufferSpec((config.hidden_size, config.intermediate_size), "bf16", "weight"),
+                init_data=down,
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class _MlpModePrograms:
+    seq_len: int
+    rmsnorm_zc: CompiledProgramHandle
+    gate_up_linear: CompiledProgramHandle
+    down_linear: CompiledProgramHandle
+
+
+@dataclass(frozen=True)
+class _MlpWorkspace:
+    seq_len: int
+    x: BufferHandle
+    y: BufferHandle
+    out: BufferHandle
+    gate: BufferHandle
+    up: BufferHandle
+    act: BufferHandle
+
+    def all_handles(self) -> tuple[BufferHandle, ...]:
+        return (self.x, self.y, self.out, self.gate, self.up, self.act)
+
+
+def _coerce_host_mlp_weights(
+    weights: MlpLayerWeights | Mapping[str, torch.Tensor],
+    config: Qwen38FullConfig,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if isinstance(weights, MlpLayerWeights):
+        g_raw, u_raw, d_raw = weights.gate_proj, weights.up_proj, weights.down_proj
+    elif isinstance(weights, Mapping):
+        if "gate_proj.weight" in weights:
+            g_raw = weights["gate_proj.weight"]
+            u_raw = weights["up_proj.weight"]
+            d_raw = weights["down_proj.weight"]
+        else:
+            g_raw = weights["gate_proj"]
+            u_raw = weights["up_proj"]
+            d_raw = weights["down_proj"]
+    else:
+        raise TypeError(
+            f"weights must be ResidentMlpWeights, MlpLayerWeights, or Mapping; "
+            f"got {type(weights).__name__}"
+        )
+    h = config.hidden_size
+    inter = config.intermediate_size
+    gate = to_host_torch_tensor(g_raw, expected_shape=(inter, h), expected_dtype="bf16")
+    up = to_host_torch_tensor(u_raw, expected_shape=(inter, h), expected_dtype="bf16")
+    down = to_host_torch_tensor(d_raw, expected_shape=(h, inter), expected_dtype="bf16")
+    return gate, up, down
+
+
+def _validate_resident_mlp_weights(
+    weights: ResidentMlpWeights,
+    config: Qwen38FullConfig,
+) -> ResidentMlpWeights:
+    h = config.hidden_size
+    inter = config.intermediate_size
+    expected = (
+        ("gate_proj", weights.gate_proj, (inter, h)),
+        ("up_proj", weights.up_proj, (inter, h)),
+        ("down_proj", weights.down_proj, (h, inter)),
+    )
+    for name, buf, shape in expected:
+        if not isinstance(buf, BufferHandle):
+            raise UnsupportedShapeError(f"{name} must be BufferHandle, got {type(buf).__name__}")
+        if not buf.is_valid:
+            raise UnsupportedShapeError(f"{name} BufferHandle {buf.handle_id!r} is invalidated")
+        if tuple(buf.shape) != shape or normalize_dtype_name(buf.dtype) != "bf16":
+            raise UnsupportedShapeError(
+                f"{name} must have shape {shape} and dtype 'bf16', "
+                f"got shape={tuple(buf.shape)} dtype={buf.dtype!r}"
+            )
+    return weights
+
+
+def _merge_results(results: list[ExecutionResult], *, host_time_ms: float) -> ExecutionResult:
+    last_meta: dict[str, MetadataValue] = dict(results[-1].metadata) if results else {}
+    return ExecutionResult(
+        outputs={},
+        host_time_ms=host_time_ms,
+        device_time_ms=None,
+        copy_bytes_h2d=sum(int(r.copy_bytes_h2d) for r in results),
+        copy_bytes_d2h=sum(int(r.copy_bytes_d2h) for r in results),
+        metadata=last_meta,
+        profile=None,
+    )
+
+
+class PyPTOMlpNormRunner:
+    """Shared-program Ascend950 PR runner for Zero-Centered RMSNorm, Residual Add, and SwiGLU MLP.
+
+    All layers share the same compiled programs by swapping external ``BufferHandle``
+    weights at dispatch time, keeping registered callables strictly bounded (`<= 8`
+    for 1 Prefill chunk mode + ``T=1`` Decode).
+    """
+
+    def __init__(
+        self,
+        backend: PyPTOBackend,
+        config: Qwen38FullConfig,
+        *,
+        runtime: str = "tensormap_and_ringbuffer",
+        prefill_chunk_tokens: int = DEFAULT_PREFILL_CHUNK_TOKENS,
+        owns_backend: bool = False,
+    ) -> None:
+        if runtime != "tensormap_and_ringbuffer":
+            raise CompilationError(
+                f"PyPTOMlpNormRunner requires runtime='tensormap_and_ringbuffer', got {runtime!r}"
+            )
+        if bool(backend.stats().get("poisoned", False)):
+            raise DevicePoisonedError("Cannot initialize PyPTOMlpNormRunner on a poisoned backend")
+        backend_rt = _backend_runtime_name(backend)
+        if backend_rt != runtime:
+            raise CompilationError(
+                f"Backend runtime {backend_rt!r} does not match runner runtime {runtime!r}"
+            )
+        _validate_aligned_dim("hidden_size", config.hidden_size)
+        _validate_aligned_dim("intermediate_size", config.intermediate_size)
+        _validate_positive_int("prefill_chunk_tokens", prefill_chunk_tokens)
+        if prefill_chunk_tokens != 1 and prefill_chunk_tokens % _VEC_ROW_TILE != 0:
+            raise UnsupportedShapeError(
+                f"prefill_chunk_tokens must be 1 or a multiple of {_VEC_ROW_TILE}, "
+                f"got {prefill_chunk_tokens}"
+            )
+
+        self._backend = backend
+        self._config = config
+        self._runtime = runtime
+        self._prefill_chunk_tokens = prefill_chunk_tokens
+        self._owns_backend = bool(owns_backend)
+        self._closed = False
+
+        self._mode_programs: dict[int, _MlpModePrograms] = {}
+        self._rmsnorm_1c_programs: dict[int, CompiledProgramHandle] = {}
+        self._residual_program: CompiledProgramHandle | None = None
+        self._swiglu_program: CompiledProgramHandle | None = None
+        self._workspaces: dict[int, _MlpWorkspace] = {}
+        self._registered_handles: dict[str, CompiledProgramHandle] = {}
+
+    @property
+    def backend(self) -> PyPTOBackend:
+        return self._backend
+
+    @property
+    def config(self) -> Qwen38FullConfig:
+        return self._config
+
+    @property
+    def prefill_chunk_tokens(self) -> int:
+        return self._prefill_chunk_tokens
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise BackendError("PyPTOMlpNormRunner is closed")
+        if bool(self._backend.stats().get("poisoned", False)):
+            raise DevicePoisonedError("Underlying PyPTOBackend is poisoned")
+
+    def _compile_and_register(
+        self,
+        program_id: str,
+        kernel_name: str,
+        shape_bucket: tuple[int, ...],
+        callable_fn: Callable[..., object],
+        sample_args: tuple[object, ...],
+    ) -> CompiledProgramHandle:
+        spec = ProgramSpec(
+            program_id=program_id,
+            kernel_name=kernel_name,
+            dtype="bf16",
+            shape_bucket=shape_bucket,
+            extra_key=(f"cfg={self._config.name}", f"rt={self._runtime}"),
+        )
+        backend_cache = _MLP_NORM_PROGRAM_CACHE.get(self._backend)
+        if backend_cache is None:
+            backend_cache = WeakValueDictionary()
+            _MLP_NORM_PROGRAM_CACHE[self._backend] = backend_cache
+        cached = backend_cache.get(spec.program_id)
+        if cached is not None:
+            if cached.is_registered:
+                self._registered_handles[spec.program_id] = cached
+                return cached
+            try:
+                reg = self._backend.register(cached)
+                self._registered_handles[spec.program_id] = reg
+                return reg
+            except CompilationError as exc:
+                if "Unknown compiled program" not in str(exc):
+                    raise
+        prog = self._backend.compile(spec, callable_fn, sample_args)
+        handle = self._backend.register(prog)
+        backend_cache[spec.program_id] = handle
+        self._registered_handles[spec.program_id] = handle
+        return handle
+
+    def _cfg_tag(self) -> str:
+        c = self._config
+        return f"h{c.hidden_size}_i{c.intermediate_size}_eps{_eps_id(c.rms_norm_eps)}"
+
+    def _ensure_residual_program(self) -> CompiledProgramHandle:
+        if self._residual_program is not None and self._residual_program.is_registered:
+            return self._residual_program
+        h = self._config.hidden_size
+        tag = self._cfg_tag()
+        sample_t = min(16, self._prefill_chunk_tokens)
+        prog = self._compile_and_register(
+            f"p2_residual_add_{tag}",
+            "residual_add_dyn",
+            (h,),
+            make_residual_add_kernel(h),
+            (
+                torch.empty((sample_t, h), dtype=torch.bfloat16),
+                torch.empty((sample_t, h), dtype=torch.bfloat16),
+                torch.empty((sample_t, h), dtype=torch.bfloat16),
+            ),
+        )
+        self._residual_program = prog
+        return prog
+
+    def _ensure_swiglu_program(self) -> CompiledProgramHandle:
+        if self._swiglu_program is not None and self._swiglu_program.is_registered:
+            return self._swiglu_program
+        inter = self._config.intermediate_size
+        tag = self._cfg_tag()
+        sample_t = min(16, self._prefill_chunk_tokens)
+        prog = self._compile_and_register(
+            f"p2_ffn_swiglu_{tag}",
+            "swiglu_dyn",
+            (inter,),
+            make_swiglu_kernel(inter),
+            (
+                torch.empty((sample_t, inter), dtype=torch.bfloat16),
+                torch.empty((sample_t, inter), dtype=torch.bfloat16),
+                torch.empty((sample_t, inter), dtype=torch.bfloat16),
+            ),
+        )
+        self._swiglu_program = prog
+        return prog
+
+    def _ensure_mode_programs(self, seq_len: int) -> _MlpModePrograms:
+        cached = self._mode_programs.get(seq_len)
+        if cached is not None and (
+            cached.rmsnorm_zc.is_registered
+            and cached.gate_up_linear.is_registered
+            and cached.down_linear.is_registered
+        ):
+            return cached
+
+        c = self._config
+        h = c.hidden_size
+        inter = c.intermediate_size
+        tag = f"{self._cfg_tag()}_t{seq_len}"
+
+        x_s = torch.empty((seq_len, h), dtype=torch.bfloat16)
+        w_norm_s = torch.empty((h,), dtype=torch.bfloat16)
+        w_gu_s = torch.empty((inter, h), dtype=torch.bfloat16)
+        gu_out_s = torch.empty((seq_len, inter), dtype=torch.bfloat16)
+        w_down_s = torch.empty((h, inter), dtype=torch.bfloat16)
+
+        rms_samples: tuple[object, ...] = (
+            (x_s, w_norm_s, x_s) if seq_len == 1 else (x_s, w_norm_s, seq_len, x_s)
+        )
+        p_rms = self._compile_and_register(
+            f"p2_rmsnorm_zc_{tag}",
+            "rmsnorm_zc",
+            (seq_len, h),
+            make_rmsnorm_kernel(seq_len, h, eps=c.rms_norm_eps, zero_centered=True),
+            rms_samples,
+        )
+        p_gu = self._compile_and_register(
+            f"p2_ffn_gate_up_linear_{tag}",
+            "ffn_gate_up_proj",
+            (seq_len, h, inter),
+            make_bf16_linear_kernel(seq_len, h, inter, out_dtype="bf16", name="ffn_gate_up_proj"),
+            (x_s, w_gu_s, gu_out_s),
+        )
+        p_down = self._compile_and_register(
+            f"p2_ffn_down_linear_{tag}",
+            "ffn_down_proj",
+            (seq_len, inter, h),
+            make_bf16_linear_kernel(seq_len, inter, h, out_dtype="bf16", name="ffn_down_proj"),
+            (gu_out_s, w_down_s, x_s),
+        )
+        bundle = _MlpModePrograms(
+            seq_len=seq_len,
+            rmsnorm_zc=p_rms,
+            gate_up_linear=p_gu,
+            down_linear=p_down,
+        )
+        self._mode_programs[seq_len] = bundle
+        return bundle
+
+    def _ensure_rmsnorm_1c(self, seq_len: int) -> CompiledProgramHandle:
+        cached = self._rmsnorm_1c_programs.get(seq_len)
+        if cached is not None and cached.is_registered:
+            return cached
+        c = self._config
+        h = c.hidden_size
+        tag = f"{self._cfg_tag()}_t{seq_len}"
+        x_s = torch.empty((seq_len, h), dtype=torch.bfloat16)
+        w_s = torch.empty((h,), dtype=torch.bfloat16)
+        samples: tuple[object, ...] = (x_s, w_s, x_s) if seq_len == 1 else (x_s, w_s, seq_len, x_s)
+        prog = self._compile_and_register(
+            f"p2_rmsnorm_1c_{tag}",
+            "rmsnorm_1c",
+            (seq_len, h),
+            make_rmsnorm_kernel(seq_len, h, eps=c.rms_norm_eps, zero_centered=False),
+            samples,
+        )
+        self._rmsnorm_1c_programs[seq_len] = prog
+        return prog
+
+    def _ensure_workspace(self, seq_len: int) -> _MlpWorkspace:
+        ws = self._workspaces.get(seq_len)
+        if ws is not None and all(buf.is_valid for buf in ws.all_handles()):
+            return ws
+        h = self._config.hidden_size
+        inter = self._config.intermediate_size
+        ws = _MlpWorkspace(
+            seq_len=seq_len,
+            x=self._backend.alloc_buffer(BufferSpec((seq_len, h), "bf16", "io", zero_init=True)),
+            y=self._backend.alloc_buffer(BufferSpec((seq_len, h), "bf16", "io", zero_init=True)),
+            out=self._backend.alloc_buffer(BufferSpec((seq_len, h), "bf16", "io", zero_init=True)),
+            gate=self._backend.alloc_buffer(
+                BufferSpec((seq_len, inter), "bf16", "io", zero_init=True)
+            ),
+            up=self._backend.alloc_buffer(
+                BufferSpec((seq_len, inter), "bf16", "io", zero_init=True)
+            ),
+            act=self._backend.alloc_buffer(
+                BufferSpec((seq_len, inter), "bf16", "io", zero_init=True)
+            ),
+        )
+        self._workspaces[seq_len] = ws
+        return ws
+
+    def prepare_decode(self) -> None:
+        """Compile and register shared T=1 Decode programs and workspace."""
+        self._require_open()
+        self._ensure_mode_programs(1)
+        self._ensure_residual_program()
+        self._ensure_swiglu_program()
+        self._ensure_workspace(1)
+
+    def prepare_prefill(self, chunk_tokens: int | None = None) -> None:
+        """Compile and register shared chunked Prefill programs and workspace."""
+        self._require_open()
+        cap = self._prefill_chunk_tokens if chunk_tokens is None else chunk_tokens
+        _validate_positive_int("chunk_tokens", cap)
+        if cap != 1 and cap % _VEC_ROW_TILE != 0:
+            raise UnsupportedShapeError(
+                f"chunk_tokens must be 1 or a multiple of {_VEC_ROW_TILE}, got {cap}"
+            )
+        self._ensure_mode_programs(cap)
+        self._ensure_residual_program()
+        self._ensure_swiglu_program()
+        self._ensure_workspace(cap)
+
+    def prepare(self, *, prefill: bool = True, decode: bool = True) -> None:
+        """Compile and register requested execution modes upfront."""
+        if decode:
+            self.prepare_decode()
+        if prefill:
+            self.prepare_prefill()
+
+    def registered_program_handles(self) -> dict[str, CompiledProgramHandle]:
+        """Return currently registered shared program handles owned/used by this runner."""
+        return {k: v for k, v in self._registered_handles.items() if v.is_registered}
+
+    def alloc_mlp_weights(
+        self,
+        weights: MlpLayerWeights | Mapping[str, torch.Tensor],
+    ) -> ResidentMlpWeights:
+        """Allocate device-resident BF16 weight BufferHandles for one MLP layer."""
+        self._require_open()
+        return ResidentMlpWeights.from_host(self._backend, weights, self._config)
+
+    def alloc_norm_weight(self, weight: HostArray) -> BufferHandle:
+        """Allocate a device-resident BF16 1D RMSNorm weight BufferHandle."""
+        self._require_open()
+        w_t = to_host_torch_tensor(
+            weight, expected_shape=(self._config.hidden_size,), expected_dtype="bf16"
+        )
+        return self._backend.alloc_buffer(
+            BufferSpec((self._config.hidden_size,), "bf16", "weight"),
+            init_data=w_t,
+        )
+
+    def _stage_norm_weight(self, weight: BufferHandle | HostArray) -> tuple[BufferHandle, bool]:
+        h = self._config.hidden_size
+        if isinstance(weight, BufferHandle):
+            if not weight.is_valid:
+                raise UnsupportedShapeError(f"Norm weight {weight.handle_id!r} is invalidated")
+            if tuple(weight.shape) != (h,) or normalize_dtype_name(weight.dtype) != "bf16":
+                raise UnsupportedShapeError(
+                    f"Norm weight BufferHandle must have shape ({h},) and dtype 'bf16', "
+                    f"got shape={tuple(weight.shape)} dtype={weight.dtype!r}"
+                )
+            return weight, False
+        return self.alloc_norm_weight(weight), True
+
+    def _resolve_mode_for_device_t(self, t: int) -> int:
+        if t == 1:
+            return 1
+        if t == self._prefill_chunk_tokens:
+            return self._prefill_chunk_tokens
+        raise UnsupportedShapeError(
+            f"Device BufferHandle input length must be 1 (Decode) or {self._prefill_chunk_tokens} "
+            f"(Prefill chunk); got T={t}. Pass a HostArray for arbitrary T."
+        )
+
+    def rmsnorm_zero_centered(
+        self,
+        x: BufferHandle | HostArray,
+        weight: BufferHandle | HostArray,
+        *,
+        out: BufferHandle | None = None,
+        valid_t: int | None = None,
+        zero_centered: bool = True,
+        return_device_buffer: bool = False,
+    ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
+        """Run RMSNorm (`zero_centered=True` -> `(1 + weight)`) over `[T, hidden_size]`."""
+        self._require_open()
+        h = self._config.hidden_size
+        t0 = time.perf_counter()
+        w_buf, owns_w = self._stage_norm_weight(weight)
+        results: list[ExecutionResult] = []
+        try:
+            if isinstance(x, BufferHandle):
+                if not x.is_valid:
+                    raise UnsupportedShapeError(f"x BufferHandle {x.handle_id!r} is invalidated")
+                if len(x.shape) != 2 or x.shape[1] != h or normalize_dtype_name(x.dtype) != "bf16":
+                    raise UnsupportedShapeError(
+                        f"x BufferHandle must have shape [T, {h}] bf16, got {tuple(x.shape)} {x.dtype}"
+                    )
+                t_cap = int(x.shape[0])
+                mode_t = self._resolve_mode_for_device_t(t_cap)
+                eff_t = mode_t if valid_t is None else _validate_positive_int("valid_t", valid_t)
+                if eff_t > mode_t:
+                    raise UnsupportedShapeError(f"valid_t={eff_t} exceeds buffer capacity {mode_t}")
+                ws = self._ensure_workspace(mode_t)
+                programs = self._ensure_mode_programs(mode_t)
+                prog = programs.rmsnorm_zc if zero_centered else self._ensure_rmsnorm_1c(mode_t)
+                target_out = ws.out if out is None else out
+                if (
+                    not isinstance(target_out, BufferHandle)
+                    or not target_out.is_valid
+                    or tuple(target_out.shape) != (mode_t, h)
+                    or normalize_dtype_name(target_out.dtype) != "bf16"
+                ):
+                    raise UnsupportedShapeError(
+                        f"out must be valid BufferHandle ({mode_t}, {h}) bf16"
+                    )
+                args: list[BufferHandle | int] = [x, w_buf] if mode_t == 1 else [x, w_buf, eff_t]
+                res = self._backend.run(prog, args, [target_out])
+                results.append(res)
+                if return_device_buffer:
+                    return target_out, _merge_results(
+                        results, host_time_ms=(time.perf_counter() - t0) * 1000.0
+                    )
+                out_t = to_host_torch_tensor(
+                    self._backend.copy_d2h(target_out),
+                    expected_shape=(mode_t, h),
+                    expected_dtype="bf16",
+                )
+                d2h = int(out_t.numel() * out_t.element_size())
+                merged = ExecutionResult(
+                    outputs={},
+                    host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    device_time_ms=None,
+                    copy_bytes_h2d=sum(int(r.copy_bytes_h2d) for r in results),
+                    copy_bytes_d2h=sum(int(r.copy_bytes_d2h) for r in results) + d2h,
+                    metadata=dict(res.metadata),
+                )
+                return out_t[:eff_t].clone() if valid_t is not None else out_t, merged
+
+            if return_device_buffer or out is not None:
+                raise UnsupportedShapeError(
+                    "return_device_buffer=True / out=BufferHandle requires device BufferHandle x"
+                )
+            host_x = to_host_torch_tensor(x, expected_dtype="bf16")
+            if host_x.ndim != 2 or host_x.shape[0] <= 0 or host_x.shape[1] != h:
+                raise UnsupportedShapeError(
+                    f"x must have shape [T>0, {h}] bf16, got {tuple(host_x.shape)}"
+                )
+            total_t = int(host_x.shape[0])
+            if total_t == 1:
+                ws = self._ensure_workspace(1)
+                programs = self._ensure_mode_programs(1)
+                prog = programs.rmsnorm_zc if zero_centered else self._ensure_rmsnorm_1c(1)
+                self._backend.copy_h2d(ws.x, host_x)
+                h2d_bytes = int(host_x.numel() * host_x.element_size())
+                res = self._backend.run(prog, [ws.x, w_buf], [ws.out])
+                results.append(res)
+                out_t = to_host_torch_tensor(
+                    self._backend.copy_d2h(ws.out), expected_shape=(1, h), expected_dtype="bf16"
+                )
+                d2h_bytes = int(out_t.numel() * out_t.element_size())
+                return out_t, ExecutionResult(
+                    outputs={},
+                    host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    device_time_ms=None,
+                    copy_bytes_h2d=h2d_bytes + res.copy_bytes_h2d,
+                    copy_bytes_d2h=d2h_bytes + res.copy_bytes_d2h,
+                    metadata=dict(res.metadata),
+                )
+
+            cap = self._prefill_chunk_tokens
+            ws = self._ensure_workspace(cap)
+            programs = self._ensure_mode_programs(cap)
+            prog = programs.rmsnorm_zc if zero_centered else self._ensure_rmsnorm_1c(cap)
+            chunks: list[torch.Tensor] = []
+            h2d_bytes = 0
+            d2h_bytes = 0
+            padded = torch.zeros((cap, h), dtype=torch.bfloat16)
+            for start in range(0, total_t, cap):
+                eff = min(cap, total_t - start)
+                if eff < cap:
+                    padded.zero_()
+                padded[:eff].copy_(host_x[start : start + eff])
+                self._backend.copy_h2d(ws.x, padded)
+                h2d_bytes += int(padded.numel() * padded.element_size())
+                res = self._backend.run(prog, [ws.x, w_buf, eff], [ws.out])
+                results.append(res)
+                chunk_out = to_host_torch_tensor(
+                    self._backend.copy_d2h(ws.out), expected_shape=(cap, h), expected_dtype="bf16"
+                )
+                d2h_bytes += int(chunk_out.numel() * chunk_out.element_size())
+                chunks.append(chunk_out[:eff].clone())
+            out_full = torch.cat(chunks, dim=0)
+            return out_full, ExecutionResult(
+                outputs={},
+                host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                device_time_ms=None,
+                copy_bytes_h2d=sum(int(r.copy_bytes_h2d) for r in results) + h2d_bytes,
+                copy_bytes_d2h=sum(int(r.copy_bytes_d2h) for r in results) + d2h_bytes,
+                metadata=dict(results[-1].metadata),
+            )
+        finally:
+            if owns_w:
+                self._backend.free_buffer(w_buf)
+
+    def residual_add(
+        self,
+        x: BufferHandle | HostArray,
+        y: BufferHandle | HostArray,
+        *,
+        out: BufferHandle | None = None,
+        return_device_buffer: bool = False,
+    ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
+        """Run BF16 residual add ``(x_fp32 + y_fp32).bf16`` via dynamic-T program."""
+        self._require_open()
+        h = self._config.hidden_size
+        t0 = time.perf_counter()
+        prog = self._ensure_residual_program()
+
+        if isinstance(x, BufferHandle) or isinstance(y, BufferHandle):
+            if not (isinstance(x, BufferHandle) and isinstance(y, BufferHandle)):
+                raise UnsupportedShapeError("residual_add requires both x and y to be BufferHandles or HostArrays")
+            if not x.is_valid or not y.is_valid:
+                raise UnsupportedShapeError("residual_add received an invalidated BufferHandle")
+            if (
+                len(x.shape) != 2
+                or x.shape[1] != h
+                or tuple(x.shape) != tuple(y.shape)
+                or normalize_dtype_name(x.dtype) != "bf16"
+                or normalize_dtype_name(y.dtype) != "bf16"
+            ):
+                raise UnsupportedShapeError(
+                    f"residual_add expects matching [T, {h}] bf16 buffers, "
+                    f"got {tuple(x.shape)}/{x.dtype} and {tuple(y.shape)}/{y.dtype}"
+                )
+            t_len = int(x.shape[0])
+            temp_out: BufferHandle | None = None
+            if out is not None:
+                if (
+                    not isinstance(out, BufferHandle)
+                    or not out.is_valid
+                    or tuple(out.shape) != (t_len, h)
+                    or normalize_dtype_name(out.dtype) != "bf16"
+                ):
+                    raise UnsupportedShapeError(
+                        f"out must be valid BufferHandle ({t_len}, {h}) bf16"
+                    )
+                target_out = out
+            elif t_len in self._workspaces and self._workspaces[t_len].out.is_valid:
+                target_out = self._workspaces[t_len].out
+            elif t_len in (1, self._prefill_chunk_tokens):
+                target_out = self._ensure_workspace(t_len).out
+            else:
+                temp_out = self._backend.alloc_buffer(
+                    BufferSpec((t_len, h), "bf16", "io", zero_init=True)
+                )
+                target_out = temp_out
+
+            try:
+                res = self._backend.run(prog, [x, y], [target_out])
+                if return_device_buffer:
+                    return target_out, ExecutionResult(
+                        outputs={},
+                        host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                        device_time_ms=None,
+                        copy_bytes_h2d=res.copy_bytes_h2d,
+                        copy_bytes_d2h=res.copy_bytes_d2h,
+                        metadata=dict(res.metadata),
+                    )
+                host_out = to_host_torch_tensor(
+                    self._backend.copy_d2h(target_out),
+                    expected_shape=(t_len, h),
+                    expected_dtype="bf16",
+                )
+                d2h = int(host_out.numel() * host_out.element_size())
+                return host_out, ExecutionResult(
+                    outputs={},
+                    host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    device_time_ms=None,
+                    copy_bytes_h2d=res.copy_bytes_h2d,
+                    copy_bytes_d2h=res.copy_bytes_d2h + d2h,
+                    metadata=dict(res.metadata),
+                )
+            finally:
+                if temp_out is not None and not return_device_buffer:
+                    self._backend.free_buffer(temp_out)
+
+        if return_device_buffer or out is not None:
+            raise UnsupportedShapeError(
+                "return_device_buffer=True / out=BufferHandle requires device BufferHandle inputs"
+            )
+        hx = to_host_torch_tensor(x, expected_dtype="bf16")
+        if hx.ndim != 2 or hx.shape[0] <= 0 or hx.shape[1] != h:
+            raise UnsupportedShapeError(f"x must have shape [T>0, {h}] bf16, got {tuple(hx.shape)}")
+        hy = to_host_torch_tensor(y, expected_shape=tuple(hx.shape), expected_dtype="bf16")
+        t_len = int(hx.shape[0])
+        bx = self._backend.alloc_buffer(BufferSpec((t_len, h), "bf16", "io"), init_data=hx)
+        by = self._backend.alloc_buffer(BufferSpec((t_len, h), "bf16", "io"), init_data=hy)
+        bo = self._backend.alloc_buffer(BufferSpec((t_len, h), "bf16", "io", zero_init=True))
+        try:
+            res = self._backend.run(prog, [bx, by], [bo])
+            host_out = to_host_torch_tensor(
+                self._backend.copy_d2h(bo), expected_shape=(t_len, h), expected_dtype="bf16"
+            )
+            nbytes = int(hx.numel() * hx.element_size())
+            return host_out, ExecutionResult(
+                outputs={},
+                host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                device_time_ms=None,
+                copy_bytes_h2d=res.copy_bytes_h2d + 2 * nbytes,
+                copy_bytes_d2h=res.copy_bytes_d2h + nbytes,
+                metadata=dict(res.metadata),
+            )
+        finally:
+            self._backend.free_buffer(bx)
+            self._backend.free_buffer(by)
+            self._backend.free_buffer(bo)
+
+    def _run_mlp_chunk_device(
+        self,
+        x_buf: BufferHandle,
+        res_w: ResidentMlpWeights,
+        ws: _MlpWorkspace,
+        programs: _MlpModePrograms,
+        swiglu_prog: CompiledProgramHandle,
+        out_buf: BufferHandle,
+        residual_buf: BufferHandle | None,
+    ) -> list[ExecutionResult]:
+        res_list: list[ExecutionResult] = []
+        # gate_proj & up_proj share the single compiled gate_up_linear program via BufferHandle swap.
+        res_list.append(
+            self._backend.run(programs.gate_up_linear, [x_buf, res_w.gate_proj], [ws.gate])
+        )
+        res_list.append(
+            self._backend.run(programs.gate_up_linear, [x_buf, res_w.up_proj], [ws.up])
+        )
+        res_list.append(self._backend.run(swiglu_prog, [ws.gate, ws.up], [ws.act]))
+        if residual_buf is None:
+            res_list.append(
+                self._backend.run(programs.down_linear, [ws.act, res_w.down_proj], [out_buf])
+            )
+        else:
+            res_list.append(
+                self._backend.run(programs.down_linear, [ws.act, res_w.down_proj], [ws.y])
+            )
+            res_prog = self._ensure_residual_program()
+            res_list.append(self._backend.run(res_prog, [residual_buf, ws.y], [out_buf]))
+        return res_list
+
+    def swiglu_mlp(
+        self,
+        x: BufferHandle | HostArray,
+        weights: ResidentMlpWeights | MlpLayerWeights | Mapping[str, torch.Tensor],
+        *,
+        residual: BufferHandle | HostArray | None = None,
+        out: BufferHandle | None = None,
+        valid_t: int | None = None,
+        return_device_buffer: bool = False,
+    ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
+        """Execute ``down_proj(silu(gate_proj(x)) * up_proj(x))`` (+ optional residual add)."""
+        self._require_open()
+        h = self._config.hidden_size
+        t0 = time.perf_counter()
+
+        owns_weights = False
+        if isinstance(weights, ResidentMlpWeights):
+            res_w = _validate_resident_mlp_weights(weights, self._config)
+        else:
+            res_w = self.alloc_mlp_weights(weights)
+            owns_weights = True
+
+        results: list[ExecutionResult] = []
+        try:
+            swiglu_prog = self._ensure_swiglu_program()
+            if isinstance(x, BufferHandle):
+                if not x.is_valid:
+                    raise UnsupportedShapeError(f"x BufferHandle {x.handle_id!r} is invalidated")
+                if len(x.shape) != 2 or x.shape[1] != h or normalize_dtype_name(x.dtype) != "bf16":
+                    raise UnsupportedShapeError(
+                        f"x BufferHandle must have shape [T, {h}] bf16, got {tuple(x.shape)} {x.dtype}"
+                    )
+                t_cap = int(x.shape[0])
+                mode_t = self._resolve_mode_for_device_t(t_cap)
+                eff_t = mode_t if valid_t is None else _validate_positive_int("valid_t", valid_t)
+                if eff_t > mode_t:
+                    raise UnsupportedShapeError(f"valid_t={eff_t} exceeds buffer capacity {mode_t}")
+
+                ws = self._ensure_workspace(mode_t)
+                programs = self._ensure_mode_programs(mode_t)
+                target_out = ws.out if out is None else out
+                if (
+                    not isinstance(target_out, BufferHandle)
+                    or not target_out.is_valid
+                    or tuple(target_out.shape) != (mode_t, h)
+                    or normalize_dtype_name(target_out.dtype) != "bf16"
+                ):
+                    raise UnsupportedShapeError(
+                        f"out must be valid BufferHandle ({mode_t}, {h}) bf16"
+                    )
+
+                res_buf: BufferHandle | None = None
+                extra_h2d = 0
+                if residual is not None:
+                    if isinstance(residual, BufferHandle):
+                        if (
+                            not residual.is_valid
+                            or tuple(residual.shape) != (mode_t, h)
+                            or normalize_dtype_name(residual.dtype) != "bf16"
+                        ):
+                            raise UnsupportedShapeError(
+                                f"residual BufferHandle must have shape ({mode_t}, {h}) bf16"
+                            )
+                        res_buf = residual
+                    else:
+                        h_res = to_host_torch_tensor(
+                            residual, expected_shape=(mode_t, h), expected_dtype="bf16"
+                        )
+                        self._backend.copy_h2d(ws.x, h_res)
+                        extra_h2d += int(h_res.numel() * h_res.element_size())
+                        res_buf = ws.x
+
+                results.extend(
+                    self._run_mlp_chunk_device(
+                        x, res_w, ws, programs, swiglu_prog, target_out, res_buf
+                    )
+                )
+                if return_device_buffer:
+                    merged = _merge_results(
+                        results, host_time_ms=(time.perf_counter() - t0) * 1000.0
+                    )
+                    return target_out, ExecutionResult(
+                        outputs=merged.outputs,
+                        host_time_ms=merged.host_time_ms,
+                        device_time_ms=None,
+                        copy_bytes_h2d=merged.copy_bytes_h2d + extra_h2d,
+                        copy_bytes_d2h=merged.copy_bytes_d2h,
+                        metadata=merged.metadata,
+                    )
+                out_t = to_host_torch_tensor(
+                    self._backend.copy_d2h(target_out),
+                    expected_shape=(mode_t, h),
+                    expected_dtype="bf16",
+                )
+                d2h = int(out_t.numel() * out_t.element_size())
+                merged = _merge_results(results, host_time_ms=(time.perf_counter() - t0) * 1000.0)
+                return (out_t[:eff_t].clone() if valid_t is not None else out_t), ExecutionResult(
+                    outputs={},
+                    host_time_ms=merged.host_time_ms,
+                    device_time_ms=None,
+                    copy_bytes_h2d=merged.copy_bytes_h2d + extra_h2d,
+                    copy_bytes_d2h=merged.copy_bytes_d2h + d2h,
+                    metadata=merged.metadata,
+                )
+
+            if return_device_buffer or out is not None:
+                raise UnsupportedShapeError(
+                    "return_device_buffer=True / out=BufferHandle requires device BufferHandle x"
+                )
+            host_x = to_host_torch_tensor(x, expected_dtype="bf16")
+            if host_x.ndim != 2 or host_x.shape[0] <= 0 or host_x.shape[1] != h:
+                raise UnsupportedShapeError(
+                    f"x must have shape [T>0, {h}] bf16, got {tuple(host_x.shape)}"
+                )
+            total_t = int(host_x.shape[0])
+            host_res: torch.Tensor | None = None
+            if residual is not None:
+                if isinstance(residual, BufferHandle):
+                    raise UnsupportedShapeError(
+                        "Cannot mix HostArray x with BufferHandle residual"
+                    )
+                host_res = to_host_torch_tensor(
+                    residual, expected_shape=(total_t, h), expected_dtype="bf16"
+                )
+
+            if total_t == 1:
+                ws = self._ensure_workspace(1)
+                programs = self._ensure_mode_programs(1)
+                self._backend.copy_h2d(ws.x, host_x)
+                h2d_bytes = int(host_x.numel() * host_x.element_size())
+                res_buf = None
+                if host_res is not None:
+                    res_tmp = self._backend.alloc_buffer(
+                        BufferSpec((1, h), "bf16", "io"), init_data=host_res
+                    )
+                    h2d_bytes += int(host_res.numel() * host_res.element_size())
+                    res_buf = res_tmp
+                else:
+                    res_tmp = None
+                try:
+                    results.extend(
+                        self._run_mlp_chunk_device(
+                            ws.x, res_w, ws, programs, swiglu_prog, ws.out, res_buf
+                        )
+                    )
+                    out_t = to_host_torch_tensor(
+                        self._backend.copy_d2h(ws.out),
+                        expected_shape=(1, h),
+                        expected_dtype="bf16",
+                    )
+                    d2h_bytes = int(out_t.numel() * out_t.element_size())
+                finally:
+                    if res_tmp is not None:
+                        self._backend.free_buffer(res_tmp)
+                merged = _merge_results(results, host_time_ms=(time.perf_counter() - t0) * 1000.0)
+                return out_t, ExecutionResult(
+                    outputs={},
+                    host_time_ms=merged.host_time_ms,
+                    device_time_ms=None,
+                    copy_bytes_h2d=merged.copy_bytes_h2d + h2d_bytes,
+                    copy_bytes_d2h=merged.copy_bytes_d2h + d2h_bytes,
+                    metadata=merged.metadata,
+                )
+
+            cap = self._prefill_chunk_tokens
+            ws = self._ensure_workspace(cap)
+            programs = self._ensure_mode_programs(cap)
+            padded_x = torch.zeros((cap, h), dtype=torch.bfloat16)
+            padded_res = torch.zeros((cap, h), dtype=torch.bfloat16) if host_res is not None else None
+            res_tmp = (
+                self._backend.alloc_buffer(BufferSpec((cap, h), "bf16", "io", zero_init=True))
+                if host_res is not None
+                else None
+            )
+            h2d_bytes = 0
+            d2h_bytes = 0
+            chunks: list[torch.Tensor] = []
+            try:
+                for start in range(0, total_t, cap):
+                    eff = min(cap, total_t - start)
+                    if eff < cap:
+                        padded_x.zero_()
+                    padded_x[:eff].copy_(host_x[start : start + eff])
+                    self._backend.copy_h2d(ws.x, padded_x)
+                    h2d_bytes += int(padded_x.numel() * padded_x.element_size())
+                    if res_tmp is not None and padded_res is not None and host_res is not None:
+                        if eff < cap:
+                            padded_res.zero_()
+                        padded_res[:eff].copy_(host_res[start : start + eff])
+                        self._backend.copy_h2d(res_tmp, padded_res)
+                        h2d_bytes += int(padded_res.numel() * padded_res.element_size())
+                    results.extend(
+                        self._run_mlp_chunk_device(
+                            ws.x, res_w, ws, programs, swiglu_prog, ws.out, res_tmp
+                        )
+                    )
+                    chunk_out = to_host_torch_tensor(
+                        self._backend.copy_d2h(ws.out),
+                        expected_shape=(cap, h),
+                        expected_dtype="bf16",
+                    )
+                    d2h_bytes += int(chunk_out.numel() * chunk_out.element_size())
+                    chunks.append(chunk_out[:eff].clone())
+            finally:
+                if res_tmp is not None:
+                    self._backend.free_buffer(res_tmp)
+            out_full = torch.cat(chunks, dim=0)
+            merged = _merge_results(results, host_time_ms=(time.perf_counter() - t0) * 1000.0)
+            return out_full, ExecutionResult(
+                outputs={},
+                host_time_ms=merged.host_time_ms,
+                device_time_ms=None,
+                copy_bytes_h2d=merged.copy_bytes_h2d + h2d_bytes,
+                copy_bytes_d2h=merged.copy_bytes_d2h + d2h_bytes,
+                metadata=merged.metadata,
+            )
+        finally:
+            if owns_weights:
+                for handle in res_w.all_handles():
+                    if handle.is_valid:
+                        self._backend.free_buffer(handle)
+
+    def close(self) -> None:
+        """Free runner-owned workspace buffers and optionally close owned backend."""
+        if self._closed:
+            return
+        for ws in self._workspaces.values():
+            for handle in ws.all_handles():
+                if handle.is_valid:
+                    self._backend.free_buffer(handle)
+        self._workspaces.clear()
+        self._mode_programs.clear()
+        self._rmsnorm_1c_programs.clear()
+        self._residual_program = None
+        self._swiglu_program = None
+        self._registered_handles.clear()
+        self._closed = True
+        if self._owns_backend:
+            self._backend.close()
+
+
+__all__ = [
+    "PyPTOMlpNormRunner",
+    "ResidentMlpWeights",
+    "make_residual_add_kernel",
+    "make_rmsnorm_kernel",
+    "make_swiglu_kernel",
+]
