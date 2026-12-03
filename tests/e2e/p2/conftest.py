@@ -23,9 +23,16 @@ from ail.models.qwen3_8_gdn.full_config import (
 )
 from ail.models.qwen3_8_gdn.full_golden import eval_logits_metrics, eval_tensor_metrics
 from ail.models.qwen3_8_gdn.full_weights import (
+    AttnDecoderLayerWeights,
+    DecoderLayerNormWeights,
+    FullAttnLayerWeights,
+    GdnDecoderLayerWeights,
+    MlpLayerWeights,
     Qwen38ModelWeights,
+    expected_group_tensor_specs,
     make_synthetic_model_weights,
 )
+from ail.models.qwen3_8_gdn.weights import GdnLayerWeights
 from ail.models.qwen3_8_gdn.tokenizer import (
     ENDOFTEXT_TOKEN_ID,
     IM_END_TOKEN_ID,
@@ -40,6 +47,74 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 STRICT_E2E_ENV = "AIL_P2_E2E_STRICT"
 
 _BYTE_TO_UNI = bytes_to_unicode()
+_BACKEND_PROGRAM_TRACKERS: dict[int, dict[str, Any]] = {}
+
+
+def _install_backend_program_tracker(backend: DeviceBackend) -> None:
+    """Attach an opaque-box compile/register tracker on a DeviceBackend instance."""
+    key = id(backend)
+    if key in _BACKEND_PROGRAM_TRACKERS:
+        return
+    state: dict[str, Any] = {
+        "compiled_ids": set(),
+        "registered_ids": set(),
+        "compile_calls": 0,
+        "register_calls": 0,
+    }
+    _BACKEND_PROGRAM_TRACKERS[key] = state
+    orig_compile = backend.compile
+    orig_register = backend.register
+
+    def _tracked_compile(*args: Any, **kwargs: Any) -> Any:
+        handle = orig_compile(*args, **kwargs)
+        state["compile_calls"] += 1
+        prog_id = getattr(handle, "program_id", None)
+        if isinstance(prog_id, str) and prog_id:
+            state["compiled_ids"].add(prog_id)
+        return handle
+
+    def _tracked_register(program: Any, *args: Any, **kwargs: Any) -> Any:
+        handle = orig_register(program, *args, **kwargs)
+        state["register_calls"] += 1
+        prog_id = getattr(handle, "program_id", None) or getattr(program, "program_id", None)
+        if isinstance(prog_id, str) and prog_id:
+            state["registered_ids"].add(prog_id)
+        return handle
+
+    setattr(backend, "compile", _tracked_compile)
+    setattr(backend, "register", _tracked_register)
+
+
+def backend_registered_callable_count(backend: DeviceBackend) -> int:
+    """Return registered callable/program count from public backend APIs or tracked calls."""
+    for attr in ("registered_callable_count", "callable_count"):
+        val = getattr(backend, attr, None)
+        if callable(val):
+            val = val()
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    for attr in ("registered_callables", "programs"):
+        val = getattr(backend, attr, None)
+        if isinstance(val, Mapping):
+            return len(val)
+        if isinstance(val, (set, frozenset, list, tuple)):
+            return len(val)
+    stats_fn = getattr(backend, "stats", None)
+    if callable(stats_fn):
+        stats = stats_fn()
+        if isinstance(stats, Mapping):
+            for key in ("registered_callable_count", "callable_count", "registered_programs"):
+                if (
+                    key in stats
+                    and isinstance(stats[key], int)
+                    and not isinstance(stats[key], bool)
+                ):
+                    return int(stats[key])
+    tracker = _BACKEND_PROGRAM_TRACKERS.get(id(backend))
+    if tracker is not None:
+        unique_ids = tracker["registered_ids"] | tracker["compiled_ids"]
+        return max(len(unique_ids), int(tracker["compile_calls"]))
+    return 0
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -125,6 +200,7 @@ def resolve_p2_npu_backend(target: BackendTarget) -> DeviceBackend:
         pytest.fail("ail.backends.pypto must export PyPTOBackend or create_backend", pytrace=False)
 
     assert isinstance(backend, DeviceBackend)
+    _install_backend_program_tracker(backend)
     return backend
 
 
@@ -158,6 +234,7 @@ def make_p2_npu_backend() -> Iterator[Callable[..., DeviceBackend]]:
     yield _factory
 
     for backend in reversed(created):
+        _BACKEND_PROGRAM_TRACKERS.pop(id(backend), None)
         try:
             backend.close()
         except Exception:
@@ -275,26 +352,132 @@ def resolve_tokenizer_files(*, required: bool = True) -> tuple[Path, Path | None
 
 
 def resolve_survey_2_dir() -> Path | None:
-    """Locate optional Survey 2 reference spec directory without personal home literals."""
+    """Locate optional Survey 2 reference spec directory via `AIL_P2_SURVEY_2_DIR`."""
     env_dir = os.environ.get("AIL_P2_SURVEY_2_DIR", "").strip()
-    candidates: list[Path] = []
     if env_dir:
-        candidates.append(Path(env_dir))
-    candidates.append(
-        Path.home()
-        / ".gemini"
-        / "antigravity-cli"
-        / "brain"
-        / "58200787-a31a-458c-ad5e-a93f88c5ed22"
-        / "scratch"
-        / ".agents"
-        / "teamwork"
-        / "teamwork_spec_miner_survey_2"
-    )
-    for cand in candidates:
+        cand = Path(env_dir)
         if cand.is_dir():
             return cand
     return None
+
+
+def load_cpu_model_weights_from_dir(
+    full_weights_dir: Path | str,
+    cfg: Qwen38FullConfig,
+) -> Qwen38ModelWeights:
+    """Load and validate full `Qwen38ModelWeights` from safetensors shards on CPU."""
+    try:
+        from safetensors.torch import load_file
+    except ImportError as exc:
+        pytest.fail(f"safetensors.torch is required to load CPU golden weights: {exc}", pytrace=False)
+
+    weights_path = Path(full_weights_dir)
+    index_path = weights_path / "model.safetensors.index.json"
+    if not index_path.is_file():
+        pytest.fail(f"Missing model.safetensors.index.json in {weights_path}", pytrace=False)
+
+    try:
+        index_data = json.loads(index_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        pytest.fail(f"Failed parsing {index_path}: {exc}", pytrace=False)
+
+    weight_map = index_data.get("weight_map")
+    if not isinstance(weight_map, Mapping) or not weight_map:
+        pytest.fail(f"Invalid or empty weight_map in {index_path}", pytrace=False)
+
+    expected_specs = expected_group_tensor_specs(cfg, "text_only")
+    shard_to_specs: dict[str, list[Any]] = {}
+    for spec in expected_specs:
+        shard_name = weight_map.get(spec.name)
+        if not isinstance(shard_name, str) or not shard_name:
+            pytest.fail(
+                f"Tensor {spec.name!r} missing from weight_map in {index_path}",
+                pytrace=False,
+            )
+        shard_path = weights_path / shard_name
+        if not shard_path.is_file():
+            pytest.fail(
+                f"Missing safetensors shard {shard_path} for tensor {spec.name!r}",
+                pytrace=False,
+            )
+        shard_to_specs.setdefault(shard_name, []).append(spec)
+
+    loaded: dict[str, torch.Tensor] = {}
+    for shard_name, specs_in_shard in shard_to_specs.items():
+        shard_path = weights_path / shard_name
+        try:
+            shard_tensors = load_file(str(shard_path), device="cpu")
+        except Exception as exc:
+            pytest.fail(f"Failed loading safetensors shard {shard_path}: {exc}", pytrace=False)
+        for spec in specs_in_shard:
+            if spec.name not in shard_tensors:
+                pytest.fail(
+                    f"Tensor {spec.name!r} missing inside shard {shard_path}",
+                    pytrace=False,
+                )
+            tensor = shard_tensors[spec.name]
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or tuple(tensor.shape) != spec.shape
+                or tensor.dtype != spec.dtype
+            ):
+                pytest.fail(
+                    f"Invalid tensor {spec.name!r} in {shard_path}: "
+                    f"got shape={getattr(tensor, 'shape', None)} dtype={getattr(tensor, 'dtype', None)}, "
+                    f"expected shape={spec.shape} dtype={spec.dtype}",
+                    pytrace=False,
+                )
+            loaded[spec.name] = tensor.clone()
+        del shard_tensors
+
+    embed_tokens = loaded["model.language_model.embed_tokens.weight"]
+    final_norm = loaded["model.language_model.norm.weight"]
+    lm_head = embed_tokens if cfg.tie_word_embeddings else loaded["lm_head.weight"]
+
+    layers: list[GdnDecoderLayerWeights | AttnDecoderLayerWeights] = []
+    for idx, ltype in enumerate(cfg.layer_types):
+        prefix = f"model.language_model.layers.{idx}."
+        norms = DecoderLayerNormWeights(
+            input_layernorm=loaded[prefix + "input_layernorm.weight"],
+            post_attention_layernorm=loaded[prefix + "post_attention_layernorm.weight"],
+        )
+        mlp = MlpLayerWeights(
+            gate_proj=loaded[prefix + "mlp.gate_proj.weight"],
+            up_proj=loaded[prefix + "mlp.up_proj.weight"],
+            down_proj=loaded[prefix + "mlp.down_proj.weight"],
+        )
+        if ltype == "linear_attention":
+            gp = prefix + "linear_attn."
+            gdn_w = GdnLayerWeights(
+                in_proj_qkv=loaded[gp + "in_proj_qkv.weight"],
+                in_proj_z=loaded[gp + "in_proj_z.weight"],
+                in_proj_a=loaded[gp + "in_proj_a.weight"],
+                in_proj_b=loaded[gp + "in_proj_b.weight"],
+                conv1d_weight=loaded[gp + "conv1d.weight"],
+                a_log=loaded[gp + "A_log"],
+                dt_bias=loaded[gp + "dt_bias"],
+                norm_weight=loaded[gp + "norm.weight"],
+                out_proj=loaded[gp + "out_proj.weight"],
+            )
+            layers.append(GdnDecoderLayerWeights(norms=norms, linear_attn=gdn_w, mlp=mlp))
+        else:
+            ap = prefix + "self_attn."
+            attn_w = FullAttnLayerWeights(
+                q_proj=loaded[ap + "q_proj.weight"],
+                k_proj=loaded[ap + "k_proj.weight"],
+                v_proj=loaded[ap + "v_proj.weight"],
+                o_proj=loaded[ap + "o_proj.weight"],
+                q_norm=loaded[ap + "q_norm.weight"],
+                k_norm=loaded[ap + "k_norm.weight"],
+            )
+            layers.append(AttnDecoderLayerWeights(norms=norms, self_attn=attn_w, mlp=mlp))
+
+    return Qwen38ModelWeights(
+        embed_tokens=embed_tokens,
+        layers=tuple(layers),
+        norm=final_norm,
+        lm_head=lm_head,
+    )
 
 
 def to_torch_tensor(value: Any) -> torch.Tensor:

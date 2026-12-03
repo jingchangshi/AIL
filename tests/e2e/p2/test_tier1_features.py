@@ -57,6 +57,7 @@ from ail.models.qwen3_8_gdn.full_weights import (
     VALID_WEIGHT_GROUPS,
     DecoderLayerNormWeights,
     GdnDecoderLayerWeights,
+    MlpLayerWeights,
     check_disk_space_preflight,
     compute_p2_weight_budgets,
     expected_group_tensor_specs,
@@ -87,7 +88,9 @@ from ail.models.qwen3_8_gdn.weights import (
 from .conftest import (
     assert_p2_logits_close,
     assert_p2_tensor_close,
+    backend_registered_callable_count,
     build_in_memory_safetensors_shard,
+    load_cpu_model_weights_from_dir,
     make_mock_hf_http_get,
     require_p2_symbol,
     resolve_cached_layer0_gdn_path,
@@ -466,22 +469,111 @@ def test_t1_f4_01_interleaved_q_gate_split_and_sigmoid_output_gate() -> None:
         head_dim=16,
     )
     weights = make_synthetic_full_attn_weights(cfg, seed=401)
-    x = _seed_bf16((8, cfg.hidden_size), seed=402, scale=0.4)
+    seq_len = 8
+    x = _seed_bf16((seq_len, cfg.hidden_size), seed=402, scale=0.4)
     kc = torch.zeros((32, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
     vc = torch.zeros_like(kc)
 
     out, _, _ = full_attn_prefill(x, weights, cfg, kc, vc, seq_pos=0, compute_dtype=torch.float32)
 
-    # Naive non-interleaved [q_width, q_width] split must disagree with interleaved [H, 2*D] split.
-    q_proj_out = F.linear(x.float(), weights.q_proj.float())
-    q_interleaved, gate_interleaved = torch.chunk(
-        q_proj_out.reshape(8, cfg.num_attention_heads, 2 * cfg.head_dim), 2, dim=-1
+    # Independent head-by-head reference calculation (no call to full_attn_prefill).
+    q_proj_out = F.linear(x.float(), weights.q_proj.float()).to(torch.bfloat16)
+    k_proj_out = F.linear(x.float(), weights.k_proj.float()).to(torch.bfloat16).reshape(
+        seq_len, cfg.num_key_value_heads, cfg.head_dim
     )
-    q_naive, gate_naive = torch.chunk(q_proj_out, 2, dim=-1)
-    assert not torch.allclose(q_interleaved.reshape(8, -1), q_naive)
-    assert not torch.allclose(gate_interleaved.reshape(8, -1), gate_naive)
-    assert out.shape == (8, cfg.hidden_size)
+    v_proj_out = F.linear(x.float(), weights.v_proj.float()).to(torch.bfloat16).reshape(
+        seq_len, cfg.num_key_value_heads, cfg.head_dim
+    )
+
+    def _head_by_head_reference(*, interleaved: bool) -> torch.Tensor:
+        d = cfg.head_dim
+        r = cfg.rotary_dim
+        half_r = r // 2
+        positions = torch.arange(seq_len, dtype=torch.float32)
+        inv_freq = 1.0 / (
+            cfg.rope_theta ** (torch.arange(0, r, 2, dtype=torch.float32) / r)
+        )
+        angles = positions[:, None] * inv_freq[None, :]
+        emb = torch.cat([angles, angles], dim=-1)
+        cos_t = emb.cos().to(torch.bfloat16)
+        sin_t = emb.sin().to(torch.bfloat16)
+
+        q_scale = 1.0 + weights.q_norm.float()
+        k_scale = 1.0 + weights.k_norm.float()
+
+        def _norm_and_rope_head(vec_td: torch.Tensor, norm_scale: torch.Tensor) -> torch.Tensor:
+            vf = vec_td.float()
+            normed = (vf * torch.rsqrt(vf.pow(2).mean(dim=-1, keepdim=True) + cfg.rms_norm_eps) * norm_scale).to(
+                torch.bfloat16
+            )
+            rot = normed[:, :r]
+            pass_part = normed[:, r:]
+            rot_half = torch.cat((-rot[:, half_r:], rot[:, :half_r]), dim=-1)
+            rotated = (rot * cos_t) + (rot_half * sin_t)
+            return torch.cat([rotated, pass_part], dim=-1)
+
+        k_heads = [
+            _norm_and_rope_head(k_proj_out[:, kv_h, :], k_scale)
+            for kv_h in range(cfg.num_key_value_heads)
+        ]
+
+        q_naive_all, gate_naive_all = torch.chunk(q_proj_out, 2, dim=-1)
+        q_naive_heads = q_naive_all.reshape(seq_len, cfg.num_attention_heads, d)
+        gate_naive_heads = gate_naive_all.reshape(seq_len, cfg.num_attention_heads, d)
+
+        q_inter_heads, gate_inter_heads = torch.chunk(
+            q_proj_out.reshape(seq_len, cfg.num_attention_heads, 2 * d), 2, dim=-1
+        )
+
+        causal_mask = torch.triu(torch.ones((seq_len, seq_len), dtype=torch.bool), diagonal=1)
+        attn_scale = d ** -0.5
+        head_outputs: list[torch.Tensor] = []
+        for h in range(cfg.num_attention_heads):
+            if interleaved:
+                q_h_raw = q_inter_heads[:, h, :]
+                gate_h = gate_inter_heads[:, h, :]
+            else:
+                q_h_raw = q_naive_heads[:, h, :]
+                gate_h = gate_naive_heads[:, h, :]
+            q_h = _norm_and_rope_head(q_h_raw, q_scale)
+            kv_idx = h // cfg.gqa_groups
+            k_h = k_heads[kv_idx]
+            v_h = v_proj_out[:, kv_idx, :]
+            scores = torch.matmul(q_h.float(), k_h.float().transpose(-2, -1)) * attn_scale
+            scores = scores.masked_fill(causal_mask, torch.finfo(torch.float32).min)
+            probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(torch.bfloat16)
+            ctx_h = torch.matmul(probs.float(), v_h.float()).to(torch.bfloat16)
+            gated_h = ctx_h * torch.sigmoid(gate_h)
+            head_outputs.append(gated_h)
+
+        concat_heads = torch.cat(head_outputs, dim=-1)
+        return F.linear(concat_heads.float(), weights.o_proj.float()).to(torch.bfloat16)
+
+    ref_interleaved = _head_by_head_reference(interleaved=True)
+    ref_naive = _head_by_head_reference(interleaved=False)
+
+    assert out.shape == (seq_len, cfg.hidden_size)
     assert out.dtype == torch.bfloat16
+    match_metrics = eval_tensor_metrics(
+        out,
+        ref_interleaved,
+        rtol=2e-2,
+        atol=2e-2,
+        max_rel_l2=2e-2,
+        min_cos_sim=0.999,
+    )
+    assert match_metrics["passed"] is True, f"T1-F4-01 mismatch vs head-by-head ref: {match_metrics}"
+
+    naive_metrics = eval_tensor_metrics(
+        out,
+        ref_naive,
+        rtol=2e-2,
+        atol=2e-2,
+        max_rel_l2=2e-2,
+        min_cos_sim=0.999,
+    )
+    assert naive_metrics["passed"] is False
+    assert not torch.allclose(out.float(), ref_naive.float(), rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.e2e
@@ -581,9 +673,13 @@ def test_t1_f4_05_cross_layer_weight_handle_swap_single_attn_program(
 
     runner = attn_runner_cls(p2_npu_backend, cfg)
     out3_a = to_torch_tensor(runner.prefill(x, w_l3, torch.zeros_like(kc3_g), torch.zeros_like(vc3_g), seq_pos=0))
+    cids_after_first = backend_registered_callable_count(p2_npu_backend)
     out7_a = to_torch_tensor(runner.prefill(x, w_l7, torch.zeros_like(kc7_g), torch.zeros_like(vc7_g), seq_pos=0))
+    cids_after_second = backend_registered_callable_count(p2_npu_backend)
     assert_p2_tensor_close(out3_a, out3_g, mode="prefill", label="T1-F4-05 layer3")
     assert_p2_tensor_close(out7_a, out7_g, mode="prefill", label="T1-F4-05 layer7")
+    assert cids_after_second == cids_after_first
+    assert cids_after_second < MAX_REGISTERED_CALLABLE_IDS
 
 
 # ===========================================================================
@@ -681,10 +777,14 @@ def test_t1_f5_05_cross_layer_ffn_weight_swap_reuses_program(p2_npu_backend: Dev
 
     runner = runner_cls(p2_npu_backend, cfg)
     a0 = runner.swiglu_mlp(x, w0)
+    cids_after_first = backend_registered_callable_count(p2_npu_backend)
     a1 = runner.swiglu_mlp(x, w1)
+    cids_after_second = backend_registered_callable_count(p2_npu_backend)
     assert_p2_tensor_close(a0, g0, mode="prefill", label="T1-F5-05 layer0")
     assert_p2_tensor_close(a1, g1, mode="prefill", label="T1-F5-05 layer1")
     assert not torch.equal(to_torch_tensor(a0), to_torch_tensor(a1))
+    assert cids_after_second == cids_after_first
+    assert cids_after_second < MAX_REGISTERED_CALLABLE_IDS
 
 
 # ===========================================================================
@@ -807,26 +907,104 @@ def test_t1_f6_04_real_layer0_gdn_decoder_layer_npu(p2_npu_backend: DeviceBacken
 
     norms_file = p2_dir / "layer0_norms.pt"
     mlp_file = p2_dir / "layer0_mlp.pt"
+    norm_specs = expected_group_tensor_specs(cfg, "norms", layer=0)
+    mlp_specs = expected_group_tensor_specs(cfg, "mlp", layer=0)
+    prefix0 = "model.language_model.layers.0."
+
+    def _pick_tensor(mapping: dict[str, torch.Tensor], full_name: str, short_name: str) -> torch.Tensor:
+        if short_name in mapping:
+            return mapping[short_name]
+        if full_name in mapping:
+            return mapping[full_name]
+        pytest.fail(
+            f"Missing Layer 0 tensor {full_name!r} (or {short_name!r}) in {p2_dir}",
+            pytrace=False,
+        )
+
     if norms_file.is_file() and mlp_file.is_file():
         norms_d = torch.load(norms_file, map_location="cpu", weights_only=True)
         mlp_d = torch.load(mlp_file, map_location="cpu", weights_only=True)
-        norms = DecoderLayerNormWeights(
-            input_layernorm=norms_d["input_layernorm.weight"],
-            post_attention_layernorm=norms_d["post_attention_layernorm.weight"],
+        if not isinstance(norms_d, dict) or not isinstance(mlp_d, dict):
+            pytest.fail(f"Expected dict checkpoints in {norms_file} and {mlp_file}", pytrace=False)
+        in_ln = _pick_tensor(norms_d, prefix0 + "input_layernorm.weight", "input_layernorm.weight")
+        post_ln = _pick_tensor(
+            norms_d, prefix0 + "post_attention_layernorm.weight", "post_attention_layernorm.weight"
         )
-        from ail.models.qwen3_8_gdn.full_weights import MlpLayerWeights
-
-        mlp_w = MlpLayerWeights(
-            gate_proj=mlp_d["gate_proj.weight"],
-            up_proj=mlp_d["up_proj.weight"],
-            down_proj=mlp_d["down_proj.weight"],
-        )
+        gate_w = _pick_tensor(mlp_d, prefix0 + "mlp.gate_proj.weight", "gate_proj.weight")
+        up_w = _pick_tensor(mlp_d, prefix0 + "mlp.up_proj.weight", "up_proj.weight")
+        down_w = _pick_tensor(mlp_d, prefix0 + "mlp.down_proj.weight", "down_proj.weight")
+        loaded_l0 = {
+            prefix0 + "input_layernorm.weight": in_ln,
+            prefix0 + "post_attention_layernorm.weight": post_ln,
+            prefix0 + "mlp.gate_proj.weight": gate_w,
+            prefix0 + "mlp.up_proj.weight": up_w,
+            prefix0 + "mlp.down_proj.weight": down_w,
+        }
+        for spec in (*norm_specs, *mlp_specs):
+            t = loaded_l0[spec.name]
+            if tuple(t.shape) != spec.shape or t.dtype != spec.dtype:
+                pytest.fail(
+                    f"Invalid Layer 0 tensor {spec.name!r}: shape={tuple(t.shape)} dtype={t.dtype}, "
+                    f"expected shape={spec.shape} dtype={spec.dtype}",
+                    pytrace=False,
+                )
+        norms = DecoderLayerNormWeights(input_layernorm=in_ln, post_attention_layernorm=post_ln)
+        mlp_w = MlpLayerWeights(gate_proj=gate_w, up_proj=up_w, down_proj=down_w)
     else:
+        safetensor_files = sorted(p2_dir.glob("*.safetensors"))
+        if not safetensor_files:
+            pytest.fail(
+                f"Real Layer 0 norms/MLP weights missing in {p2_dir}: expected layer0_norms.pt + "
+                "layer0_mlp.pt or .safetensors shards (refusing silent synthetic fallback).",
+                pytrace=False,
+            )
+        try:
+            from safetensors.torch import load_file
+        except ImportError as exc:
+            pytest.fail(f"safetensors.torch required to extract Layer 0 weights: {exc}", pytrace=False)
+
+        needed_specs = (*norm_specs, *mlp_specs)
+        extracted: dict[str, torch.Tensor] = {}
+        index_path = p2_dir / "model.safetensors.index.json"
+        if index_path.is_file():
+            wmap = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
+            shard_names = sorted({wmap[s.name] for s in needed_specs if s.name in wmap})
+            cand_shards = [p2_dir / sn for sn in shard_names if (p2_dir / sn).is_file()]
+        else:
+            cand_shards = safetensor_files
+
+        for shard_path in cand_shards:
+            shard_tensors = load_file(str(shard_path), device="cpu")
+            for spec in needed_specs:
+                if spec.name in shard_tensors and spec.name not in extracted:
+                    extracted[spec.name] = shard_tensors[spec.name].clone()
+            del shard_tensors
+            if len(extracted) == len(needed_specs):
+                break
+
+        missing = [s.name for s in needed_specs if s.name not in extracted]
+        if missing:
+            pytest.fail(
+                f"Missing real Layer 0 tensors in {p2_dir} safetensors shards: {missing}",
+                pytrace=False,
+            )
+        for spec in needed_specs:
+            t = extracted[spec.name]
+            if tuple(t.shape) != spec.shape or t.dtype != spec.dtype:
+                pytest.fail(
+                    f"Invalid Layer 0 tensor {spec.name!r}: shape={tuple(t.shape)} dtype={t.dtype}, "
+                    f"expected shape={spec.shape} dtype={spec.dtype}",
+                    pytrace=False,
+                )
         norms = DecoderLayerNormWeights(
-            input_layernorm=_seed_bf16((cfg.hidden_size,), seed=631, scale=0.05),
-            post_attention_layernorm=_seed_bf16((cfg.hidden_size,), seed=632, scale=0.05),
+            input_layernorm=extracted[prefix0 + "input_layernorm.weight"],
+            post_attention_layernorm=extracted[prefix0 + "post_attention_layernorm.weight"],
         )
-        mlp_w = make_synthetic_mlp_weights(cfg, seed=633)
+        mlp_w = MlpLayerWeights(
+            gate_proj=extracted[prefix0 + "mlp.gate_proj.weight"],
+            up_proj=extracted[prefix0 + "mlp.up_proj.weight"],
+            down_proj=extracted[prefix0 + "mlp.down_proj.weight"],
+        )
 
     layer_w = GdnDecoderLayerWeights(norms=norms, linear_attn=gdn_w, mlp=mlp_w)
     golden, _ = gdn_decoder_layer_prefill(
@@ -1368,6 +1546,20 @@ def test_t1_f11_03_full_64_layer_runner_prefill_t128_npu(p2_npu_backend: DeviceB
     assert logits.shape[-1] == cfg.vocab_size
     assert torch.isfinite(logits).all()
 
+    cpu_weights = load_cpu_model_weights_from_dir(weights_dir, cfg)
+    cpu_state = Qwen38RequestState.zeros(cfg, max_seq=DEFAULT_P2_MAX_SEQ)
+    golden_logits, _ = qwen3_8_forward_prefill(
+        prompt_ids,
+        cpu_weights,
+        cfg,
+        cpu_state,
+        gdn_compute_dtype=torch.float32,
+        attn_mlp_compute_dtype=torch.float32,
+    )
+    del cpu_weights
+    npu_last = logits[-1:] if logits.ndim == 2 else logits.reshape(1, -1)
+    assert_p2_logits_close(npu_last, golden_logits, label="T1-F11-03 64L prefill T=128")
+
 
 @pytest.mark.e2e
 @pytest.mark.p2_e2e_tier1
@@ -1386,17 +1578,49 @@ def test_t1_f11_04_full_64_layer_runner_32_step_continuous_decode_npu(
     runner.prepare()
     runner.load_weights(weights_dir)
 
+    cpu_weights = load_cpu_model_weights_from_dir(weights_dir, cfg)
+    cpu_state = Qwen38RequestState.zeros(cfg, max_seq=DEFAULT_P2_MAX_SEQ)
+
     prompt_ids = [IM_START_TOKEN_ID, 25, 88, 314, 159, IM_END_TOKEN_ID]
     prefill_logits = to_torch_tensor(runner.prefill(prompt_ids))
+    golden_prefill, cpu_state = qwen3_8_forward_prefill(
+        prompt_ids,
+        cpu_weights,
+        cfg,
+        cpu_state,
+        gdn_compute_dtype=torch.float32,
+        attn_mlp_compute_dtype=torch.float32,
+    )
+    npu_prefill_last = (
+        prefill_logits[-1:] if prefill_logits.ndim == 2 else prefill_logits.reshape(1, -1)
+    )
+    assert_p2_logits_close(npu_prefill_last, golden_prefill, label="T1-F11-04 64L prefill")
+
     stats_before = dict(p2_npu_backend.stats())
     next_tok = int(torch.argmax(prefill_logits[-1]).item())
 
-    for _ in range(32):
+    for step in range(32):
         step_logits = to_torch_tensor(runner.decode_step(next_tok))
         assert step_logits.shape[-1] == cfg.vocab_size
         assert torch.isfinite(step_logits).all()
+        if step < 8:
+            golden_step, cpu_state = qwen3_8_forward_decode_step(
+                next_tok,
+                cpu_weights,
+                cfg,
+                cpu_state,
+                gdn_compute_dtype=torch.float32,
+                attn_mlp_compute_dtype=torch.float32,
+            )
+            npu_step = step_logits[-1:] if step_logits.ndim == 2 else step_logits.reshape(1, -1)
+            assert_p2_logits_close(
+                npu_step,
+                golden_step,
+                label=f"T1-F11-04 64L decode step={step}",
+            )
         next_tok = int(torch.argmax(step_logits[-1]).item())
 
+    del cpu_weights
     stats_after = dict(p2_npu_backend.stats())
     summary = runner.profile_summary()
     assert summary["seq_pos"] == len(prompt_ids) + 32

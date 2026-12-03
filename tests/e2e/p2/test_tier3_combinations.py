@@ -24,9 +24,11 @@ from ail.models.qwen3_8_gdn.full_config import (
     make_test_full_config,
 )
 from ail.models.qwen3_8_gdn.full_golden import (
+    attn_decoder_layer_prefill,
     eval_logits_metrics,
     full_attn_decode_step,
     full_attn_prefill,
+    gdn_decoder_layer_prefill,
     qwen3_8_forward_decode_step,
     qwen3_8_forward_prefill,
     qwen3_rms_norm,
@@ -39,7 +41,10 @@ from ail.models.qwen3_8_gdn.full_state import (
 )
 from ail.models.qwen3_8_gdn.full_weights import (
     FULL_MODEL_TEXT_TENSOR_COUNT,
+    AttnDecoderLayerWeights,
+    DecoderLayerNormWeights,
     FullAttnLayerWeights,
+    GdnDecoderLayerWeights,
     compute_p2_weight_budgets,
     expected_group_tensor_specs,
     fetch_hf_group_range_slice,
@@ -48,16 +53,19 @@ from ail.models.qwen3_8_gdn.full_weights import (
     make_synthetic_model_weights,
     plan_range_from_headers,
 )
+from ail.models.qwen3_8_gdn.state import GdnRequestState
 from ail.models.qwen3_8_gdn.tokenizer import (
     IM_END_TOKEN_ID,
     IM_START_TOKEN_ID,
     Qwen38Tokenizer,
     format_chat_prompt,
 )
+from ail.models.qwen3_8_gdn.weights import make_synthetic_gdn_weights
 
 from .conftest import (
     assert_p2_logits_close,
     assert_p2_tensor_close,
+    backend_registered_callable_count,
     build_in_memory_safetensors_shard,
     make_mock_hf_http_get,
     require_p2_symbol,
@@ -593,7 +601,91 @@ def test_t3_12_f5_x_f6_shared_ffn_and_6144_proj_across_gdn_and_attn_layers_npu(
 
     cfg = QWEN3_8_27B_FULL_CONFIG
     runner = dec_runner_cls(p2_npu_backend, cfg)
-    assert runner is not None
+    x = _seed_bf16((16, cfg.hidden_size), seed=3120, scale=0.25)
+
+    def _make_gdn_layer(seed_base: int) -> GdnDecoderLayerWeights:
+        return GdnDecoderLayerWeights(
+            norms=DecoderLayerNormWeights(
+                input_layernorm=_seed_bf16((cfg.hidden_size,), seed=seed_base, scale=0.05),
+                post_attention_layernorm=_seed_bf16((cfg.hidden_size,), seed=seed_base + 1, scale=0.05),
+            ),
+            linear_attn=make_synthetic_gdn_weights(cfg.gdn_config, seed=seed_base + 2),
+            mlp=make_synthetic_mlp_weights(cfg, seed=seed_base + 3),
+        )
+
+    def _make_attn_layer(seed_base: int) -> AttnDecoderLayerWeights:
+        return AttnDecoderLayerWeights(
+            norms=DecoderLayerNormWeights(
+                input_layernorm=_seed_bf16((cfg.hidden_size,), seed=seed_base, scale=0.05),
+                post_attention_layernorm=_seed_bf16((cfg.hidden_size,), seed=seed_base + 1, scale=0.05),
+            ),
+            self_attn=make_synthetic_full_attn_weights(cfg, seed=seed_base + 2),
+            mlp=make_synthetic_mlp_weights(cfg, seed=seed_base + 3),
+        )
+
+    gdn_w0 = _make_gdn_layer(3121)
+    gdn_w1 = _make_gdn_layer(3131)
+    attn_w0 = _make_attn_layer(3141)
+    attn_w1 = _make_attn_layer(3151)
+
+    kc_zero = torch.zeros((160, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
+    vc_zero = torch.zeros_like(kc_zero)
+
+    g_gdn0, _ = gdn_decoder_layer_prefill(
+        x,
+        gdn_w0,
+        cfg,
+        GdnRequestState.zeros(cfg.gdn_config),
+        gdn_compute_dtype=torch.float32,
+        mlp_compute_dtype=torch.float32,
+    )
+    a_gdn0 = to_torch_tensor(runner.run_gdn_layer_prefill(x, gdn_w0))
+    assert_p2_tensor_close(a_gdn0, g_gdn0, mode="prefill", label="T3-12 GDN L0")
+
+    g_attn0, _, _ = attn_decoder_layer_prefill(
+        x,
+        attn_w0,
+        cfg,
+        kc_zero.clone(),
+        vc_zero.clone(),
+        seq_pos=0,
+        compute_dtype=torch.float32,
+    )
+    a_attn0 = to_torch_tensor(
+        runner.run_attn_layer_prefill(x, attn_w0, kc_zero.clone(), vc_zero.clone(), seq_pos=0)
+    )
+    assert_p2_tensor_close(a_attn0, g_attn0, mode="prefill", label="T3-12 Attn L3")
+
+    cids_after_first_pair = backend_registered_callable_count(p2_npu_backend)
+
+    g_gdn1, _ = gdn_decoder_layer_prefill(
+        x,
+        gdn_w1,
+        cfg,
+        GdnRequestState.zeros(cfg.gdn_config),
+        gdn_compute_dtype=torch.float32,
+        mlp_compute_dtype=torch.float32,
+    )
+    a_gdn1 = to_torch_tensor(runner.run_gdn_layer_prefill(x, gdn_w1))
+    assert_p2_tensor_close(a_gdn1, g_gdn1, mode="prefill", label="T3-12 GDN L1")
+
+    g_attn1, _, _ = attn_decoder_layer_prefill(
+        x,
+        attn_w1,
+        cfg,
+        kc_zero.clone(),
+        vc_zero.clone(),
+        seq_pos=0,
+        compute_dtype=torch.float32,
+    )
+    a_attn1 = to_torch_tensor(
+        runner.run_attn_layer_prefill(x, attn_w1, kc_zero.clone(), vc_zero.clone(), seq_pos=0)
+    )
+    assert_p2_tensor_close(a_attn1, g_attn1, mode="prefill", label="T3-12 Attn L7")
+
+    cids_after_second_pair = backend_registered_callable_count(p2_npu_backend)
+    assert cids_after_second_pair == cids_after_first_pair
+    assert cids_after_second_pair < MAX_REGISTERED_CALLABLE_IDS
 
 
 @pytest.mark.e2e

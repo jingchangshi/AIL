@@ -11,6 +11,11 @@ from ail.backends.pypto.p2_contracts import (
 )
 from ail.contracts import DeviceBackend
 from ail.models.qwen3_8_gdn.full_config import QWEN3_8_27B_FULL_CONFIG
+from ail.models.qwen3_8_gdn.full_golden import (
+    qwen3_8_forward_decode_step,
+    qwen3_8_forward_prefill,
+)
+from ail.models.qwen3_8_gdn.full_state import DEFAULT_P2_MAX_SEQ, Qwen38RequestState
 from ail.models.qwen3_8_gdn.tokenizer import (
     ENDOFTEXT_TOKEN_ID,
     IM_END_TOKEN_ID,
@@ -21,6 +26,7 @@ from ail.models.qwen3_8_gdn.tokenizer import (
 
 from .conftest import (
     assert_p2_logits_close,
+    load_cpu_model_weights_from_dir,
     require_p2_symbol,
     resolve_full_weights_dir,
     resolve_tokenizer_files,
@@ -76,6 +82,12 @@ def test_t4_01_multiturn_chat_generation_and_eos_handling(p2_npu_backend: Device
 @pytest.mark.requires_full_weights
 def test_t4_02_python_coding_generation_32_greedy_steps(p2_npu_backend: DeviceBackend) -> None:
     runner, tokenizer = _setup_full_runner_and_tokenizer(p2_npu_backend)
+    weights_dir = resolve_full_weights_dir(required=True)
+    assert weights_dir is not None
+    cfg = QWEN3_8_27B_FULL_CONFIG
+    cpu_weights = load_cpu_model_weights_from_dir(weights_dir, cfg)
+    cpu_state = Qwen38RequestState.zeros(cfg, max_seq=DEFAULT_P2_MAX_SEQ)
+
     prompt = format_chat_prompt(
         "Write a clean Python function `binary_search(nums, target)` with type annotations.",
         system_prompt="You are a concise Python programmer.",
@@ -85,14 +97,40 @@ def test_t4_02_python_coding_generation_32_greedy_steps(p2_npu_backend: DeviceBa
     logits = to_torch_tensor(runner.prefill(prompt_ids))
     assert torch.isfinite(logits).all()
 
+    golden_logits, cpu_state = qwen3_8_forward_prefill(
+        prompt_ids,
+        cpu_weights,
+        cfg,
+        cpu_state,
+        gdn_compute_dtype=torch.float32,
+        attn_mlp_compute_dtype=torch.float32,
+    )
+    npu_prefill_last = logits[-1:] if logits.ndim == 2 else logits.reshape(1, -1)
+    assert_p2_logits_close(npu_prefill_last, golden_logits, label="T4-02 64L prefill")
+
     generated: list[int] = []
     next_tok = int(torch.argmax(logits[-1]).item())
-    for _ in range(32):
+    for step in range(32):
         generated.append(next_tok)
         logits = to_torch_tensor(runner.decode_step(next_tok))
         assert torch.isfinite(logits).all()
+        golden_step_logits, cpu_state = qwen3_8_forward_decode_step(
+            next_tok,
+            cpu_weights,
+            cfg,
+            cpu_state,
+            gdn_compute_dtype=torch.float32,
+            attn_mlp_compute_dtype=torch.float32,
+        )
+        npu_step = logits[-1:] if logits.ndim == 2 else logits.reshape(1, -1)
+        assert_p2_logits_close(
+            npu_step,
+            golden_step_logits,
+            label=f"T4-02 64L decode step={step}",
+        )
         next_tok = int(torch.argmax(logits[-1]).item())
 
+    del cpu_weights
     text = tokenizer.decode(generated, skip_special_tokens=True)
     assert len(generated) == 32
     assert isinstance(text, str) and len(text.strip()) > 0
@@ -136,10 +174,12 @@ def test_t4_04_long_prefill_above_128_plus_32_continuous_decode_steps(
     p2_npu_backend: DeviceBackend,
 ) -> None:
     runner, tokenizer = _setup_full_runner_and_tokenizer(p2_npu_backend)
-    long_user = " ".join(f"item_{i}: value_{i * 3 + 1}." for i in range(60))
+    long_user = " ".join(f"item_{i}: value_{i * 3 + 1}." for i in range(18))
     prompt = format_chat_prompt(f"Summarize the following numbered items:\n{long_user}", enable_thinking=False)
     prompt_ids = tokenizer.encode(prompt)
+    assert 128 <= len(prompt_ids) <= 480
     assert len(prompt_ids) >= 132
+    assert len(prompt_ids) + 32 <= DEFAULT_P2_MAX_SEQ
 
     logits = to_torch_tensor(runner.prefill(prompt_ids))
     assert torch.isfinite(logits).all()
