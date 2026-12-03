@@ -32,7 +32,7 @@ from ail.models.qwen3_8_gdn.full_config import Qwen38FullConfig
 ATTN_PREFILL_CHUNK_TOKENS = 64
 ATTN_Q_TILE = 32
 ATTN_KV_TILE = 64
-ATTN_DECODE_Q_TILE = 16
+ATTN_DECODE_Q_TILE = 32
 ATTN_DECODE_KV_TILE = 64
 _AIV_LANES = 2
 
@@ -656,9 +656,9 @@ def make_attn_causal_gqa_gate_decode_kernel(
     has_gate = cfg.attn_output_gate
     scaling = float(d ** -0.5)
 
-    q_tile = ATTN_DECODE_Q_TILE  # 16 (splits into 2x8 UP_DOWN; grp <= 16 all sit in lane 0 or both lanes)
+    q_tile = ATTN_DECODE_Q_TILE  # 32 (splits into 2x16 UP_DOWN so p_bf16 is 16-row NZ fractal aligned)
     kv_tile = ATTN_DECODE_KV_TILE  # 64
-    lane_rows = q_tile // _AIV_LANES  # 8
+    lane_rows = q_tile // _AIV_LANES  # 16
 
     @pl.jit
     def attn_causal_gqa_gate_decode(
@@ -684,17 +684,9 @@ def make_attn_causal_gqa_gate_decode_kernel(
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
             q_head0 = kh * grp
-            q_blk = pl.set_validshape(
-                pl.load(
-                    q_rot_2d,
-                    [q_head0, 0],
-                    [q_tile, d],
-                    target_memory=pl.Mem.Mat,
-                    clamp=True,
-                ),
-                q_tile,
-                d,
-            )
+            q_blk = pl.create_tile([q_tile, d], dtype=pl.BF16, target_memory=pl.Mem.Mat)
+            for qr in pl.range(grp):
+                q_blk = pl.gather_row(q_blk, q_rot_2d, [qr, 0], [q_head0 + qr, 0], [1, d])
 
             for _lane in pl.split_aiv(_AIV_LANES, mode=pl.SplitMode.NONE):
                 seed_tmp = pl.tile.create([lane_rows, 8], dtype=pl.FP32)
@@ -753,12 +745,12 @@ def make_attn_causal_gqa_gate_decode_kernel(
                     l_safe = pl.add(l_cur, 1e-12)
                     o_norm = pl.row_expand_div(o_cur, l_safe)
                     if has_gate:
-                        g_tile = pl.load(
-                            qg_2d,
-                            [q_head0 + r0, d],
-                            [lane_rows, d],
-                            clamp=True,
-                        )
+                        g_tile = pl.create_tile([lane_rows, d], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+                        for rr in pl.range(lane_rows):
+                            if r0 + rr < grp:
+                                g_tile = pl.gather_row(
+                                    g_tile, qg_2d, [rr, 0], [q_head0 + r0 + rr, d], [1, d]
+                                )
                         gf = pl.cast(g_tile, target_type=pl.FP32)
                         sig = pl.recip(pl.add(pl.exp(pl.neg(gf)), 1.0), high_precision=True)
                         o_final = pl.cast(pl.mul(o_norm, sig), target_type=pl.BF16, mode="rint")
