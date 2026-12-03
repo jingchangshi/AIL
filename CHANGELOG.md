@@ -1,15 +1,19 @@
 # Changelog
 
-## AIL v0.4 P1 (GDN Block A5) & MK2 Megakernel Research (`READY_FOR_REVIEW`) — 2026-12-02
+## AIL v0.4 P1 (GDN Block A5) & MK2 Megakernel Research (`ACCEPTED`) — 2026-12-03
 
+- **人工验收与收口结论**：
+  - 项目负责人正式 **`ACCEPTED`** P1（`P1-R0` ~ `P1-R6`）与 MK2（`MK2-R0` ~ `MK2-R5`）成果，并完成双仓本地 `ff-only` 合入（`AgentGates` `feat/p1-mk2-gates` @ `dd689d6b` 合入 `main`；`AIL` `feat/p1-integration` @ 实测代码 `5477853e` + 收口文档合入 `main`，暂未推送远端）。
+  - `P1-R6` Independent Reviewer 在最终测试代码 Revision `5477853e` 上顺序执行全套门禁并通过 `agent-gates verify-requirements --workspace ail --adapter ail-npu`（全部 `satisfied=true`）：`ail-npu-cpu`（`f9900ff4` `54/54`）、`ail-npu-gdn`（`088011ca` `67/67`）、`ail-npu-megakernel`（`ea71cdea` `17/17` + `13/13` 基准）与 `ail-npu-e2e`（`56c38f99` `118/118`，P0 零回归）；全部 Receipt 绑定 `AgentGates` `dd689d6b`（`ail-npu/manifest.json` SHA-256 `40e62267...`）及 `upstream.lock`（仅含可复现的 `simpler_cann930_ccu_namespace.patch`）。
+  - `P0-DT`（无 DT 卡）与 `MULTI-CARD-LIVE`（`npu:1/2` 处于 `Alarm`）继续保留 **`NOT_RUN / BLOCKED`** 状态；MK2 13 组完整 27B 维度（合成 BF16 权重、完整 GDN Decode Block）性能对照因存在外部进程共享设备窗口记录均定位为**探索性数据**，明确跨任务 Kernel Fusion 与跨任务片上复用尚未实现。
 - **P1 完整 Qwen3.8-27B GDN Block（Ascend950 PR, `tensormap_and_ringbuffer`）**：
-  - **P1.1 GDN Prefill (`ail/backends/pypto/gdn_prefill.py`)**：以显式 `pl.split_aiv` + `pl.aiv_shard` + `pl.aic_gather` + `pl.cross_core_slot(slot_num=1)` C2V 写法替换 `chunk_o_pipe.py` 中触发 `expand_mixed_kernel_pass.cpp:1746` 的自动写阶段与手工 FFTS 事件混合冲突（零编译器专用旁路）；复用 `chunk_h` 补齐完整 GDN Prefill（含 `FP16_IO_BOUNDARIES` 显式披露与量化误差），支持对齐/非对齐 `T >= 1` 与零/非零初始 `[K, V]` 状态。前置 `ail-npu-gdn`（`f72e0a71`）`41/41 PASS`。
-  - **P1.2 `T=1` GDN Decode & Short Conv (`ail/backends/pypto/gdn_decode.py`)**：实现真 `T=1` Vector-only 纯 FP32 递归更新（禁止重算 Prefill 或大段无效填充），原地更新常驻 `conv_state [3, 10240]` 与 `recurrent_state [48, 128, 128]`。前置 `ail-npu-gdn`（`082d2aeb`）`31/31 PASS`、`64/64` 指标块通过。
-  - **P1.3 BF16 投影、`out_proj` A5 修复与 `PyPTOGdnRunner` (`ail/backends/pypto/{gdn_block,gdn_runner}.py`)**：移除 `out_proj` 中 A2/A3 专用 `local_slot_num`，新增 `make_gated_rmsnorm_kernel`（含 `d % 16 == 0` Vec 守卫）与 `WeakValueDictionary` 编译缓存；使用真实 Layer 0 BF16 权重（`Qwen/Qwen3.8-27B@1d4bf0f`）完成 `11/11` 端到端用例（Prefill + 2/8/32 Decode、`Prefill(64)` vs `Prefill(60)+4*Decode(1)`、双 Slot 隔离、Reset 重跑、`0/0` 稳态 H2D/D2H 与故障中毒恢复），前置 `ail-npu-gdn`（`985d9d88`）`67/67 PASS`。
+  - **P1.1 GDN Prefill (`ail/backends/pypto/gdn_prefill.py`)**：以显式 `pl.split_aiv` + `pl.aiv_shard` + `pl.aic_gather` + `pl.cross_core_slot(slot_num=1)` C2V 写法替换 `chunk_o_pipe.py` 中触发 `expand_mixed_kernel_pass.cpp:1746` 的自动写阶段与手工 FFTS 事件混合冲突（零编译器专用旁路）；复用 `chunk_h` 补齐完整 GDN Prefill（含 `FP16_IO_BOUNDARIES` 显式披露与量化误差），支持对齐/非对齐 `T >= 1` 与零/非零初始 `[K, V]` 状态。`ail-npu-gdn`（`f72e0a71` `41/41 PASS`，`088011ca` `67/67 PASS`）。
+  - **P1.2 `T=1` GDN Decode & Short Conv (`ail/backends/pypto/gdn_decode.py`)**：实现真 `T=1` Vector-only 纯 FP32 递归更新（禁止重算 Prefill 或大段无效填充），原地更新常驻 `conv_state [3, 10240]` 与 `recurrent_state [48, 128, 128]`。`ail-npu-gdn`（`082d2aeb` `31/31 PASS`、`64/64` 指标块通过）。
+  - **P1.3 BF16 投影、`out_proj` A5 修复与 `PyPTOGdnRunner` (`ail/backends/pypto/{gdn_block,gdn_runner}.py`)**：移除 `out_proj` 中 A2/A3 专用 `local_slot_num`，新增 `make_gated_rmsnorm_kernel`（含 `d % 16 == 0` Vec 守卫）与 `WeakValueDictionary` 编译缓存；使用真实 Layer 0 BF16 权重（`Qwen/Qwen3.8-27B@1d4bf0f`）完成 `11/11` 端到端用例（Prefill + 2/8/32 Decode、`Prefill(64)` vs `Prefill(60)+4*Decode(1)`、双 Slot 隔离、Reset 重跑、`0/0` 稳态 H2D/D2H 与故障中毒恢复），`ail-npu-gdn`（`985d9d88` & `088011ca` `67/67 PASS`）。
 - **MK2 GDN Decode Block Megakernel 独立研究 (`experiments/megakernel/mk2_*`, `docs/mk2_scheduler_analysis.md`)**：
-  - 完成 Simpler A5 (`TMR` / `percounter` / `HBG`) 源码分析与 10 项调度核心问答（251/251 符号与 99/99 行号引用验证通过）。
-  - 完成 `T=1` GDN Decode Block 粗粒度（`9` Tasks: `4 AIC + 4 AIV + 1 MIX`）与细粒度（`118` Tasks: `34 AIC + 74 AIV + 10 MIX`，`360` 两两冒险边 vs `264` 显式边，零 dummy 屏障任务，`156.8 KiB` 跨任务 GM spill）Task DAG 建模与 3 种 Runtime 下 `13/13` 组真机对照基准（`warmup=5, rounds=20`，前置 `ail-npu-megakernel` `4f773d96` `17/17 PASS`），严格区分能力边界并凝练 `MK2-R5` 最小自动编译研究问题。
-- **审阅回执与待完成门禁**：新增 `docs/P1_review.md` 与 `docs/MK2_review.md`（`Human acceptance: PENDING`）；最终集成提交待 `P1-R6` Independent Reviewer 在最终 `HEAD` 上执行 `agent-gates run-pool`（`ail-npu-cpu`、`ail-npu-gdn`、`ail-npu-megakernel`）绑定最终 Receipt。
+  - 完成 Simpler A5 (`TMR` / `percounter` / `HBG`) 源码分析与 10 个核心调度问答（251/251 符号与 99/99 行号引用验证通过）。
+  - 完成完整 27B 维度 `T=1` GDN Decode Block 粗粒度（`9` Tasks: `4 AIC + 4 AIV + 1 MIX`）与细粒度（`118` Tasks: `34 AIC + 74 AIV + 10 MIX`，`360` 两两冒险边 vs `264` 显式边，零 dummy 屏障任务）Task DAG 建模与 3 种 Runtime 下 `13/13` 组探索性真机对照（`warmup=5, rounds=20`，Receipt `4f773d96` & `ea71cdea` `17/17 PASS`）；明确区分 `156.8 KiB` 中间缓冲容量、`313.5/453.5 KiB` 临时逻辑读写字节与 `NOT_RUN` 实测 GM/HBM 流量，严格界定跨任务融合与片上复用均未实现并凝练 `MK2-R5` 最小自动编译研究问题。
+- **审阅回执**：更新收口后的 `docs/P1_review.md` 与 `docs/MK2_review.md`（均标记 `ACCEPTED`）。
 
 ## AIL v0.4 P0.1 收口补测与 P1 CPU 侧研发启动 — 2026-12-02
 

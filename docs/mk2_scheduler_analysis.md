@@ -1,6 +1,6 @@
 # MK2-R0：Simpler 调度器源码深度分析与 10 个核心调度问题解答
 
-> 本文档依据工作区当前绑定的外部依赖源码（`pypto@79e2fb55`、`simpler@dcb6a367`，路径位于 `/home/s00653124/workspace/.ail_deps/pypto/` 及其 `runtime/`）逐行查证编写，严格区分 `tensormap_and_ringbuffer`、`percounter`（在 PyPTO Python `passes.RuntimeKind` 中映射为 `HOST_BUILD_GRAPH`）和 `host_build_graph`（`HOST_BUILD_GRAPH_EXPERIMENTAL`，即 AICore Resident Graph Scheduler）三种调度路径，并回答 MK2-R0 的全部 10 个调度核心问题。
+> 本文档依据工作区当前绑定的外部依赖源码（`pypto@79e2fb55`、`simpler@dcb6a367`，路径位于 `$AIL_DEPS_DIR/pypto/` 及其 `runtime/`）逐行查证编写，严格区分 `tensormap_and_ringbuffer`、`percounter`（在 PyPTO Python `passes.RuntimeKind` 中映射为 `HOST_BUILD_GRAPH`）和 `host_build_graph`（`HOST_BUILD_GRAPH_EXPERIMENTAL`，即 AICore Resident Graph Scheduler）三种调度路径，并回答 MK2-R0 的全部 10 个调度核心问题。
 
 ---
 

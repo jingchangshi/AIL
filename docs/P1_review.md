@@ -1,6 +1,6 @@
 # Milestone review receipt / 四联审阅回执 — AIL v0.4 P1 (Qwen3.8-27B GDN Block A5 BF16 Prefill + T=1 Decode + Resident)
 
-> **Status note（验收状态）**: `READY_FOR_REVIEW`（M0–M4 各工作树实现、Challenger 与 Auditor 审阅，以及前置真机门禁 `f72e0a71` / `082d2aeb` / `985d9d88` 均已 **`PASS`**；本集成工作树已完成 `feat/mk2-gdn` 合入并待执行 `P1-R6` Independent Reviewer 在最终提交 `HEAD` 上的清洁复测）。**`P1-R6` 独立复测尚未在本最终文档提交上执行，标记为 `NOT_RUN / PENDING_REVIEWER`（严禁预填 `PASS`）**，其最终 `runId` / `receiptPath` 将由 `P1-R6` Independent Reviewer 回执与 Coordinator `READY_FOR_REVIEW` 交付报告绑定。`P0-DT` 维持 **`NOT_RUN / BLOCKED`**（主机仅有 `3` 张 `Ascend950PR`，`0` 张 `Ascend950DT`）。**Human acceptance: `PENDING`**。
+> **Status note（验收状态）**: **`ACCEPTED`**（项目负责人已正式接受 **P1 (`P1-R0` ~ `P1-R6`)** 全部交付成果，并完成验收收口核查。实测代码 Revision 为 `5477853eac8bed7f76c647203674612bacb91e9e`，`P1-R6` Independent Reviewer 在 `5477853e` 上顺序执行 `ail-npu-cpu`、`ail-npu-gdn`、`ail-npu-megakernel`、`ail-npu-e2e` 全部 **`PASS`**，且 4 份 Receipt 均通过 `agent-gates verify-requirements` 校验 `satisfied=true`；`AgentGates` 扩展适配器分支对应 `feat/p1-mk2-gates` @ `dd689d6b6fafdf1d663b8b811dd7d1fffdf680cd`，`ail-npu/manifest.json` SHA-256 = `40e62267c12743dadbf701ad28658bbee4e60176a53998a9c3b402e4f4263bee`）。**最终验收文档 Revision 为本 `docs:` 收口提交**（纯文档更新，不改动生产代码）。`P0-DT`（Ascend950 DT）与 `MULTI-CARD-LIVE`（实时多卡切换）维持 **`NOT_RUN / BLOCKED`**（主机仅有 `Ascend950PR` 且 `npu:1/2` 长期处于 `Alarm`）。**Human acceptance: `ACCEPTED`**（2026-12-03；合入本地 `main` 后暂不推送远端，待远端推送单独授权）。
 
 ---
 
@@ -8,7 +8,9 @@
 
 - **Milestone**: AIL v0.4 P1 (`P1-R0` ~ `P1-R6`) — 在 Ascend950 PR 上实现完整 `Qwen3.8-27B` Gated DeltaNet（GDN）Block 的 BF16 Prefill、真实递归 `T=1` Decode、BF16 投影与 `out_proj` / `gated_rmsnorm` 集成，以及基于 `tensormap_and_ringbuffer`（`TMR`）的单请求常驻执行 `PyPTOGdnRunner`。
 - **Base commit (`main`)**: `602ef7390fd0bbc35b5edb36ac19e20ac61a3f61`（P0.1 收口后主线，含 CPU 契约 `ail/models/qwen3_8_gdn/` 与 `tests/p1/test_gdn_p1_cpu.py`）。
-- **Verified integrated code commit (`feat/p1-integration` pre-merge P1 code)**: `938eefe9886fc1690158035221364fc5760c8f30`（`938eefe`）；集成 `feat/mk2-gdn`（`c604168ac762da5cf8738b8f2ba29df10d7b6eeb`）合并提交：`c52db4d`（具体最终文档绑定 `HEAD` 以 `git rev-parse HEAD` 为准，由 `P1-R6` Reviewer 在该最终 `HEAD` 上执行 `agent-gates run-pool`）。
+- **Verified tested code commit (`feat/p1-integration`)**: `5477853eac8bed7f76c647203674612bacb91e9e`（`5477853e`，源码快照 `ede0735ebe75cb8195f59f76ff52a34b1248d9432db738ce90a04c2cad131a77`，`P1-R6` 全套门禁在此提交实测并绑定 Receipt）。
+- **Final acceptance docs commit**: 本轮收口独立 `docs:` 提交（紧随 `5477853e` 合入 `main`，仅更新 `docs/P1_review.md`、`docs/MK2_review.md`、`docs/mk2_scheduler_analysis.md` 与 `CHANGELOG.md`，不改动可执行代码）。
+- **Pre-merge P1 integration commit**: `938eefe9886fc1690158035221364fc5760c8f30`（`938eefe`）；集成 `feat/mk2-gdn`（`c604168ac762da5cf8738b8f2ba29df10d7b6eeb`）合并提交：`c52db4d`。
 - **Branch and worktrees (sanitized)**:
   - 集成工作树：`AIL-wt-p1-integration`（分支 `feat/p1-integration`）
   - 并行 Linked Worktrees（严格独占文件隔离）：
@@ -64,7 +66,7 @@
 - **Scope deviations**：无超出任务书的扩展实现。未实现 TLA 后端、W8A8/MXFP8 主线、Serving/Continuous Batching、Hybrid Cache、多卡并行、64 层完整模型或自动 Megakernel Compiler；未消费任何 Modal 额度（`$0`）。`P0-DT` 维持 `NOT_RUN / BLOCKED`。
 - **Compiler / Upstream 约束（零专用旁路）**：
   - 未修改 `pypto@79e2fb55` 编译器通用 Pass，未在编译器中添加任何识别 `GDN`、`chunk_o` 或具体 Kernel 名称的专用旁路；在 `ail/backends/pypto/gdn_prefill.py` 与 `gdn_block.py` 的 PyPTO Program DSL 层按 A5 硬件语义修复 `chunk_o_pipe.py` 与 `out_proj.py` 阻塞。
-  - 上游固定依赖与 `upstream.lock` 保持一致：`pypto@79e2fb55`、`simpler@dcb6a367`（仅含 P0 已审批的 CANN 9.3.0 1 行兼容补丁：`src/a5/platform/onboard/host/ccu_domain_registration_hcomm.cpp:29` `namespace ccu = hcomm::ccu;`）、`pto_isa@45435c06`、`ptoas@v0.79`、`pypto_lib@c8a48d12`（全部受 CANN Open Software License Agreement Version 2.0 约束；`ptoas` pyproject 元数据为 Apache-2.0）。
+  - 上游固定依赖与 `upstream.lock` 保持一致并经实加载路径与 Git 状态核查：`pypto@79e2fb55b3d9b228b699f51acd5ea78219e7d674`（工作区除 `runtime` 子模块外干净）、`simpler@dcb6a367`（仅含 P0 已审批的可复现 CANN 9.3.0 1 行兼容补丁：`src/a5/platform/onboard/host/ccu_domain_registration_hcomm.cpp:29` `namespace ccu = hcomm::ccu;`，对应补丁文件 `AgentGates/agent_gates/adapters/ail-npu/patches/simpler_cann930_ccu_namespace.patch` SHA-256 `5bde99764b6d1b379ea776b478c895e566eeac223a5573b29bc59cb57318c5c3`）、`pto_isa@45435c06`、`ptoas@v0.79`、`pypto_lib@c8a48d1240f1dfde6d65f1079a1aad59e725b408`（干净无修改；全部受 CANN Open Software License Agreement Version 2.0 约束，`ptoas` pyproject 元数据为 Apache-2.0）。
 - **Uncommitted files**：最终文档提交后 `git status --short --untracked-files=all` 必须为空（不含本地 `build_output/` 缓存）。
 
 ---
@@ -114,16 +116,20 @@
 - **冻结阈值（R1 于任何真机执行前冻结）**：`rtol <= 3e-2`, `atol <= 3e-2`, `NaN == 0`, `Inf == 0`, `relative_l2_error <= 3e-2`（单步核心 `<= 2e-2`）, `cosine_similarity >= 0.995`（Prefill 核心 `>= 0.998`，Decode 单步核心 `>= 0.999`）。
 - **真实 Layer 0 BF16 权重**：`Qwen/Qwen3.8-27B` Revision `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0`，路径 `$AIL_WEIGHTS_DIR/qwen3_8_27b/linear_attn_layer0.pt`（`manifest.json` 校验 9 个 BF16 Tensor，Payload `231,752,128` bytes，SHA-256 `81cf899ce02ed0761db57a2d7b82ff8bc0f32bde6aa5df80f2a28182aacf2098`）。
 
-### Summary Matrix (Verified Pre-Merge Gates + Pending `P1-R6`)
+### Summary Matrix (Verified Pre-Merge Gates & Final `P1-R6` Receipts on `5477853e`)
 
 | Case ID | Class | Target | Revision | Command / Raw Evidence | Outcome | Numeric Result / Reason |
 |---|---|---|---|---|---|---|
-| `P1-R0` (CPU Gate) | required | Host CPU | `938eefe9` | `make test-cpu` & `ail-npu-cpu` (`$AGENT_GATES_EVIDENCE/985d9d883a7c7151a29b10d95de7b86d/receipt.json`); `$AIL_EVIDENCE_DIR/p0.1/gate_runs/cpu_20261202T163207Z_2138730/pytest_cpu.log` | `PASS` | `54 passed, 1 skipped`（未设 `AIL_DEPS_DIR` 时跳过 A5 compile-only；设 `AIL_DEPS_DIR` 为 `55/55 PASS`），Layer 0 权重 SHA-256 校验通过 |
+| `P1-R0` (CPU Gate) | required | Host CPU | `938eefe9` | `make test-cpu` & `ail-npu-cpu` (`985d9d883a7c7151a29b10d95de7b86d`); `$AIL_EVIDENCE_DIR/p0.1/gate_runs/cpu_20261202T163207Z_2138730/pytest_cpu.log` | `PASS` | `54 passed, 1 skipped`（未设 `AIL_DEPS_DIR` 时跳过 A5 compile-only；设 `AIL_DEPS_DIR` 为 `55/55 PASS`），Layer 0 权重 SHA-256 校验通过 |
 | `P1-R1` (Prefill A5) | required | PR `npu:0` | `8492edbe` | `agent-gates run-pool --gate ail-npu-gdn`; Receipt `f72e0a7176144ba0fa0db3c248a1db61`, `$AIL_EVIDENCE_DIR/p0.1/p1_gdn_prefill_metrics.jsonl` | `PASS` | `ail-npu-gdn` **`41/41 PASS`**（`0` fail, `0` skip）；Real Layer 0 `T=130` (`out rel_l2=1.687e-3, rec rel_l2=4.586e-4`) & `T=256` (`out rel_l2=1.698e-3, rec rel_l2=5.381e-4`), `conv max_abs=0.0`, `mm=0` |
 | `P1-R2` (Decode `T=1` A5) | required | PR `npu:0` | `da775b10` | `agent-gates run-pool --gate ail-npu-gdn`; Receipt `082d2aeb58aa413c47e9041a809c5091`, `$AIL_EVIDENCE_DIR/p0.1/gdn/p1_decode_*.json` | `PASS` | `ail-npu-gdn` **`31/31 PASS`**（`0` fail, `0` skip），**64/64** 指标块通过；32 步滚动 `h2d=0, d2h=0, dlopen_delta=0`, `step32 rel_l2=1.676e-3`, `rec rel_l2=3.234e-7`, `conv max_abs=0.0` |
 | `P1-R3..R5` (Full Block E2E) | required | PR `npu:0` | `938eefe9` | `agent-gates run-pool --gate ail-npu-gdn`; Receipt `985d9d883a7c7151a29b10d95de7b86d`, `$AIL_EVIDENCE_DIR/p0.1/gdn/p1_full_block_e2e_report.json` | `PASS` | `ail-npu-cpu` `54/55` (`1` skip), `ail-npu-build` `PASS`, `ail-npu-device` `5/5`, `ail-npu-gdn` **`67/67 PASS`**, `11/11` E2E 全部 `passed=true`（见下表）；注：Receipt 记录 `occupancy="shared(1)"` |
-| `P0-DT` | probe | Ascend950DT | — | `make doctor` / `ail-npu-device` | `NOT_RUN / BLOCKED` | 主机仅有 `3` 张 `Ascend950PR`（`npu:0 OK`, `npu:1/2 Alarm`），`0` 张 `Ascend950DT` |
-| `P1-R6` (Independent Reviewer) | required | Host + PR `npu:0` | 最终集成 `HEAD` | 待 `P1-R6` Independent Reviewer 在最终提交 `HEAD` 上执行 `agent-gates run-pool`（`ail-npu-cpu`, `ail-npu-gdn`, `ail-npu-megakernel`） | `NOT_RUN` | **禁止预填 `PASS`**：最终 `runId` / `receiptPath` 将绑定于 Reviewer 回执与最终交付报告 |
+| `P1-R6` (`ail-npu-cpu`) | required | Host CPU | `5477853e` | `agent-gates run-pool --gate ail-npu-cpu --verify-requirements` (`executionId=0b5fcec765c8d0ab85e4118c63fff1c8`, Receipt `f9900ff4551f11ab37d93283d8334e43`) | `PASS` | `54 passed, 0 failed`；`verify-requirements`: `satisfied=true, status=PASS, failures=[]`；`adapter_sha256=40e62267...`（`dd689d6b`） |
+| `P1-R6` (`ail-npu-gdn`) | required | PR `npu:0` | `5477853e` | `agent-gates run-pool --gate ail-npu-gdn --verify-requirements` (`executionId=912f9483f4495b8c8ee3408988ffc3f2`, Receipt `088011ca4bb62c19f9eadd7aa1336fb0`) | `PASS` | `ail-npu-cpu` `54/54` + `build PASS` + `device 5/5` (`probe=PASS`) + `gdn` **`67/67 PASS`**（含真实 Layer 0 `T=130+32`、`0/0` 稳态 H2D/D2H）；`verify-requirements`: `satisfied=true`；窗口 `occupancy="shared(2)"` |
+| `P1-R6` (`ail-npu-megakernel`) | required | PR `npu:0` | `5477853e` | `agent-gates run-pool --gate ail-npu-megakernel --verify-requirements` (`executionId=8bfb853c26e98df36f0657444850a688`, Receipt `ea71cdea27ea7ce89ce279cc302ea414`) | `PASS` | `ail-npu-cpu` `54/54` + `build PASS` + `device 5/5` (`probe=PASS`) + `megakernel` **`17/17 PASS`** + `13/13` MK2 NPU 基准通过；`verify-requirements`: `satisfied=true`；开窗 `free`（运行中段观测到外部 PID `197332`，详见 `docs/MK2_review.md`） |
+| `P1-R6` (`ail-npu-e2e` P0 回归) | required | PR `npu:0` | `5477853e` | `agent-gates run-pool --gate ail-npu-e2e --verify-requirements` (`executionId=24298e3e0151721f7fb0e98d09c94252`, Receipt `56c38f998d7fec469c71610aa0d733c6`) | `PASS` | `ail-npu-cpu` `54/54` + `build PASS` + `device 5/5` (`probe=PASS`) + `e2e` **`118/118 PASS`**（P0 零回归）；`verify-requirements`: `satisfied=true`；窗口 `occupancy="shared(1)"` |
+| `P0-DT` | probe | Ascend950DT | — | `make doctor` / `ail-npu-device` | `NOT_RUN / BLOCKED` | 主机仅有 `3` 张 `Ascend950PR`，`0` 张 `Ascend950DT` |
+| `MULTI-CARD-LIVE` | probe | Multi-Card PR | — | `agent-gates probe-devices` | `NOT_RUN / BLOCKED` | P1 验收期间 `npu:1/2` 处于 `Alarm`，仅 `npu:0` 单卡可用，未执行真实双卡切换 |
 
 ### Full GDN Block E2E 11-Case Evidence (`938eefe9`, `$AIL_EVIDENCE_DIR/p0.1/gdn/p1_full_block_e2e_report.json`)
 
@@ -152,14 +158,12 @@
 
 ## 4. Conclusion and human decision / 结论与人工决策
 
-- **Foundation status**: **`READY_FOR_REVIEW`**（等待 `P1-R6` Independent Reviewer 在最终集成提交 `HEAD` 上执行全量 `agent-gates run-pool` 复测并绑定最终 `runId` / `receiptPath`）。
+- **Foundation status**: **`ACCEPTED`**（P1 必需项 `P1-R0` ~ `P1-R6` 经最终代码提交 `5477853e` 独立复测与 `verify-requirements` 全套核验后由项目负责人正式接受，授权通过 `ff-only` 合入本地 `main` 暂不推送远端）。
 - **Research probe status**:
   - `P0-DT`: **`NOT_RUN / BLOCKED`**（主机无 `Ascend950DT` 设备；PR 永不替代 DT）。
-  - `MK2`: **`READY_FOR_REVIEW`**（独立研究报告与 13 组实机数据见 `docs/MK2_review.md`，不阻塞 P1）。
+  - `MULTI-CARD-LIVE`: **`NOT_RUN / BLOCKED`**（P1 验收期间 `npu:1/2` 处于 `Alarm`，仅 `npu:0` 可用）。
+  - `MK2`: **`ACCEPTED`**（独立研究报告与 13 组实机数据见 `docs/MK2_review.md`，不阻塞 P1）。
 - **Independent reviewer status**:
   - M1–M3 阶段已通过 Challenger & Auditor 审阅与前置 AgentGates 门禁（`f72e0a71`, `082d2aeb`, `985d9d88`）；
-  - **`P1-R6`（最终集成 `HEAD` 独立复测）**: **`NOT_RUN / PENDING_REVIEWER`** — 由 `P1-R6` Independent Reviewer 执行 `agent-gates run-pool`（`ail-npu-cpu`, `ail-npu-gdn`, `ail-npu-megakernel`）验证 `HEAD == receipt["source"]["head"]` 且无任何后改。
-- **建议的后续决策事项（待项目负责人确认）**：
-  1. 在 `P1-R6` Independent Reviewer 复测 `PASS` 后，决定是否正式 **`ACCEPTED`** P1 成果并授权合并回 `main`；
-  2. 是否授权开展下一步工作（如多 Layer 串接 / Prefill-Decode `PyPTOGdnRunner` 在 `percounter`/`HBG` 下的集成或 MK2 后续编译器原型研究，见 `docs/MK2_review.md` §4）。
-- **Human acceptance: `PENDING`**
+  - **`P1-R6`（最终测试代码 Revision `5477853e` 独立复测）**: **`PASS`** — Independent Reviewer 已完成 `ail-npu-cpu`（`f9900ff4`）、`ail-npu-gdn`（`088011ca`）、`ail-npu-megakernel`（`ea71cdea`）及 `ail-npu-e2e`（`56c38f99`），全部通过 `agent-gates verify-requirements --workspace ail --adapter ail-npu`（`satisfied=true`），均绑定 `AgentGates` `dd689d6b`（`manifest.json` SHA-256 `40e62267c12743dadbf701ad28658bbee4e60176a53998a9c3b402e4f4263bee`）。
+- **Human acceptance: `ACCEPTED`（2026-12-03；合入本地 `main` 完成 P1 收口，下一步进入 P2 规划评估与 MK3 研究规划）**
