@@ -2,20 +2,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 import pytest
 import torch
 
-from ail.backends.pypto.p2_contracts import (
-    MAX_REGISTERED_CALLABLE_IDS,
-    TARGET_P2_CALLABLE_BUDGET,
-)
+from ail.backends.pypto.p2_contracts import MAX_REGISTERED_CALLABLE_IDS
 from ail.contracts import DeviceBackend
-from ail.models.qwen3_8_gdn.full_config import QWEN3_8_27B_FULL_CONFIG
-from ail.models.qwen3_8_gdn.full_golden import (
-    qwen3_8_forward_decode_step,
-    qwen3_8_forward_prefill,
-)
-from ail.models.qwen3_8_gdn.full_state import DEFAULT_P2_MAX_SEQ, Qwen38RequestState
+from ail.models.qwen3_8_gdn.full_config import QWEN3_8_27B_FULL_CONFIG, Qwen38FullConfig
+from ail.models.qwen3_8_gdn.full_state import DEFAULT_P2_MAX_SEQ
 from ail.models.qwen3_8_gdn.tokenizer import (
     ENDOFTEXT_TOKEN_ID,
     IM_END_TOKEN_ID,
@@ -25,26 +21,11 @@ from ail.models.qwen3_8_gdn.tokenizer import (
 )
 
 from .conftest import (
+    assert_p2_64l_dual_logits_close,
     assert_p2_logits_close,
-    load_cpu_model_weights_from_dir,
-    require_p2_symbol,
-    resolve_full_weights_dir,
-    resolve_tokenizer_files,
+    stream_cpu_golden_requests,
     to_torch_tensor,
 )
-
-
-def _setup_full_runner_and_tokenizer(backend: DeviceBackend) -> tuple[object, Qwen38Tokenizer]:
-    runner_cls = require_p2_symbol("ail.backends.pypto.qwen3_8_runner", "PyPTOQwen38Runner")
-    weights_dir = resolve_full_weights_dir(required=True)
-    tok_files = resolve_tokenizer_files(required=True)
-    assert weights_dir is not None and tok_files is not None
-
-    tokenizer = Qwen38Tokenizer.from_files(*tok_files)
-    runner = runner_cls(backend, QWEN3_8_27B_FULL_CONFIG)
-    runner.prepare()
-    runner.load_weights(weights_dir)
-    return runner, tokenizer
 
 
 @pytest.mark.e2e
@@ -52,8 +33,11 @@ def _setup_full_runner_and_tokenizer(backend: DeviceBackend) -> tuple[object, Qw
 @pytest.mark.npu
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
-def test_t4_01_multiturn_chat_generation_and_eos_handling(p2_npu_backend: DeviceBackend) -> None:
-    runner, tokenizer = _setup_full_runner_and_tokenizer(p2_npu_backend)
+def test_t4_01_multiturn_chat_generation_and_eos_handling(full_64l_e2e_session: dict[str, Any]) -> None:
+    runner = full_64l_e2e_session["runner"]
+    tokenizer: Qwen38Tokenizer = full_64l_e2e_session["tokenizer"]
+    runner.reset()
+
     turn1 = format_chat_prompt("What is 2 + 2?", system_prompt="Answer concisely.", enable_thinking=False)
     prompt = (
         f"{turn1}4<|im_end|>\n"
@@ -80,13 +64,12 @@ def test_t4_01_multiturn_chat_generation_and_eos_handling(p2_npu_backend: Device
 @pytest.mark.npu
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
-def test_t4_02_python_coding_generation_32_greedy_steps(p2_npu_backend: DeviceBackend) -> None:
-    runner, tokenizer = _setup_full_runner_and_tokenizer(p2_npu_backend)
-    weights_dir = resolve_full_weights_dir(required=True)
-    assert weights_dir is not None
-    cfg = QWEN3_8_27B_FULL_CONFIG
-    cpu_weights = load_cpu_model_weights_from_dir(weights_dir, cfg)
-    cpu_state = Qwen38RequestState.zeros(cfg, max_seq=DEFAULT_P2_MAX_SEQ)
+def test_t4_02_python_coding_generation_32_greedy_steps(full_64l_e2e_session: dict[str, Any]) -> None:
+    cfg: Qwen38FullConfig = full_64l_e2e_session["cfg"]
+    runner = full_64l_e2e_session["runner"]
+    tokenizer: Qwen38Tokenizer = full_64l_e2e_session["tokenizer"]
+    weights_dir: Path = full_64l_e2e_session["weights_dir"]
+    runner.reset()
 
     prompt = format_chat_prompt(
         "Write a clean Python function `binary_search(nums, target)` with type annotations.",
@@ -94,43 +77,42 @@ def test_t4_02_python_coding_generation_32_greedy_steps(p2_npu_backend: DeviceBa
         enable_thinking=False,
     )
     prompt_ids = tokenizer.encode(prompt)
-    logits = to_torch_tensor(runner.prefill(prompt_ids))
-    assert torch.isfinite(logits).all()
-
-    golden_logits, cpu_state = qwen3_8_forward_prefill(
-        prompt_ids,
-        cpu_weights,
-        cfg,
-        cpu_state,
-        gdn_compute_dtype=torch.float32,
-        attn_mlp_compute_dtype=torch.float32,
-    )
-    npu_prefill_last = logits[-1:] if logits.ndim == 2 else logits.reshape(1, -1)
-    assert_p2_logits_close(npu_prefill_last, golden_logits, label="T4-02 64L prefill")
+    prefill_logits = to_torch_tensor(runner.prefill(prompt_ids))
+    assert torch.isfinite(prefill_logits).all()
 
     generated: list[int] = []
-    next_tok = int(torch.argmax(logits[-1]).item())
-    for step in range(32):
+    dec_logits: list[torch.Tensor] = []
+    next_tok = int(torch.argmax(prefill_logits[-1]).item())
+    for _ in range(32):
         generated.append(next_tok)
         logits = to_torch_tensor(runner.decode_step(next_tok))
         assert torch.isfinite(logits).all()
-        golden_step_logits, cpu_state = qwen3_8_forward_decode_step(
-            next_tok,
-            cpu_weights,
-            cfg,
-            cpu_state,
-            gdn_compute_dtype=torch.float32,
-            attn_mlp_compute_dtype=torch.float32,
-        )
-        npu_step = logits[-1:] if logits.ndim == 2 else logits.reshape(1, -1)
-        assert_p2_logits_close(
-            npu_step,
-            golden_step_logits,
-            label=f"T4-02 64L decode step={step}",
-        )
+        dec_logits.append(logits)
         next_tok = int(torch.argmax(logits[-1]).item())
 
-    del cpu_weights
+    golden_res, _ = stream_cpu_golden_requests(
+        weights_dir,
+        cfg,
+        {"t4_02": {"prefill_ids": prompt_ids, "decode_ids": generated, "max_seq": DEFAULT_P2_MAX_SEQ}},
+        verify_sha256=False,
+        include_bf16=True,
+    )
+    assert_p2_64l_dual_logits_close(
+        prefill_logits,
+        golden_res["t4_02"]["prefill_logits_bf16"],
+        golden_res["t4_02"]["prefill_logits"],
+        is_decode=False,
+        label="T4-02 64L prefill",
+    )
+    for step in range(32):
+        assert_p2_64l_dual_logits_close(
+            dec_logits[step],
+            golden_res["t4_02"]["decode_logits_bf16"][step],
+            golden_res["t4_02"]["decode_logits"][step],
+            is_decode=True,
+            label=f"T4-02 64L decode step={step}",
+        )
+
     text = tokenizer.decode(generated, skip_special_tokens=True)
     assert len(generated) == 32
     assert isinstance(text, str) and len(text.strip()) > 0
@@ -141,8 +123,11 @@ def test_t4_02_python_coding_generation_32_greedy_steps(p2_npu_backend: DeviceBa
 @pytest.mark.npu
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
-def test_t4_03_thinking_reasoning_mode_with_think_tokens(p2_npu_backend: DeviceBackend) -> None:
-    runner, tokenizer = _setup_full_runner_and_tokenizer(p2_npu_backend)
+def test_t4_03_thinking_reasoning_mode_with_think_tokens(full_64l_e2e_session: dict[str, Any]) -> None:
+    runner = full_64l_e2e_session["runner"]
+    tokenizer: Qwen38Tokenizer = full_64l_e2e_session["tokenizer"]
+    runner.reset()
+
     prompt = format_chat_prompt(
         "Explain step by step why 17 is a prime number.",
         enable_thinking=True,
@@ -171,9 +156,13 @@ def test_t4_03_thinking_reasoning_mode_with_think_tokens(p2_npu_backend: DeviceB
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
 def test_t4_04_long_prefill_above_128_plus_32_continuous_decode_steps(
-    p2_npu_backend: DeviceBackend,
+    full_64l_e2e_session: dict[str, Any],
 ) -> None:
-    runner, tokenizer = _setup_full_runner_and_tokenizer(p2_npu_backend)
+    backend: DeviceBackend = full_64l_e2e_session["backend"]
+    runner = full_64l_e2e_session["runner"]
+    tokenizer: Qwen38Tokenizer = full_64l_e2e_session["tokenizer"]
+    runner.reset()
+
     long_user = " ".join(f"item_{i}: value_{i * 3 + 1}." for i in range(18))
     prompt = format_chat_prompt(f"Summarize the following numbered items:\n{long_user}", enable_thinking=False)
     prompt_ids = tokenizer.encode(prompt)
@@ -183,7 +172,7 @@ def test_t4_04_long_prefill_above_128_plus_32_continuous_decode_steps(
 
     logits = to_torch_tensor(runner.prefill(prompt_ids))
     assert torch.isfinite(logits).all()
-    stats_before = dict(p2_npu_backend.stats())
+    stats_before = dict(backend.stats())
 
     next_tok = int(torch.argmax(logits[-1]).item())
     for _ in range(32):
@@ -191,7 +180,7 @@ def test_t4_04_long_prefill_above_128_plus_32_continuous_decode_steps(
         assert torch.isfinite(logits).all()
         next_tok = int(torch.argmax(logits[-1]).item())
 
-    stats_after = dict(p2_npu_backend.stats())
+    stats_after = dict(backend.stats())
     summary = runner.profile_summary()
     assert summary["seq_pos"] >= len(prompt_ids) + 32 >= 164
     assert int(summary["registered_callable_count"]) < MAX_REGISTERED_CALLABLE_IDS
@@ -205,8 +194,11 @@ def test_t4_04_long_prefill_above_128_plus_32_continuous_decode_steps(
 @pytest.mark.npu
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
-def test_t4_05_two_request_isolation_in_single_session(p2_npu_backend: DeviceBackend) -> None:
-    runner, tokenizer = _setup_full_runner_and_tokenizer(p2_npu_backend)
+def test_t4_05_two_request_isolation_in_single_session(full_64l_e2e_session: dict[str, Any]) -> None:
+    runner = full_64l_e2e_session["runner"]
+    tokenizer: Qwen38Tokenizer = full_64l_e2e_session["tokenizer"]
+    runner.reset()
+
     req1_ids = tokenizer.encode(format_chat_prompt("Name three primary colors.", enable_thinking=False))
     req2_ids = tokenizer.encode(format_chat_prompt("Define kinetic energy in one sentence.", enable_thinking=False))
 
@@ -244,9 +236,12 @@ def test_t4_05_two_request_isolation_in_single_session(p2_npu_backend: DeviceBac
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
 def test_t4_06_deterministic_greedy_reproducibility_and_profile_audit(
-    p2_npu_backend: DeviceBackend,
+    full_64l_e2e_session: dict[str, Any],
 ) -> None:
-    runner, tokenizer = _setup_full_runner_and_tokenizer(p2_npu_backend)
+    runner = full_64l_e2e_session["runner"]
+    tokenizer: Qwen38Tokenizer = full_64l_e2e_session["tokenizer"]
+    runner.reset()
+
     prompt_ids = tokenizer.encode(
         format_chat_prompt("List the first 5 prime numbers.", enable_thinking=False)
     )
@@ -258,8 +253,9 @@ def test_t4_06_deterministic_greedy_reproducibility_and_profile_audit(
     assert len(run1) >= 1
 
     summary = runner.profile_summary()
-    assert int(summary["registered_callable_count"]) <= TARGET_P2_CALLABLE_BUDGET
-    assert int(summary["registered_callable_count"]) < MAX_REGISTERED_CALLABLE_IDS
+    cid_count = int(summary["registered_callable_count"])
+    assert 31 <= cid_count <= 35
+    assert cid_count < MAX_REGISTERED_CALLABLE_IDS
     assert float(summary["prefill_latency_ms"]) > 0.0
     assert float(summary["decode_latency_ms"]) > 0.0
     assert float(summary["tokens_per_sec"]) > 0.0

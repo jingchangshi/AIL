@@ -9,9 +9,13 @@ from typing import Any
 import pytest
 import torch
 
+from ail.backends.pypto.attn_runner import (
+    alloc_attn_weight_handles,
+    free_attn_weight_handles,
+)
+from ail.backends.pypto.checkpoint import release_host_memory
 from ail.backends.pypto.p2_contracts import (
     MAX_REGISTERED_CALLABLE_IDS,
-    TARGET_P2_CALLABLE_BUDGET,
     Qwen38DeviceStateSpec,
     SharedActivationWorkspaceSpec,
     build_default_p2_callable_ledger,
@@ -19,15 +23,18 @@ from ail.backends.pypto.p2_contracts import (
 )
 from ail.contracts import DeviceBackend
 from ail.models.qwen3_8_gdn.full_config import (
+    FROZEN_P2_THRESHOLDS,
     QWEN3_8_27B_FULL_CONFIG,
     Qwen38FullConfig,
     make_test_full_config,
 )
 from ail.models.qwen3_8_gdn.full_golden import (
+    attn_decoder_layer_decode_step,
     attn_decoder_layer_prefill,
     eval_logits_metrics,
     full_attn_decode_step,
     full_attn_prefill,
+    gdn_decoder_layer_decode_step,
     gdn_decoder_layer_prefill,
     qwen3_8_forward_decode_step,
     qwen3_8_forward_prefill,
@@ -63,16 +70,15 @@ from ail.models.qwen3_8_gdn.tokenizer import (
 from ail.models.qwen3_8_gdn.weights import make_synthetic_gdn_weights
 
 from .conftest import (
+    alloc_kv_cache_pair,
     assert_p2_logits_close,
     assert_p2_tensor_close,
     backend_registered_callable_count,
     build_in_memory_safetensors_shard,
     make_mock_hf_http_get,
     require_p2_symbol,
-    resolve_full_weights_dir,
     resolve_p2_weights_dir,
     resolve_survey_2_dir,
-    resolve_tokenizer_files,
     to_torch_tensor,
 )
 
@@ -137,6 +143,8 @@ def test_t3_01_f6_x_f4_llla_hybrid_state_threading_cpu(
 @pytest.mark.p2_m3
 def test_t3_02_f6_x_f4_llla_mixed_model_execution_npu(p2_npu_backend: DeviceBackend) -> None:
     dec_runner_cls = require_p2_symbol("ail.backends.pypto.decoder_layer", "PyPTODecoderLayerRunner")
+    alloc_layers_fn = require_p2_symbol("ail.backends.pypto.decoder_layer", "alloc_decoder_layer_weights")
+    free_layer_fn = require_p2_symbol("ail.backends.pypto.decoder_layer", "free_resident_layer_weights")
     cfg_4 = make_test_full_config(
         hidden_size=QWEN3_8_27B_FULL_CONFIG.hidden_size,
         intermediate_size=QWEN3_8_27B_FULL_CONFIG.intermediate_size,
@@ -147,23 +155,57 @@ def test_t3_02_f6_x_f4_llla_mixed_model_execution_npu(p2_npu_backend: DeviceBack
         linear_num_key_heads=QWEN3_8_27B_FULL_CONFIG.gdn_config.linear_num_key_heads,
         linear_key_head_dim=QWEN3_8_27B_FULL_CONFIG.gdn_config.linear_key_head_dim,
         linear_value_head_dim=QWEN3_8_27B_FULL_CONFIG.gdn_config.linear_value_head_dim,
+        chunk_size=64,
         vocab_size=256,
     )
     weights = make_synthetic_model_weights(cfg_4, seed=3002)
-    runner = dec_runner_cls(p2_npu_backend, cfg_4)
+    runner = dec_runner_cls(p2_npu_backend, cfg_4, prefill_chunk_tokens=64, max_seq=MIN_P2_MAX_SEQ)
+    res_layers = tuple(alloc_layers_fn(p2_npu_backend, lw, cfg_4) for lw in weights.layers)
+    state = runner.alloc_model_state(cfg_4.layer_types, max_seq=MIN_P2_MAX_SEQ)
 
-    token_ids = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190]
-    g_state = Qwen38RequestState.zeros(cfg_4, max_seq=MIN_P2_MAX_SEQ)
-    g_logits, g_state = qwen3_8_forward_prefill(token_ids, weights, cfg_4, g_state)
+    try:
+        runner.prepare(prefill=True, decode=True, max_seq=MIN_P2_MAX_SEQ)
+        x_pre = _seed_bf16((19, cfg_4.hidden_size), seed=3003, scale=0.25)
+        gdn_states = {i: GdnRequestState.zeros(cfg_4.gdn_config) for i in cfg_4.linear_layer_indices}
+        kc = torch.zeros((MIN_P2_MAX_SEQ, cfg_4.num_key_value_heads, cfg_4.head_dim), dtype=torch.bfloat16)
+        vc = torch.zeros_like(kc)
 
-    a_logits = to_torch_tensor(runner.run_stack_prefill(token_ids, weights))
-    assert_p2_logits_close(a_logits, g_logits, label="T3-02 LLLA prefill")
+        g_cur = x_pre
+        for i, lw in enumerate(weights.layers):
+            if isinstance(lw, GdnDecoderLayerWeights):
+                g_cur, gdn_states[i] = gdn_decoder_layer_prefill(
+                    g_cur, lw, cfg_4, gdn_states[i], gdn_compute_dtype=torch.float64, mlp_compute_dtype=torch.float32
+                )
+            else:
+                g_cur, kc, vc = attn_decoder_layer_prefill(
+                    g_cur, lw, cfg_4, kc, vc, seq_pos=0, compute_dtype=torch.float32
+                )
 
-    for step in range(8):
-        tok = (step * 17 + 3) % cfg_4.vocab_size
-        g_d, g_state = qwen3_8_forward_decode_step(tok, weights, cfg_4, g_state)
-        a_d = to_torch_tensor(runner.run_stack_decode_step(tok, weights))
-        assert_p2_logits_close(a_d, g_d, label=f"T3-02 LLLA decode step={step}")
+        a_out = to_torch_tensor(runner.prefill_layers(x_pre, res_layers, state))
+        assert_p2_tensor_close(a_out, g_cur, mode="prefill", label="T3-02 LLLA prefill")
+
+        for step in range(8):
+            pos = 19 + step
+            x_d = _seed_bf16((1, cfg_4.hidden_size), seed=3010 + step, scale=0.25)
+            g_d = x_d
+            for i, lw in enumerate(weights.layers):
+                if isinstance(lw, GdnDecoderLayerWeights):
+                    g_d, gdn_states[i] = gdn_decoder_layer_decode_step(
+                        g_d, lw, cfg_4, gdn_states[i], gdn_compute_dtype=torch.float64, mlp_compute_dtype=torch.float32
+                    )
+                else:
+                    g_d, kc, vc = attn_decoder_layer_decode_step(
+                        g_d, lw, cfg_4, kc, vc, seq_pos=pos, compute_dtype=torch.float32
+                    )
+            a_d = to_torch_tensor(runner.decode_step_layers(x_d, res_layers, state))
+            assert_p2_tensor_close(a_d, g_d, mode="decode", label=f"T3-02 LLLA decode step={step}")
+    finally:
+        runner.free_model_state(state)
+        for rw in res_layers:
+            free_layer_fn(p2_npu_backend, rw)
+        runner.close()
+        del weights
+        release_host_memory()
 
 
 @pytest.mark.e2e
@@ -176,37 +218,51 @@ def test_t3_03_f4_x_f7_full_attn_reset_and_request2_isolation_npu(
     attn_runner_cls = require_p2_symbol("ail.backends.pypto.attn_runner", "PyPTOAttnRunner")
     cfg = QWEN3_8_27B_FULL_CONFIG
     weights = make_synthetic_full_attn_weights(cfg, seed=3003)
-    runner = attn_runner_cls(p2_npu_backend, cfg)
+    runner = attn_runner_cls(p2_npu_backend, cfg, max_seq=160)
+    w_h = alloc_attn_weight_handles(p2_npu_backend, weights, cfg)
+    k_buf, v_buf = alloc_kv_cache_pair(p2_npu_backend, cfg, 160)
 
     x_a = _seed_bf16((25, cfg.hidden_size), seed=3010, scale=0.25)
     x_b = _seed_bf16((21, cfg.hidden_size), seed=3011, scale=0.35)
 
-    kc = torch.zeros((160, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
-    vc = torch.zeros_like(kc)
-    runner.prefill(x_a[:19], weights, kc, vc, seq_pos=0)
-    for step in range(6):
-        runner.decode_step(x_a[19 + step : 20 + step], weights, kc, vc, seq_pos=19 + step)
+    try:
+        runner.forward_prefill(x_a[:19], weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=0)
+        for step in range(6):
+            runner.forward_decode_step(
+                x_a[19 + step : 20 + step], weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=19 + step
+            )
 
-    # Reset KV caches and run Request B; must match fresh Request B with zero bleed from A.
-    kc.zero_()
-    vc.zero_()
-    out_b_pre = to_torch_tensor(runner.prefill(x_b[:17], weights, kc, vc, seq_pos=0))
-    out_b_dec = [
-        to_torch_tensor(runner.decode_step(x_b[17 + s : 18 + s], weights, kc, vc, seq_pos=17 + s))
-        for s in range(4)
-    ]
-
-    kc_fresh = torch.zeros_like(kc)
-    vc_fresh = torch.zeros_like(vc)
-    g_b_pre, kc_fresh, vc_fresh = full_attn_prefill(
-        x_b[:17], weights, cfg, kc_fresh, vc_fresh, seq_pos=0, compute_dtype=torch.float32
-    )
-    assert_p2_tensor_close(out_b_pre, g_b_pre, mode="prefill", label="T3-03 req B prefill")
-    for s in range(4):
-        g_b_d, kc_fresh, vc_fresh = full_attn_decode_step(
-            x_b[17 + s : 18 + s], weights, cfg, kc_fresh, vc_fresh, seq_pos=17 + s, compute_dtype=torch.float32
+        # Reset KV caches and run Request B; must match fresh Request B with zero bleed from A.
+        p2_npu_backend.reset_buffer(k_buf, 0.0)
+        p2_npu_backend.reset_buffer(v_buf, 0.0)
+        out_b_pre = to_torch_tensor(
+            runner.forward_prefill(x_b[:17], weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=0)
         )
-        assert_p2_tensor_close(out_b_dec[s], g_b_d, mode="decode", label=f"T3-03 req B decode {s}")
+        out_b_dec = [
+            to_torch_tensor(
+                runner.forward_decode_step(
+                    x_b[17 + s : 18 + s], weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=17 + s
+                )
+            )
+            for s in range(4)
+        ]
+
+        kc_fresh = torch.zeros((160, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
+        vc_fresh = torch.zeros_like(kc_fresh)
+        g_b_pre, kc_fresh, vc_fresh = full_attn_prefill(
+            x_b[:17], weights, cfg, kc_fresh, vc_fresh, seq_pos=0, compute_dtype=torch.float32
+        )
+        assert_p2_tensor_close(out_b_pre, g_b_pre, mode="prefill", label="T3-03 req B prefill")
+        for s in range(4):
+            g_b_d, kc_fresh, vc_fresh = full_attn_decode_step(
+                x_b[17 + s : 18 + s], weights, cfg, kc_fresh, vc_fresh, seq_pos=17 + s, compute_dtype=torch.float32
+            )
+            assert_p2_tensor_close(out_b_dec[s], g_b_d, mode="decode", label=f"T3-03 req B decode {s}")
+    finally:
+        p2_npu_backend.free_buffer(k_buf)
+        p2_npu_backend.free_buffer(v_buf)
+        free_attn_weight_handles(p2_npu_backend, w_h)
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -243,16 +299,10 @@ def test_t3_04a_f11_x_f7_llla_reset_and_request2_isolation_cpu(
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
 def test_t3_04b_f11_x_f7_full_64l_reset_and_request2_isolation_npu(
-    p2_npu_backend: DeviceBackend,
+    full_64l_e2e_session: dict[str, Any],
 ) -> None:
-    runner_cls = require_p2_symbol("ail.backends.pypto.qwen3_8_runner", "PyPTOQwen38Runner")
-    weights_dir = resolve_full_weights_dir(required=True)
-    assert weights_dir is not None
-
-    cfg = QWEN3_8_27B_FULL_CONFIG
-    runner = runner_cls(p2_npu_backend, cfg)
-    runner.prepare()
-    runner.load_weights(weights_dir)
+    runner = full_64l_e2e_session["runner"]
+    runner.reset()
 
     req1 = [IM_START_TOKEN_ID, 42, 108, 256, IM_END_TOKEN_ID]
     req2 = [IM_START_TOKEN_ID, 999, 1024, 2048, IM_END_TOKEN_ID]
@@ -304,21 +354,14 @@ def test_t3_05a_f9_x_f11_tokenizer_to_llla_argmax_decode_pipeline_cpu(
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
 def test_t3_05b_f9_x_f11_tokenizer_to_64l_argmax_decode_pipeline_npu(
-    p2_npu_backend: DeviceBackend,
+    full_64l_e2e_session: dict[str, Any],
 ) -> None:
-    runner_cls = require_p2_symbol("ail.backends.pypto.qwen3_8_runner", "PyPTOQwen38Runner")
-    weights_dir = resolve_full_weights_dir(required=True)
-    tok_files = resolve_tokenizer_files(required=True)
-    assert weights_dir is not None and tok_files is not None
+    tok: Qwen38Tokenizer = full_64l_e2e_session["tokenizer"]
+    runner = full_64l_e2e_session["runner"]
+    runner.reset()
 
-    tok = Qwen38Tokenizer.from_files(*tok_files)
     prompt = format_chat_prompt("Reply with one word: hello", enable_thinking=False)
     ids = tok.encode(prompt)
-
-    cfg = QWEN3_8_27B_FULL_CONFIG
-    runner = runner_cls(p2_npu_backend, cfg)
-    runner.prepare()
-    runner.load_weights(weights_dir)
 
     logits = to_torch_tensor(runner.prefill(ids))
     gen_ids: list[int] = []
@@ -395,16 +438,10 @@ def test_t3_06a_f10_x_f11_chunked_prefill_130_across_128_boundary_cpu(
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
 def test_t3_06b_f10_x_f11_chunked_prefill_130_plus_10_decode_npu(
-    p2_npu_backend: DeviceBackend,
+    full_64l_e2e_session: dict[str, Any],
 ) -> None:
-    runner_cls = require_p2_symbol("ail.backends.pypto.qwen3_8_runner", "PyPTOQwen38Runner")
-    weights_dir = resolve_full_weights_dir(required=True)
-    assert weights_dir is not None
-
-    cfg = QWEN3_8_27B_FULL_CONFIG
-    runner = runner_cls(p2_npu_backend, cfg)
-    runner.prepare()
-    runner.load_weights(weights_dir)
+    runner = full_64l_e2e_session["runner"]
+    runner.reset()
 
     prompt = [IM_START_TOKEN_ID] + [100 + (i % 400) for i in range(129)]
     logits = to_torch_tensor(runner.prefill(prompt))
@@ -489,8 +526,19 @@ def test_t3_07b_f8_x_f4_f6_gate1_real_weights_load_and_exec_npu(
     from ail.models.qwen3_8_gdn.full_golden import attn_decoder_layer_prefill
 
     g_out, _, _ = attn_decoder_layer_prefill(x, layer3_w, cfg, kc.clone(), vc.clone(), seq_pos=0)
-    a_out = to_torch_tensor(runner.run_attn_layer_prefill(x, layer3_w, kc.clone(), vc.clone(), seq_pos=0))
-    assert_p2_tensor_close(a_out, g_out, mode="prefill", label="T3-07b Gate-1 real L3")
+    try:
+        a_out = to_torch_tensor(runner.run_attn_layer_prefill(x, layer3_w, kc.clone(), vc.clone(), seq_pos=0))
+        assert_p2_tensor_close(
+            a_out,
+            g_out,
+            mode="prefill",
+            max_mismatch_ratio=FROZEN_P2_THRESHOLDS.real_bf16_max_mismatch_ratio,
+            label="T3-07b Gate-1 real L3",
+        )
+    finally:
+        runner.close()
+        del layer3_w
+        release_host_memory()
 
 
 @pytest.mark.e2e
@@ -499,23 +547,17 @@ def test_t3_07b_f8_x_f4_f6_gate1_real_weights_load_and_exec_npu(
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
 def test_t3_08_f10_shared_callable_budget_across_all_64_layers_npu(
-    p2_npu_backend: DeviceBackend,
+    full_64l_e2e_session: dict[str, Any],
 ) -> None:
-    runner_cls = require_p2_symbol("ail.backends.pypto.qwen3_8_runner", "PyPTOQwen38Runner")
-    weights_dir = resolve_full_weights_dir(required=True)
-    assert weights_dir is not None
-
-    cfg = QWEN3_8_27B_FULL_CONFIG
-    runner = runner_cls(p2_npu_backend, cfg)
-    runner.prepare()
-    runner.load_weights(weights_dir)
+    runner = full_64l_e2e_session["runner"]
+    runner.reset()
     runner.prefill([IM_START_TOKEN_ID, 10, 20, 30, IM_END_TOKEN_ID])
     runner.decode_step(40)
 
     summary = runner.profile_summary()
     cid_count = int(summary["registered_callable_count"])
     assert cid_count < MAX_REGISTERED_CALLABLE_IDS
-    assert cid_count <= TARGET_P2_CALLABLE_BUDGET
+    assert 31 <= cid_count <= 35
 
 
 @pytest.mark.e2e
@@ -548,17 +590,27 @@ def test_t3_10_f3_x_f4_rope_plus_attn_multichunk_continuation_npu(
     vc_g = torch.zeros_like(kc_g)
     g_full, _, _ = full_attn_prefill(x, weights, cfg, kc_g, vc_g, seq_pos=0, compute_dtype=torch.float32)
 
-    runner = attn_runner_cls(p2_npu_backend, cfg)
-    kc_a = torch.zeros_like(kc_g)
-    vc_a = torch.zeros_like(vc_g)
-    a1 = to_torch_tensor(runner.prefill(x[:17], weights, kc_a, vc_a, seq_pos=0))
-    a2 = to_torch_tensor(runner.prefill(x[17:35], weights, kc_a, vc_a, seq_pos=17))
-    decs = [
-        to_torch_tensor(runner.decode_step(x[35 + s : 36 + s], weights, kc_a, vc_a, seq_pos=35 + s))
-        for s in range(5)
-    ]
-    stitched = torch.cat([a1, a2, *decs], dim=0)
-    assert_p2_tensor_close(stitched, g_full, mode="prefill", label="T3-10 multi-chunk RoPE+Attn")
+    runner = attn_runner_cls(p2_npu_backend, cfg, max_seq=160)
+    w_h = alloc_attn_weight_handles(p2_npu_backend, weights, cfg)
+    k_buf, v_buf = alloc_kv_cache_pair(p2_npu_backend, cfg, 160)
+    try:
+        a1 = to_torch_tensor(runner.forward_prefill(x[:17], weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=0))
+        a2 = to_torch_tensor(runner.forward_prefill(x[17:35], weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=17))
+        decs = [
+            to_torch_tensor(
+                runner.forward_decode_step(
+                    x[35 + s : 36 + s], weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=35 + s
+                )
+            )
+            for s in range(5)
+        ]
+        stitched = torch.cat([a1, a2, *decs], dim=0)
+        assert_p2_tensor_close(stitched, g_full, mode="prefill", label="T3-10 multi-chunk RoPE+Attn")
+    finally:
+        p2_npu_backend.free_buffer(k_buf)
+        p2_npu_backend.free_buffer(v_buf)
+        free_attn_weight_handles(p2_npu_backend, w_h)
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -574,16 +626,19 @@ def test_t3_11_f2_x_f5_rmsnorm_to_swiglu_to_residual_chain_npu(
     mlp_w = make_synthetic_mlp_weights(cfg, seed=3111)
     runner = runner_cls(p2_npu_backend, cfg)
 
-    for t, mode in ((17, "prefill"), (1, "decode")):
-        x = _seed_bf16((t, cfg.hidden_size), seed=3112 + t, scale=0.25)
-        g_norm = qwen3_rms_norm(x, norm_w, cfg.rms_norm_eps, zero_centered=True)
-        g_mlp = swiglu_mlp(g_norm, mlp_w, compute_dtype=torch.float32)
-        g_out = (x.float() + g_mlp.float()).to(torch.bfloat16)
+    try:
+        for t, mode in ((17, "prefill"), (1, "decode")):
+            x = _seed_bf16((t, cfg.hidden_size), seed=3112 + t, scale=0.25)
+            g_norm = qwen3_rms_norm(x, norm_w, cfg.rms_norm_eps, zero_centered=True)
+            g_mlp = swiglu_mlp(g_norm, mlp_w, compute_dtype=torch.float32)
+            g_out = (x.float() + g_mlp.float()).to(torch.bfloat16)
 
-        a_norm = runner.rmsnorm_zero_centered(x, norm_w)
-        a_mlp = runner.swiglu_mlp(a_norm, mlp_w)
-        a_out = runner.residual_add(x, a_mlp)
-        assert_p2_tensor_close(a_out, g_out, mode=mode, label=f"T3-11 T={t}")
+            a_norm, _ = runner.rmsnorm_zero_centered(x, norm_w)
+            a_mlp, _ = runner.swiglu_mlp(a_norm, mlp_w)
+            a_out, _ = runner.residual_add(x, a_mlp)
+            assert_p2_tensor_close(a_out, g_out, mode=mode, label=f"T3-11 T={t}")
+    finally:
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -631,61 +686,64 @@ def test_t3_12_f5_x_f6_shared_ffn_and_6144_proj_across_gdn_and_attn_layers_npu(
     kc_zero = torch.zeros((160, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
     vc_zero = torch.zeros_like(kc_zero)
 
-    g_gdn0, _ = gdn_decoder_layer_prefill(
-        x,
-        gdn_w0,
-        cfg,
-        GdnRequestState.zeros(cfg.gdn_config),
-        gdn_compute_dtype=torch.float32,
-        mlp_compute_dtype=torch.float32,
-    )
-    a_gdn0 = to_torch_tensor(runner.run_gdn_layer_prefill(x, gdn_w0))
-    assert_p2_tensor_close(a_gdn0, g_gdn0, mode="prefill", label="T3-12 GDN L0")
+    try:
+        g_gdn0, _ = gdn_decoder_layer_prefill(
+            x,
+            gdn_w0,
+            cfg,
+            GdnRequestState.zeros(cfg.gdn_config),
+            gdn_compute_dtype=torch.float32,
+            mlp_compute_dtype=torch.float32,
+        )
+        a_gdn0 = to_torch_tensor(runner.run_gdn_layer_prefill(x, gdn_w0, layer_idx=0))
+        assert_p2_tensor_close(a_gdn0, g_gdn0, mode="prefill", label="T3-12 GDN L0")
 
-    g_attn0, _, _ = attn_decoder_layer_prefill(
-        x,
-        attn_w0,
-        cfg,
-        kc_zero.clone(),
-        vc_zero.clone(),
-        seq_pos=0,
-        compute_dtype=torch.float32,
-    )
-    a_attn0 = to_torch_tensor(
-        runner.run_attn_layer_prefill(x, attn_w0, kc_zero.clone(), vc_zero.clone(), seq_pos=0)
-    )
-    assert_p2_tensor_close(a_attn0, g_attn0, mode="prefill", label="T3-12 Attn L3")
+        g_attn0, _, _ = attn_decoder_layer_prefill(
+            x,
+            attn_w0,
+            cfg,
+            kc_zero.clone(),
+            vc_zero.clone(),
+            seq_pos=0,
+            compute_dtype=torch.float32,
+        )
+        a_attn0 = to_torch_tensor(
+            runner.run_attn_layer_prefill(x, attn_w0, kc_zero.clone(), vc_zero.clone(), seq_pos=0)
+        )
+        assert_p2_tensor_close(a_attn0, g_attn0, mode="prefill", label="T3-12 Attn L3")
 
-    cids_after_first_pair = backend_registered_callable_count(p2_npu_backend)
+        cids_after_first_pair = backend_registered_callable_count(p2_npu_backend)
 
-    g_gdn1, _ = gdn_decoder_layer_prefill(
-        x,
-        gdn_w1,
-        cfg,
-        GdnRequestState.zeros(cfg.gdn_config),
-        gdn_compute_dtype=torch.float32,
-        mlp_compute_dtype=torch.float32,
-    )
-    a_gdn1 = to_torch_tensor(runner.run_gdn_layer_prefill(x, gdn_w1))
-    assert_p2_tensor_close(a_gdn1, g_gdn1, mode="prefill", label="T3-12 GDN L1")
+        g_gdn1, _ = gdn_decoder_layer_prefill(
+            x,
+            gdn_w1,
+            cfg,
+            GdnRequestState.zeros(cfg.gdn_config),
+            gdn_compute_dtype=torch.float32,
+            mlp_compute_dtype=torch.float32,
+        )
+        a_gdn1 = to_torch_tensor(runner.run_gdn_layer_prefill(x, gdn_w1, layer_idx=1))
+        assert_p2_tensor_close(a_gdn1, g_gdn1, mode="prefill", label="T3-12 GDN L1")
 
-    g_attn1, _, _ = attn_decoder_layer_prefill(
-        x,
-        attn_w1,
-        cfg,
-        kc_zero.clone(),
-        vc_zero.clone(),
-        seq_pos=0,
-        compute_dtype=torch.float32,
-    )
-    a_attn1 = to_torch_tensor(
-        runner.run_attn_layer_prefill(x, attn_w1, kc_zero.clone(), vc_zero.clone(), seq_pos=0)
-    )
-    assert_p2_tensor_close(a_attn1, g_attn1, mode="prefill", label="T3-12 Attn L7")
+        g_attn1, _, _ = attn_decoder_layer_prefill(
+            x,
+            attn_w1,
+            cfg,
+            kc_zero.clone(),
+            vc_zero.clone(),
+            seq_pos=0,
+            compute_dtype=torch.float32,
+        )
+        a_attn1 = to_torch_tensor(
+            runner.run_attn_layer_prefill(x, attn_w1, kc_zero.clone(), vc_zero.clone(), seq_pos=0)
+        )
+        assert_p2_tensor_close(a_attn1, g_attn1, mode="prefill", label="T3-12 Attn L7")
 
-    cids_after_second_pair = backend_registered_callable_count(p2_npu_backend)
-    assert cids_after_second_pair == cids_after_first_pair
-    assert cids_after_second_pair < MAX_REGISTERED_CALLABLE_IDS
+        cids_after_second_pair = backend_registered_callable_count(p2_npu_backend)
+        assert cids_after_second_pair == cids_after_first_pair
+        assert cids_after_second_pair < MAX_REGISTERED_CALLABLE_IDS
+    finally:
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -714,21 +772,17 @@ def test_t3_13_f7_x_f10_state_workspace_weights_hbm_budget_consistency() -> None
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
 def test_t3_14_f8_x_f10_streaming_checkpoint_loader_loads_851_tensors_within_hbm(
-    p2_npu_backend: DeviceBackend,
+    full_64l_e2e_session: dict[str, Any],
 ) -> None:
     loader_cls = require_p2_symbol("ail.backends.pypto.checkpoint", "StreamingCheckpointLoader")
-    runner_cls = require_p2_symbol("ail.backends.pypto.qwen3_8_runner", "PyPTOQwen38Runner")
-    weights_dir = resolve_full_weights_dir(required=True)
-    assert weights_dir is not None
+    cfg: Qwen38FullConfig = full_64l_e2e_session["cfg"]
+    weights_dir: Path = full_64l_e2e_session["weights_dir"]
+    runner = full_64l_e2e_session["runner"]
 
-    cfg = QWEN3_8_27B_FULL_CONFIG
     loader = loader_cls(weights_dir, cfg)
     manifest = loader.inspect_text_manifest()
     assert int(manifest["tensor_count"]) == FULL_MODEL_TEXT_TENSOR_COUNT == 851
 
-    runner = runner_cls(p2_npu_backend, cfg)
-    runner.prepare()
-    runner.load_weights(weights_dir)
     summary = runner.profile_summary()
     hbm_budget = compute_hbm_residency_budget(cfg, max_seq=DEFAULT_P2_MAX_SEQ)
     assert int(summary["resident_weights_bytes"]) == hbm_budget.resident_weights_bytes

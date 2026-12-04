@@ -13,6 +13,10 @@ import urllib.request
 import pytest
 import torch
 
+from ail.backends.pypto.attn_runner import (
+    alloc_attn_weight_handles,
+    free_attn_weight_handles,
+)
 from ail.backends.pypto.p2_contracts import (
     MAX_REGISTERED_CALLABLE_IDS,
     CallableBudgetEntry,
@@ -76,6 +80,7 @@ from ail.models.qwen3_8_gdn.weights import (
 )
 
 from .conftest import (
+    alloc_kv_cache_pair,
     assert_p2_tensor_close,
     build_in_memory_safetensors_shard,
     make_mock_hf_http_get,
@@ -249,16 +254,19 @@ def test_t2_f2_03_non_aligned_zero_centered_rmsnorm_npu(p2_npu_backend: DeviceBa
     runner = runner_cls(p2_npu_backend, cfg)
     w = _seed_bf16((cfg.hidden_size,), seed=1220, scale=0.05)
 
-    for t in (1, 17, 19):
-        x = _seed_bf16((t, cfg.hidden_size), seed=1220 + t, scale=0.4)
-        golden = qwen3_rms_norm(x, w, cfg.rms_norm_eps, zero_centered=True)
-        actual = runner.rmsnorm_zero_centered(x, w)
-        assert_p2_tensor_close(
-            actual,
-            golden,
-            mode="decode" if t == 1 else "prefill",
-            label=f"T2-F2-03 T={t}",
-        )
+    try:
+        for t in (1, 17, 19):
+            x = _seed_bf16((t, cfg.hidden_size), seed=1220 + t, scale=0.4)
+            golden = qwen3_rms_norm(x, w, cfg.rms_norm_eps, zero_centered=True)
+            actual = runner.rmsnorm_zero_centered(x, w)
+            assert_p2_tensor_close(
+                actual,
+                golden,
+                mode="decode" if t == 1 else "prefill",
+                label=f"T2-F2-03 T={t}",
+            )
+    finally:
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -273,10 +281,13 @@ def test_t2_f2_04_mlp_norm_runner_rejects_non_bf16_or_wrong_width_rmsnorm(
     runner = runner_cls(p2_npu_backend, cfg)
     w_ok = _seed_bf16((cfg.hidden_size,), seed=1230, scale=0.05)
 
-    with pytest.raises(UnsupportedShapeError):
-        runner.rmsnorm_zero_centered(torch.ones((4, cfg.hidden_size), dtype=torch.float32), w_ok)
-    with pytest.raises(UnsupportedShapeError):
-        runner.rmsnorm_zero_centered(torch.ones((4, cfg.hidden_size - 1), dtype=torch.bfloat16), w_ok)
+    try:
+        with pytest.raises(UnsupportedShapeError):
+            runner.rmsnorm_zero_centered(torch.ones((4, cfg.hidden_size), dtype=torch.float32), w_ok)
+        with pytest.raises(UnsupportedShapeError):
+            runner.rmsnorm_zero_centered(torch.ones((4, cfg.hidden_size - 1), dtype=torch.bfloat16), w_ok)
+    finally:
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -292,8 +303,11 @@ def test_t2_f2_05_extreme_small_magnitude_rmsnorm_stability(p2_npu_backend: Devi
 
     golden = qwen3_rms_norm(x, w, cfg.rms_norm_eps, zero_centered=True)
     assert torch.isfinite(golden).all()
-    actual = runner.rmsnorm_zero_centered(x, w)
-    assert_p2_tensor_close(actual, golden, mode="prefill", label="T2-F2-05 small magnitude")
+    try:
+        actual = runner.rmsnorm_zero_centered(x, w)
+        assert_p2_tensor_close(actual, golden, mode="prefill", label="T2-F2-05 small magnitude")
+    finally:
+        runner.close()
 
 
 # ===========================================================================
@@ -335,20 +349,32 @@ def test_t2_f3_03_non_aligned_prefill_at_pos_offset_gt_zero(p2_npu_backend: Devi
     attn_runner_cls = require_p2_symbol("ail.backends.pypto.attn_runner", "PyPTOAttnRunner")
     cfg = QWEN3_8_27B_FULL_CONFIG
     weights = make_synthetic_full_attn_weights(cfg, seed=1305)
-    runner = attn_runner_cls(p2_npu_backend, cfg)
+    runner = attn_runner_cls(p2_npu_backend, cfg, max_seq=160)
+    w_h = alloc_attn_weight_handles(p2_npu_backend, weights, cfg)
+    k_buf, v_buf = alloc_kv_cache_pair(p2_npu_backend, cfg, 160)
 
     kc_base = _seed_bf16((160, cfg.num_key_value_heads, cfg.head_dim), seed=1306, scale=0.2)
     vc_base = _seed_bf16((160, cfg.num_key_value_heads, cfg.head_dim), seed=1307, scale=0.2)
     kc_base[19:] = 0
     vc_base[19:] = 0
 
-    for t in (17, 19):
-        x = _seed_bf16((t, cfg.hidden_size), seed=1310 + t, scale=0.25)
-        g_out, _, _ = full_attn_prefill(
-            x, weights, cfg, kc_base.clone(), vc_base.clone(), seq_pos=19, compute_dtype=torch.float32
-        )
-        a_out = to_torch_tensor(runner.prefill(x, weights, kc_base.clone(), vc_base.clone(), seq_pos=19))
-        assert_p2_tensor_close(a_out, g_out, mode="prefill", label=f"T2-F3-03 T={t} pos=19")
+    try:
+        for t in (17, 19):
+            p2_npu_backend.copy_h2d(k_buf, kc_base.contiguous())
+            p2_npu_backend.copy_h2d(v_buf, vc_base.contiguous())
+            x = _seed_bf16((t, cfg.hidden_size), seed=1310 + t, scale=0.25)
+            g_out, _, _ = full_attn_prefill(
+                x, weights, cfg, kc_base.clone(), vc_base.clone(), seq_pos=19, compute_dtype=torch.float32
+            )
+            a_out = to_torch_tensor(
+                runner.forward_prefill(x, weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=19)
+            )
+            assert_p2_tensor_close(a_out, g_out, mode="prefill", label=f"T2-F3-03 T={t} pos=19")
+    finally:
+        p2_npu_backend.free_buffer(k_buf)
+        p2_npu_backend.free_buffer(v_buf)
+        free_attn_weight_handles(p2_npu_backend, w_h)
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -359,20 +385,34 @@ def test_t2_f3_04_decode_at_seq_pos_0_vs_159_boundary(p2_npu_backend: DeviceBack
     attn_runner_cls = require_p2_symbol("ail.backends.pypto.attn_runner", "PyPTOAttnRunner")
     cfg = QWEN3_8_27B_FULL_CONFIG
     weights = make_synthetic_full_attn_weights(cfg, seed=1320)
-    runner = attn_runner_cls(p2_npu_backend, cfg)
+    runner = attn_runner_cls(p2_npu_backend, cfg, max_seq=160)
+    w_h = alloc_attn_weight_handles(p2_npu_backend, weights, cfg)
+    k_buf, v_buf = alloc_kv_cache_pair(p2_npu_backend, cfg, 160)
 
-    for seq_pos in (0, 159):
-        x_t = _seed_bf16((1, cfg.hidden_size), seed=1330 + seq_pos, scale=0.25)
-        kc = torch.zeros((160, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
-        vc = torch.zeros_like(kc)
-        if seq_pos > 0:
-            kc[:seq_pos] = _seed_bf16((seq_pos, cfg.num_key_value_heads, cfg.head_dim), seed=1340, scale=0.2)
-            vc[:seq_pos] = _seed_bf16((seq_pos, cfg.num_key_value_heads, cfg.head_dim), seed=1341, scale=0.2)
-        g_out, _, _ = full_attn_decode_step(
-            x_t, weights, cfg, kc.clone(), vc.clone(), seq_pos=seq_pos, compute_dtype=torch.float32
-        )
-        a_out = to_torch_tensor(runner.decode_step(x_t, weights, kc.clone(), vc.clone(), seq_pos=seq_pos))
-        assert_p2_tensor_close(a_out, g_out, mode="decode", label=f"T2-F3-04 seq_pos={seq_pos}")
+    try:
+        for seq_pos in (0, 159):
+            x_t = _seed_bf16((1, cfg.hidden_size), seed=1330 + seq_pos, scale=0.25)
+            kc = torch.zeros((160, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
+            vc = torch.zeros_like(kc)
+            if seq_pos > 0:
+                kc[:seq_pos] = _seed_bf16((seq_pos, cfg.num_key_value_heads, cfg.head_dim), seed=1340, scale=0.2)
+                vc[:seq_pos] = _seed_bf16((seq_pos, cfg.num_key_value_heads, cfg.head_dim), seed=1341, scale=0.2)
+            p2_npu_backend.copy_h2d(k_buf, kc.contiguous())
+            p2_npu_backend.copy_h2d(v_buf, vc.contiguous())
+            g_out, _, _ = full_attn_decode_step(
+                x_t, weights, cfg, kc.clone(), vc.clone(), seq_pos=seq_pos, compute_dtype=torch.float32
+            )
+            a_out = to_torch_tensor(
+                runner.forward_decode_step(
+                    x_t, weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=seq_pos
+                )
+            )
+            assert_p2_tensor_close(a_out, g_out, mode="decode", label=f"T2-F3-04 seq_pos={seq_pos}")
+    finally:
+        p2_npu_backend.free_buffer(k_buf)
+        p2_npu_backend.free_buffer(v_buf)
+        free_attn_weight_handles(p2_npu_backend, w_h)
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -406,15 +446,27 @@ def test_t2_f4_01_non_aligned_full_attn_prefill_lengths(p2_npu_backend: DeviceBa
     attn_runner_cls = require_p2_symbol("ail.backends.pypto.attn_runner", "PyPTOAttnRunner")
     cfg = QWEN3_8_27B_FULL_CONFIG
     weights = make_synthetic_full_attn_weights(cfg, seed=1401)
-    runner = attn_runner_cls(p2_npu_backend, cfg)
+    runner = attn_runner_cls(p2_npu_backend, cfg, max_seq=256)
+    w_h = alloc_attn_weight_handles(p2_npu_backend, weights, cfg)
+    k_buf, v_buf = alloc_kv_cache_pair(p2_npu_backend, cfg, 256)
 
-    for t in (1, 17, 19, 130):
-        x = _seed_bf16((t, cfg.hidden_size), seed=1410 + t, scale=0.25)
-        kc = torch.zeros((256, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
-        vc = torch.zeros_like(kc)
-        g_out, _, _ = full_attn_prefill(x, weights, cfg, kc.clone(), vc.clone(), seq_pos=0, compute_dtype=torch.float32)
-        a_out = to_torch_tensor(runner.prefill(x, weights, kc.clone(), vc.clone(), seq_pos=0))
-        assert_p2_tensor_close(a_out, g_out, mode="prefill", label=f"T2-F4-01 T={t}")
+    try:
+        for t in (1, 17, 19, 130):
+            p2_npu_backend.reset_buffer(k_buf, 0.0)
+            p2_npu_backend.reset_buffer(v_buf, 0.0)
+            x = _seed_bf16((t, cfg.hidden_size), seed=1410 + t, scale=0.25)
+            kc = torch.zeros((256, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
+            vc = torch.zeros_like(kc)
+            g_out, _, _ = full_attn_prefill(x, weights, cfg, kc.clone(), vc.clone(), seq_pos=0, compute_dtype=torch.float32)
+            a_out = to_torch_tensor(
+                runner.forward_prefill(x, weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=0)
+            )
+            assert_p2_tensor_close(a_out, g_out, mode="prefill", label=f"T2-F4-01 T={t}")
+    finally:
+        p2_npu_backend.free_buffer(k_buf)
+        p2_npu_backend.free_buffer(v_buf)
+        free_attn_weight_handles(p2_npu_backend, w_h)
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -427,7 +479,8 @@ def test_t2_f4_02_nonzero_initial_kv_cache_and_pos_offset_preserves_prefix(
     attn_runner_cls = require_p2_symbol("ail.backends.pypto.attn_runner", "PyPTOAttnRunner")
     cfg = QWEN3_8_27B_FULL_CONFIG
     weights = make_synthetic_full_attn_weights(cfg, seed=1420)
-    runner = attn_runner_cls(p2_npu_backend, cfg)
+    runner = attn_runner_cls(p2_npu_backend, cfg, max_seq=160)
+    w_h = alloc_attn_weight_handles(p2_npu_backend, weights, cfg)
 
     kc_init = _seed_bf16((160, cfg.num_key_value_heads, cfg.head_dim), seed=1421, scale=0.2)
     vc_init = _seed_bf16((160, cfg.num_key_value_heads, cfg.head_dim), seed=1422, scale=0.2)
@@ -441,8 +494,17 @@ def test_t2_f4_02_nonzero_initial_kv_cache_and_pos_offset_preserves_prefix(
     assert torch.equal(g_k[:17], kc_init[:17])
     assert torch.equal(g_v[:17], vc_init[:17])
 
-    a_out = to_torch_tensor(runner.prefill(x, weights, kc_init.clone(), vc_init.clone(), seq_pos=17))
-    assert_p2_tensor_close(a_out, g_out, mode="prefill", label="T2-F4-02 nonzero KV")
+    k_buf, v_buf = alloc_kv_cache_pair(p2_npu_backend, cfg, 160, k_init=kc_init, v_init=vc_init)
+    try:
+        a_out = to_torch_tensor(
+            runner.forward_prefill(x, weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=17)
+        )
+        assert_p2_tensor_close(a_out, g_out, mode="prefill", label="T2-F4-02 nonzero KV")
+    finally:
+        p2_npu_backend.free_buffer(k_buf)
+        p2_npu_backend.free_buffer(v_buf)
+        free_attn_weight_handles(p2_npu_backend, w_h)
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -469,11 +531,31 @@ def test_t2_f4_03_full_attn_rejects_kv_overflow_and_shape_dtype_mismatch(
             torch.zeros((160, 2, cfg.head_dim), dtype=torch.bfloat16),
         )
 
-    runner = attn_runner_cls(p2_npu_backend, cfg)
-    with pytest.raises((ValueError, UnsupportedShapeError)):
-        runner.prefill(torch.zeros((0, cfg.hidden_size), dtype=torch.bfloat16), weights, kc, vc, seq_pos=0)
-    with pytest.raises((ValueError, UnsupportedShapeError)):
-        runner.prefill(torch.zeros((4, cfg.hidden_size), dtype=torch.float32), weights, kc, vc, seq_pos=0)
+    runner = attn_runner_cls(p2_npu_backend, cfg, max_seq=160)
+    w_h = alloc_attn_weight_handles(p2_npu_backend, weights, cfg)
+    k_buf, v_buf = alloc_kv_cache_pair(p2_npu_backend, cfg, 160)
+    try:
+        with pytest.raises((ValueError, UnsupportedShapeError)):
+            runner.forward_prefill(
+                torch.zeros((0, cfg.hidden_size), dtype=torch.bfloat16),
+                weights=w_h,
+                k_cache=k_buf,
+                v_cache=v_buf,
+                seq_pos=0,
+            )
+        with pytest.raises((ValueError, UnsupportedShapeError)):
+            runner.forward_prefill(
+                torch.zeros((4, cfg.hidden_size), dtype=torch.float32),
+                weights=w_h,
+                k_cache=k_buf,
+                v_cache=v_buf,
+                seq_pos=0,
+            )
+    finally:
+        p2_npu_backend.free_buffer(k_buf)
+        p2_npu_backend.free_buffer(v_buf)
+        free_attn_weight_handles(p2_npu_backend, w_h)
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -518,9 +600,19 @@ def test_t2_f4_05_large_logit_scale_softmax_stability(p2_npu_backend: DeviceBack
     g_out, _, _ = full_attn_prefill(x, scaled_w, cfg, kc.clone(), vc.clone(), seq_pos=0, compute_dtype=torch.float32)
     assert torch.isfinite(g_out).all()
 
-    runner = attn_runner_cls(p2_npu_backend, cfg)
-    a_out = to_torch_tensor(runner.prefill(x, scaled_w, kc.clone(), vc.clone(), seq_pos=0))
-    assert_p2_tensor_close(a_out, g_out, mode="prefill", label="T2-F4-05 large logit softmax")
+    runner = attn_runner_cls(p2_npu_backend, cfg, max_seq=160)
+    w_h = alloc_attn_weight_handles(p2_npu_backend, scaled_w, cfg)
+    k_buf, v_buf = alloc_kv_cache_pair(p2_npu_backend, cfg, 160)
+    try:
+        a_out = to_torch_tensor(
+            runner.forward_prefill(x, weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=0)
+        )
+        assert_p2_tensor_close(a_out, g_out, mode="prefill", label="T2-F4-05 large logit softmax")
+    finally:
+        p2_npu_backend.free_buffer(k_buf)
+        p2_npu_backend.free_buffer(v_buf)
+        free_attn_weight_handles(p2_npu_backend, w_h)
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -531,7 +623,8 @@ def test_t2_f4_06_attn_runner_rejects_freed_buffer_handle(p2_npu_backend: Device
     attn_runner_cls = require_p2_symbol("ail.backends.pypto.attn_runner", "PyPTOAttnRunner")
     cfg = QWEN3_8_27B_FULL_CONFIG
     weights = make_synthetic_full_attn_weights(cfg, seed=1460)
-    runner = attn_runner_cls(p2_npu_backend, cfg)
+    runner = attn_runner_cls(p2_npu_backend, cfg, max_seq=160)
+    w_h = alloc_attn_weight_handles(p2_npu_backend, weights, cfg)
 
     freed_kv = p2_npu_backend.alloc_buffer(
         BufferSpec((160, cfg.num_key_value_heads, cfg.head_dim), "bf16", "state", zero_init=True)
@@ -542,8 +635,13 @@ def test_t2_f4_06_attn_runner_rejects_freed_buffer_handle(p2_npu_backend: Device
     p2_npu_backend.free_buffer(freed_kv)
     x = _seed_bf16((4, cfg.hidden_size), seed=1461, scale=0.25)
 
-    with pytest.raises((InvalidBufferHandleError, BackendError)):
-        runner.prefill(x, weights, freed_kv, valid_kv, seq_pos=0)
+    try:
+        with pytest.raises((InvalidBufferHandleError, BackendError)):
+            runner.forward_prefill(x, weights=w_h, k_cache=freed_kv, v_cache=valid_kv, seq_pos=0)
+    finally:
+        p2_npu_backend.free_buffer(valid_kv)
+        free_attn_weight_handles(p2_npu_backend, w_h)
+        runner.close()
 
 
 # ===========================================================================
@@ -561,16 +659,19 @@ def test_t2_f5_01_non_aligned_swiglu_mlp_npu(p2_npu_backend: DeviceBackend) -> N
     w = make_synthetic_mlp_weights(cfg, seed=1501)
     runner = runner_cls(p2_npu_backend, cfg)
 
-    for t in (1, 17, 19, 130):
-        x = _seed_bf16((t, cfg.hidden_size), seed=1510 + t, scale=0.25)
-        golden = swiglu_mlp(x, w, compute_dtype=torch.float32)
-        actual = runner.swiglu_mlp(x, w)
-        assert_p2_tensor_close(
-            actual,
-            golden,
-            mode="decode" if t == 1 else "prefill",
-            label=f"T2-F5-01 T={t}",
-        )
+    try:
+        for t in (1, 17, 19, 130):
+            x = _seed_bf16((t, cfg.hidden_size), seed=1510 + t, scale=0.25)
+            golden = swiglu_mlp(x, w, compute_dtype=torch.float32)
+            actual = runner.swiglu_mlp(x, w)
+            assert_p2_tensor_close(
+                actual,
+                golden,
+                mode="decode" if t == 1 else "prefill",
+                label=f"T2-F5-01 T={t}",
+            )
+    finally:
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -601,17 +702,20 @@ def test_t2_f5_03_mlp_runner_rejects_empty_wrong_dim_or_fp32_weight(
     w = make_synthetic_mlp_weights(cfg, seed=1530)
     runner = runner_cls(p2_npu_backend, cfg)
 
-    with pytest.raises(UnsupportedShapeError):
-        runner.swiglu_mlp(torch.zeros((0, cfg.hidden_size), dtype=torch.bfloat16), w)
-    with pytest.raises(UnsupportedShapeError):
-        runner.swiglu_mlp(torch.zeros((16, 4096), dtype=torch.bfloat16), w)
-    bad_w = MlpLayerWeights(
-        gate_proj=w.gate_proj.float(),
-        up_proj=w.up_proj,
-        down_proj=w.down_proj,
-    )
-    with pytest.raises(UnsupportedShapeError):
-        runner.swiglu_mlp(torch.zeros((4, cfg.hidden_size), dtype=torch.bfloat16), bad_w)
+    try:
+        with pytest.raises(UnsupportedShapeError):
+            runner.swiglu_mlp(torch.zeros((0, cfg.hidden_size), dtype=torch.bfloat16), w)
+        with pytest.raises(UnsupportedShapeError):
+            runner.swiglu_mlp(torch.zeros((16, 4096), dtype=torch.bfloat16), w)
+        bad_w = MlpLayerWeights(
+            gate_proj=w.gate_proj.float(),
+            up_proj=w.up_proj,
+            down_proj=w.down_proj,
+        )
+        with pytest.raises(UnsupportedShapeError):
+            runner.swiglu_mlp(torch.zeros((4, cfg.hidden_size), dtype=torch.bfloat16), bad_w)
+    finally:
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -625,16 +729,19 @@ def test_t2_f5_04_residual_add_shape_and_dtype_mismatch_rejected(
     cfg = QWEN3_8_27B_FULL_CONFIG
     runner = runner_cls(p2_npu_backend, cfg)
 
-    with pytest.raises(UnsupportedShapeError):
-        runner.residual_add(
-            torch.zeros((16, cfg.hidden_size), dtype=torch.bfloat16),
-            torch.zeros((17, cfg.hidden_size), dtype=torch.bfloat16),
-        )
-    with pytest.raises(UnsupportedShapeError):
-        runner.residual_add(
-            torch.zeros((16, cfg.hidden_size), dtype=torch.float32),
-            torch.zeros((16, cfg.hidden_size), dtype=torch.float32),
-        )
+    try:
+        with pytest.raises(UnsupportedShapeError):
+            runner.residual_add(
+                torch.zeros((16, cfg.hidden_size), dtype=torch.bfloat16),
+                torch.zeros((17, cfg.hidden_size), dtype=torch.bfloat16),
+            )
+        with pytest.raises(UnsupportedShapeError):
+            runner.residual_add(
+                torch.zeros((16, cfg.hidden_size), dtype=torch.float32),
+                torch.zeros((16, cfg.hidden_size), dtype=torch.float32),
+            )
+    finally:
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -671,15 +778,19 @@ def test_t2_f6_01_non_aligned_gdn_decoder_layer_npu(p2_npu_backend: DeviceBacken
         mlp=make_synthetic_mlp_weights(cfg, seed=1604),
     )
     runner = dec_runner_cls(p2_npu_backend, cfg)
-    for t in (1, 17, 19, 130):
-        x = _seed_bf16((t, cfg.hidden_size), seed=1610 + t, scale=0.25)
-        g_out, _ = gdn_decoder_layer_prefill(
-            x, layer_w, cfg, GdnRequestState.zeros(cfg.gdn_config), gdn_compute_dtype=torch.float64
-        )
-        a_out = to_torch_tensor(runner.run_gdn_layer_prefill(x, layer_w))
-        assert_p2_tensor_close(
-            a_out, g_out, mode="decode" if t == 1 else "prefill", label=f"T2-F6-01 T={t}"
-        )
+    try:
+        for t in (1, 17, 19, 130):
+            runner.gdn_executor.reset_layer_state(0)
+            x = _seed_bf16((t, cfg.hidden_size), seed=1610 + t, scale=0.25)
+            g_out, _ = gdn_decoder_layer_prefill(
+                x, layer_w, cfg, GdnRequestState.zeros(cfg.gdn_config), gdn_compute_dtype=torch.float64
+            )
+            a_out = to_torch_tensor(runner.run_gdn_layer_prefill(x, layer_w))
+            assert_p2_tensor_close(
+                a_out, g_out, mode="decode" if t == 1 else "prefill", label=f"T2-F6-01 T={t}"
+            )
+    finally:
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -708,15 +819,18 @@ def test_t2_f6_02_nonzero_initial_state_gdn_decoder_layer_continuation(
         x[:17], layer_w, cfg, init_state.clone(), gdn_compute_dtype=torch.float64
     )
     runner = dec_runner_cls(p2_npu_backend, cfg)
-    a_p = to_torch_tensor(runner.run_gdn_layer_prefill(x[:17], layer_w, initial_state=init_state.clone()))
-    assert_p2_tensor_close(a_p, g_p, mode="prefill", label="T2-F6-02 prefill")
+    try:
+        a_p = to_torch_tensor(runner.run_gdn_layer_prefill(x[:17], layer_w, initial_state=init_state.clone()))
+        assert_p2_tensor_close(a_p, g_p, mode="prefill", label="T2-F6-02 prefill")
 
-    for step in range(5):
-        g_d, g_st = gdn_decoder_layer_decode_step(
-            x[17 + step : 18 + step], layer_w, cfg, g_st, gdn_compute_dtype=torch.float64
-        )
-        a_d = to_torch_tensor(runner.run_gdn_layer_decode_step(x[17 + step : 18 + step], layer_w))
-        assert_p2_tensor_close(a_d, g_d, mode="decode", label=f"T2-F6-02 step={step}")
+        for step in range(5):
+            g_d, g_st = gdn_decoder_layer_decode_step(
+                x[17 + step : 18 + step], layer_w, cfg, g_st, gdn_compute_dtype=torch.float64
+            )
+            a_d = to_torch_tensor(runner.run_gdn_layer_decode_step(x[17 + step : 18 + step], layer_w))
+            assert_p2_tensor_close(a_d, g_d, mode="decode", label=f"T2-F6-02 step={step}")
+    finally:
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -825,8 +939,12 @@ def test_t2_f6_05_gdn_shared_executor_rejects_freed_state_handle(
     )
     p2_npu_backend.free_buffer(freed_conv)
 
-    with pytest.raises((InvalidBufferHandleError, BackendError, RuntimeError)):
-        executor.prefill_layer(0, x, gdn_w, conv_state=freed_conv, recurrent_state=valid_rec)
+    try:
+        with pytest.raises((InvalidBufferHandleError, BackendError, RuntimeError)):
+            executor.prefill_layer(0, x, gdn_w, conv_state=freed_conv, recurrent_state=valid_rec)
+    finally:
+        p2_npu_backend.free_buffer(valid_rec)
+        executor.close()
 
 
 # ===========================================================================
@@ -1380,15 +1498,9 @@ def test_t2_f11_02_cpu_max_seq_160_llla_128_plus_32_then_33_fails_and_poisons(
 @pytest.mark.npu
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
-def test_t2_f11_03_full_runner_non_aligned_prefill_npu(p2_npu_backend: DeviceBackend) -> None:
-    runner_cls = require_p2_symbol("ail.backends.pypto.qwen3_8_runner", "PyPTOQwen38Runner")
-    weights_dir = resolve_full_weights_dir(required=True)
-    assert weights_dir is not None
-
-    cfg = QWEN3_8_27B_FULL_CONFIG
-    runner = runner_cls(p2_npu_backend, cfg)
-    runner.prepare()
-    runner.load_weights(weights_dir)
+def test_t2_f11_03_full_runner_non_aligned_prefill_npu(full_64l_e2e_session: dict[str, Any]) -> None:
+    cfg: Qwen38FullConfig = full_64l_e2e_session["cfg"]
+    runner = full_64l_e2e_session["runner"]
 
     for t in (1, 17, 19, 130):
         runner.reset()
@@ -1406,31 +1518,27 @@ def test_t2_f11_03_full_runner_non_aligned_prefill_npu(p2_npu_backend: DeviceBac
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
 def test_t2_f11_04_full_runner_max_seq_160_overflow_poisons_until_reset(
-    p2_npu_backend: DeviceBackend,
+    full_64l_e2e_session: dict[str, Any],
 ) -> None:
-    runner_cls = require_p2_symbol("ail.backends.pypto.qwen3_8_runner", "PyPTOQwen38Runner")
-    weights_dir = resolve_full_weights_dir(required=True)
-    assert weights_dir is not None
-
-    cfg = QWEN3_8_27B_FULL_CONFIG
-    runner = runner_cls(p2_npu_backend, cfg, max_seq=160)
-    runner.prepare()
-    runner.load_weights(weights_dir)
-
-    logits = to_torch_tensor(runner.prefill([100 + (i % 200) for i in range(128)]))
-    tok = int(torch.argmax(logits[-1]).item())
-    for _ in range(32):
-        logits = to_torch_tensor(runner.decode_step(tok))
+    runner = full_64l_e2e_session["runner"]
+    state_160 = runner.alloc_state(max_seq=160)
+    try:
+        logits = to_torch_tensor(runner.prefill([100 + (i % 200) for i in range(128)], state=state_160))
         tok = int(torch.argmax(logits[-1]).item())
+        for _ in range(32):
+            logits = to_torch_tensor(runner.decode_step(tok, state=state_160))
+            tok = int(torch.argmax(logits[-1]).item())
 
-    with pytest.raises((ValueError, RuntimeError)):
-        runner.decode_step(tok)
-    with pytest.raises((ValueError, RuntimeError)):
-        runner.decode_step(tok)
+        with pytest.raises((ValueError, RuntimeError)):
+            runner.decode_step(tok, state=state_160)
+        with pytest.raises((ValueError, RuntimeError)):
+            runner.decode_step(tok, state=state_160)
 
-    runner.reset()
-    recovered = to_torch_tensor(runner.prefill([IM_START_TOKEN_ID, 42, IM_END_TOKEN_ID]))
-    assert torch.isfinite(recovered).all()
+        runner.reset(state=state_160)
+        recovered = to_torch_tensor(runner.prefill([IM_START_TOKEN_ID, 42, IM_END_TOKEN_ID], state=state_160))
+        assert torch.isfinite(recovered).all()
+    finally:
+        runner.free_state(state_160)
 
 
 @pytest.mark.e2e
@@ -1439,20 +1547,22 @@ def test_t2_f11_04_full_runner_max_seq_160_overflow_poisons_until_reset(
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
 def test_t2_f11_05_full_runner_rejects_invalid_token_ids_and_bad_weights_path(
-    p2_npu_backend: DeviceBackend, tmp_path: Path
+    full_64l_e2e_session: dict[str, Any], tmp_path: Path
 ) -> None:
     runner_cls = require_p2_symbol("ail.backends.pypto.qwen3_8_runner", "PyPTOQwen38Runner")
-    weights_dir = resolve_full_weights_dir(required=True)
-    assert weights_dir is not None
+    cfg: Qwen38FullConfig = full_64l_e2e_session["cfg"]
+    backend: DeviceBackend = full_64l_e2e_session["backend"]
+    runner = full_64l_e2e_session["runner"]
 
-    cfg = QWEN3_8_27B_FULL_CONFIG
-    runner = runner_cls(p2_npu_backend, cfg)
-    runner.prepare()
-    with pytest.raises((FileNotFoundError, ValueError, RuntimeError)):
-        runner.load_weights(tmp_path / "nonexistent_weights")
+    bad_runner = runner_cls(backend, cfg, verify_live_hbm=False)
+    try:
+        with pytest.raises((FileNotFoundError, ValueError, RuntimeError)):
+            bad_runner.load_weights(tmp_path / "nonexistent_weights")
+    finally:
+        bad_runner.close()
 
-    runner.load_weights(weights_dir)
     for bad_prompt in ([], [-1], [cfg.vocab_size]):
         runner.reset()
         with pytest.raises((ValueError, RuntimeError, UnsupportedShapeError)):
             runner.prefill(bad_prompt)
+    runner.reset()

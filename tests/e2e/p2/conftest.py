@@ -14,25 +14,41 @@ import numpy as np
 import pytest
 import torch
 
-from ail.contracts import BackendTarget, DeviceBackend, ExecutionResult
+from ail.backends.pypto.attn_runner import (
+    AttnWeightHandles,
+    alloc_attn_weight_handles,
+    free_attn_weight_handles,
+)
+from ail.backends.pypto.checkpoint import (
+    StreamingSafetensorsLoader,
+    release_host_memory,
+)
+from ail.backends.pypto.p2_contracts import P21_FULL_64L_DUAL_REF_CONTRACT
+from ail.contracts import BackendTarget, BufferHandle, BufferSpec, DeviceBackend, ExecutionResult
 from ail.models.qwen3_8_gdn.full_config import (
     FROZEN_P2_THRESHOLDS,
     P2NumericalThresholds,
     Qwen38FullConfig,
     make_test_full_config,
 )
-from ail.models.qwen3_8_gdn.full_golden import eval_logits_metrics, eval_tensor_metrics
+from ail.models.qwen3_8_gdn.full_golden import (
+    attn_decoder_layer_decode_step,
+    attn_decoder_layer_prefill,
+    eval_logits_metrics,
+    eval_tensor_metrics,
+    gdn_decoder_layer_decode_step,
+    gdn_decoder_layer_prefill,
+    qwen3_rms_norm,
+)
+from ail.models.qwen3_8_gdn.full_state import DEFAULT_P2_MAX_SEQ
 from ail.models.qwen3_8_gdn.full_weights import (
     AttnDecoderLayerWeights,
-    DecoderLayerNormWeights,
-    FullAttnLayerWeights,
     GdnDecoderLayerWeights,
-    MlpLayerWeights,
     Qwen38ModelWeights,
     expected_group_tensor_specs,
     make_synthetic_model_weights,
 )
-from ail.models.qwen3_8_gdn.weights import GdnLayerWeights
+from ail.models.qwen3_8_gdn.state import GdnRequestState
 from ail.models.qwen3_8_gdn.tokenizer import (
     ENDOFTEXT_TOKEN_ID,
     IM_END_TOKEN_ID,
@@ -45,6 +61,7 @@ from ail.models.qwen3_8_gdn.tokenizer import (
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 STRICT_E2E_ENV = "AIL_P2_E2E_STRICT"
+HOST_PEAK_RSS_LIMIT_BYTES = 12 * (1024 ** 3)
 
 _BYTE_TO_UNI = bytes_to_unicode()
 _BACKEND_PROGRAM_TRACKERS: dict[int, dict[str, Any]] = {}
@@ -134,6 +151,14 @@ def pytest_configure(config: pytest.Config) -> None:
         config.addinivalue_line("markers", spec)
 
 
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Run non-full-weight tests before `requires_full_weights` tests so at most one ChipWorker runs."""
+    regular = [item for item in items if item.get_closest_marker("requires_full_weights") is None]
+    full_w = [item for item in items if item.get_closest_marker("requires_full_weights") is not None]
+    if regular and full_w:
+        items[:] = regular + full_w
+
+
 def is_strict_e2e() -> bool:
     """Return True when strict M5 acceptance mode is enabled (`AIL_P2_E2E_STRICT=1`)."""
     return os.environ.get(STRICT_E2E_ENV, "").strip() == "1"
@@ -195,7 +220,7 @@ def resolve_p2_npu_backend(target: BackendTarget) -> DeviceBackend:
     if hasattr(mod, "create_backend"):
         backend = mod.create_backend(target)
     elif hasattr(mod, "PyPTOBackend"):
-        backend = mod.PyPTOBackend(target)
+        backend = mod.PyPTOBackend(target, save_kernels=False)
     else:
         pytest.fail("ail.backends.pypto must export PyPTOBackend or create_backend", pytrace=False)
 
@@ -301,12 +326,15 @@ def resolve_p2_weights_dir(*, required: bool = True) -> Path | None:
         "p2_0_manifest.json",
         "layer3_full.pt",
         "layer3_attn.pt",
+        "layer3.pt",
         "l0_l3_llla.pt",
         "layer0_norms.pt",
         "norms_layer0.pt",
         "model.safetensors.index.json",
     )
-    for wdir in _candidate_weight_dirs(("AIL_P2_WEIGHTS_DIR", "AIL_FULL_WEIGHTS_DIR", "AIL_WEIGHTS_DIR")):
+    for wdir in _candidate_weight_dirs(
+        ("AIL_P2_WEIGHTS_DIR", "AIL_FULL_WEIGHTS_DIR", "AIL_GDN_WEIGHTS_DIR", "AIL_WEIGHTS_DIR")
+    ):
         if not wdir.is_dir():
             continue
         if any((wdir / m).is_file() for m in gate1_markers) or any(wdir.glob("*.safetensors")):
@@ -320,13 +348,21 @@ def resolve_p2_weights_dir(*, required: bool = True) -> Path | None:
 
 def resolve_full_weights_dir(*, required: bool = True) -> Path | None:
     """Locate Gate-2 full 64-layer Qwen3.8-27B BF16 weights directory."""
-    for wdir in _candidate_weight_dirs(("AIL_FULL_WEIGHTS_DIR", "AIL_P2_WEIGHTS_DIR", "AIL_WEIGHTS_DIR")):
+    for wdir in _candidate_weight_dirs(
+        ("AIL_FULL_WEIGHTS_DIR", "AIL_P2_WEIGHTS_DIR", "AIL_GDN_WEIGHTS_DIR", "AIL_WEIGHTS_DIR")
+    ):
         if not wdir.is_dir():
             continue
         has_index = (wdir / "model.safetensors.index.json").is_file()
         has_shards = any(wdir.glob("*.safetensors"))
         has_manifest = (wdir / "full_model.manifest.json").is_file()
-        if (has_index and has_shards) or has_manifest:
+        has_pt_layout = (wdir / "p2_1_text_inventory_manifest.json").is_file() or (
+            (wdir / "embed_tokens.pt").is_file()
+            and (wdir / "final_norm.pt").is_file()
+            and (wdir / "lm_head.pt").is_file()
+            and (wdir / "layer63.pt").is_file()
+        )
+        if (has_index and has_shards) or has_manifest or has_pt_layout:
             return wdir
     _missing_asset(
         "P2.1 Gate-2 full 64-layer weights directory not present (awaiting human weight approval).",
@@ -338,7 +374,13 @@ def resolve_full_weights_dir(*, required: bool = True) -> Path | None:
 def resolve_tokenizer_files(*, required: bool = True) -> tuple[Path, Path | None] | None:
     """Locate `tokenizer.json` and optional `tokenizer_config.json`."""
     for wdir in _candidate_weight_dirs(
-        ("AIL_TOKENIZER_DIR", "AIL_FULL_WEIGHTS_DIR", "AIL_P2_WEIGHTS_DIR", "AIL_WEIGHTS_DIR")
+        (
+            "AIL_TOKENIZER_DIR",
+            "AIL_FULL_WEIGHTS_DIR",
+            "AIL_P2_WEIGHTS_DIR",
+            "AIL_GDN_WEIGHTS_DIR",
+            "AIL_WEIGHTS_DIR",
+        )
     ):
         tj = wdir / "tokenizer.json"
         if tj.is_file():
@@ -361,127 +403,301 @@ def resolve_survey_2_dir() -> Path | None:
     return None
 
 
-def load_cpu_model_weights_from_dir(
-    full_weights_dir: Path | str,
+def read_proc_mem_status_bytes() -> tuple[int, int]:
+    """Return `(vm_rss_bytes, vm_hwm_bytes)` parsed from `/proc/self/status`."""
+    vm_rss_kb = 0
+    vm_hwm_kb = 0
+    status_path = Path("/proc/self/status")
+    if status_path.is_file():
+        for line in status_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    vm_rss_kb = int(parts[1])
+            elif line.startswith("VmHWM:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    vm_hwm_kb = int(parts[1])
+    return vm_rss_kb * 1024, vm_hwm_kb * 1024
+
+
+def chunked_fp32_lm_head(
+    normed_x: torch.Tensor,
+    lm_head_bf16: torch.Tensor,
+    *,
+    chunk_rows: int = 16384,
+) -> torch.Tensor:
+    """Compute FP32-accumulated BF16 logits without casting full `lm_head` to FP32."""
+    xf = normed_x.float()
+    total_rows = int(lm_head_bf16.shape[0])
+    parts: list[torch.Tensor] = []
+    for start in range(0, total_rows, chunk_rows):
+        end = min(start + chunk_rows, total_rows)
+        parts.append(torch.nn.functional.linear(xf, lm_head_bf16[start:end].float()))
+    return torch.cat(parts, dim=-1).to(torch.bfloat16)
+
+
+def chunked_bf16_lm_head(
+    normed_x: torch.Tensor,
+    lm_head_bf16: torch.Tensor,
+    *,
+    chunk_rows: int = 16384,
+) -> torch.Tensor:
+    """Compute BF16-accumulated logits without casting full `lm_head` to FP32."""
+    xb = normed_x.bfloat16()
+    total_rows = int(lm_head_bf16.shape[0])
+    parts: list[torch.Tensor] = []
+    for start in range(0, total_rows, chunk_rows):
+        end = min(start + chunk_rows, total_rows)
+        parts.append(torch.nn.functional.linear(xb, lm_head_bf16[start:end]))
+    return torch.cat(parts, dim=-1).to(torch.bfloat16)
+
+
+def stream_cpu_golden_requests(
+    weights_dir: Path | str,
     cfg: Qwen38FullConfig,
-) -> Qwen38ModelWeights:
-    """Load and validate full `Qwen38ModelWeights` from safetensors shards on CPU."""
-    try:
-        from safetensors.torch import load_file
-    except ImportError as exc:
-        pytest.fail(f"safetensors.torch is required to load CPU golden weights: {exc}", pytrace=False)
-
-    weights_path = Path(full_weights_dir)
-    index_path = weights_path / "model.safetensors.index.json"
-    if not index_path.is_file():
-        pytest.fail(f"Missing model.safetensors.index.json in {weights_path}", pytrace=False)
-
-    try:
-        index_data = json.loads(index_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        pytest.fail(f"Failed parsing {index_path}: {exc}", pytrace=False)
-
-    weight_map = index_data.get("weight_map")
-    if not isinstance(weight_map, Mapping) or not weight_map:
-        pytest.fail(f"Invalid or empty weight_map in {index_path}", pytrace=False)
-
-    expected_specs = expected_group_tensor_specs(cfg, "text_only")
-    shard_to_specs: dict[str, list[Any]] = {}
-    for spec in expected_specs:
-        shard_name = weight_map.get(spec.name)
-        if not isinstance(shard_name, str) or not shard_name:
-            pytest.fail(
-                f"Tensor {spec.name!r} missing from weight_map in {index_path}",
-                pytrace=False,
-            )
-        shard_path = weights_path / shard_name
-        if not shard_path.is_file():
-            pytest.fail(
-                f"Missing safetensors shard {shard_path} for tensor {spec.name!r}",
-                pytrace=False,
-            )
-        shard_to_specs.setdefault(shard_name, []).append(spec)
-
-    loaded: dict[str, torch.Tensor] = {}
-    for shard_name, specs_in_shard in shard_to_specs.items():
-        shard_path = weights_path / shard_name
-        try:
-            shard_tensors = load_file(str(shard_path), device="cpu")
-        except Exception as exc:
-            pytest.fail(f"Failed loading safetensors shard {shard_path}: {exc}", pytrace=False)
-        for spec in specs_in_shard:
-            if spec.name not in shard_tensors:
-                pytest.fail(
-                    f"Tensor {spec.name!r} missing inside shard {shard_path}",
-                    pytrace=False,
-                )
-            tensor = shard_tensors[spec.name]
-            if (
-                not isinstance(tensor, torch.Tensor)
-                or tuple(tensor.shape) != spec.shape
-                or tensor.dtype != spec.dtype
-            ):
-                pytest.fail(
-                    f"Invalid tensor {spec.name!r} in {shard_path}: "
-                    f"got shape={getattr(tensor, 'shape', None)} dtype={getattr(tensor, 'dtype', None)}, "
-                    f"expected shape={spec.shape} dtype={spec.dtype}",
-                    pytrace=False,
-                )
-            loaded[spec.name] = tensor.clone()
-        del shard_tensors
-
-    embed_tokens = loaded["model.language_model.embed_tokens.weight"]
-    final_norm = loaded["model.language_model.norm.weight"]
-    lm_head = embed_tokens if cfg.tie_word_embeddings else loaded["lm_head.weight"]
-
-    layers: list[GdnDecoderLayerWeights | AttnDecoderLayerWeights] = []
-    for idx, ltype in enumerate(cfg.layer_types):
-        prefix = f"model.language_model.layers.{idx}."
-        norms = DecoderLayerNormWeights(
-            input_layernorm=loaded[prefix + "input_layernorm.weight"],
-            post_attention_layernorm=loaded[prefix + "post_attention_layernorm.weight"],
-        )
-        mlp = MlpLayerWeights(
-            gate_proj=loaded[prefix + "mlp.gate_proj.weight"],
-            up_proj=loaded[prefix + "mlp.up_proj.weight"],
-            down_proj=loaded[prefix + "mlp.down_proj.weight"],
-        )
-        if ltype == "linear_attention":
-            gp = prefix + "linear_attn."
-            gdn_w = GdnLayerWeights(
-                in_proj_qkv=loaded[gp + "in_proj_qkv.weight"],
-                in_proj_z=loaded[gp + "in_proj_z.weight"],
-                in_proj_a=loaded[gp + "in_proj_a.weight"],
-                in_proj_b=loaded[gp + "in_proj_b.weight"],
-                conv1d_weight=loaded[gp + "conv1d.weight"],
-                a_log=loaded[gp + "A_log"],
-                dt_bias=loaded[gp + "dt_bias"],
-                norm_weight=loaded[gp + "norm.weight"],
-                out_proj=loaded[gp + "out_proj.weight"],
-            )
-            layers.append(GdnDecoderLayerWeights(norms=norms, linear_attn=gdn_w, mlp=mlp))
-        else:
-            ap = prefix + "self_attn."
-            attn_w = FullAttnLayerWeights(
-                q_proj=loaded[ap + "q_proj.weight"],
-                k_proj=loaded[ap + "k_proj.weight"],
-                v_proj=loaded[ap + "v_proj.weight"],
-                o_proj=loaded[ap + "o_proj.weight"],
-                q_norm=loaded[ap + "q_norm.weight"],
-                k_norm=loaded[ap + "k_norm.weight"],
-            )
-            layers.append(AttnDecoderLayerWeights(norms=norms, self_attn=attn_w, mlp=mlp))
-
-    return Qwen38ModelWeights(
-        embed_tokens=embed_tokens,
-        layers=tuple(layers),
-        norm=final_norm,
-        lm_head=lm_head,
+    requests: Mapping[str, Mapping[str, Any]],
+    *,
+    verify_sha256: bool = False,
+    include_bf16: bool = True,
+    max_host_bytes: int = HOST_PEAK_RSS_LIMIT_BYTES,
+) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+    """Run strictly layer-by-layer streaming CPU golden (FP32 + optional BF16) under 12 GiB Host RAM."""
+    loader = StreamingSafetensorsLoader(
+        weights_dir,
+        cfg,
+        verify_cached_sha256=verify_sha256,
     )
+    peak_rss = 0
+    peak_hwm = 0
+
+    def _sample_mem(stage: str) -> None:
+        nonlocal peak_rss, peak_hwm
+        rss, hwm = read_proc_mem_status_bytes()
+        peak_rss = max(peak_rss, rss)
+        peak_hwm = max(peak_hwm, hwm)
+        if max(rss, hwm) > max_host_bytes:
+            raise AssertionError(
+                f"Host memory exceeded limit at {stage}: "
+                f"VmRSS={rss / (1024**3):.2f} GiB, VmHWM={hwm / (1024**3):.2f} GiB "
+                f"> limit={max_host_bytes / (1024**3):.2f} GiB"
+            )
+
+    embed_w = loader.load_tensor("model.language_model.embed_tokens.weight")
+    pre_h: dict[str, torch.Tensor] = {}
+    dec_h: dict[str, list[torch.Tensor]] = {}
+    pre_h_bf16: dict[str, torch.Tensor] = {}
+    dec_h_bf16: dict[str, list[torch.Tensor]] = {}
+    for tag, spec in requests.items():
+        pre_ids = torch.tensor(list(spec["prefill_ids"]), dtype=torch.long)
+        emb_pre = torch.nn.functional.embedding(pre_ids, embed_w).clone()
+        pre_h[tag] = emb_pre
+        dec_list: list[torch.Tensor] = []
+        dec_list_bf16: list[torch.Tensor] = []
+        for tid in spec.get("decode_ids", ()):
+            tid_t = torch.tensor([int(tid)], dtype=torch.long)
+            emb_tok = torch.nn.functional.embedding(tid_t, embed_w).clone()
+            dec_list.append(emb_tok)
+            if include_bf16:
+                dec_list_bf16.append(emb_tok.clone())
+        dec_h[tag] = dec_list
+        if include_bf16:
+            pre_h_bf16[tag] = emb_pre.clone()
+            dec_h_bf16[tag] = dec_list_bf16
+    del embed_w
+    release_host_memory()
+    _sample_mem("after_embed_tokens")
+
+    for layer_idx in range(cfg.num_hidden_layers):
+        ltype = cfg.layer_types[layer_idx]
+        lw = loader.load_decoder_layer_weights(layer_idx)
+        for tag, spec in requests.items():
+            pre_len = len(spec["prefill_ids"])
+            dec_list = dec_h[tag]
+            max_seq = int(spec.get("max_seq", max(DEFAULT_P2_MAX_SEQ, pre_len + len(dec_list))))
+            if ltype == "linear_attention":
+                assert isinstance(lw, GdnDecoderLayerWeights)
+                st_gdn = GdnRequestState.zeros(cfg.gdn_config)
+                h_pre, st_gdn = gdn_decoder_layer_prefill(
+                    pre_h[tag],
+                    lw,
+                    cfg,
+                    st_gdn,
+                    gdn_compute_dtype=torch.float32,
+                    mlp_compute_dtype=torch.float32,
+                )
+                pre_h[tag] = h_pre
+                for s_idx, h_step in enumerate(dec_list):
+                    h_next, st_gdn = gdn_decoder_layer_decode_step(
+                        h_step,
+                        lw,
+                        cfg,
+                        st_gdn,
+                        gdn_compute_dtype=torch.float32,
+                        mlp_compute_dtype=torch.float32,
+                    )
+                    dec_list[s_idx] = h_next
+                del st_gdn
+
+                if include_bf16:
+                    st_gdn_16 = GdnRequestState.zeros(cfg.gdn_config)
+                    h_pre_16, st_gdn_16 = gdn_decoder_layer_prefill(
+                        pre_h_bf16[tag],
+                        lw,
+                        cfg,
+                        st_gdn_16,
+                        gdn_compute_dtype=torch.float32,
+                        mlp_compute_dtype=torch.bfloat16,
+                        gdn_linear_compute_dtype=torch.bfloat16,
+                    )
+                    pre_h_bf16[tag] = h_pre_16
+                    dec_list_16 = dec_h_bf16[tag]
+                    for s_idx, h_step_16 in enumerate(dec_list_16):
+                        h_next_16, st_gdn_16 = gdn_decoder_layer_decode_step(
+                            h_step_16,
+                            lw,
+                            cfg,
+                            st_gdn_16,
+                            gdn_compute_dtype=torch.float32,
+                            mlp_compute_dtype=torch.bfloat16,
+                            gdn_linear_compute_dtype=torch.bfloat16,
+                        )
+                        dec_list_16[s_idx] = h_next_16
+                    del st_gdn_16
+            else:
+                assert isinstance(lw, AttnDecoderLayerWeights)
+                kc = torch.zeros(
+                    (max_seq, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16
+                )
+                vc = torch.zeros_like(kc)
+                h_pre, kc, vc = attn_decoder_layer_prefill(
+                    pre_h[tag],
+                    lw,
+                    cfg,
+                    kc,
+                    vc,
+                    seq_pos=0,
+                    compute_dtype=torch.float32,
+                )
+                pre_h[tag] = h_pre
+                for s_idx, h_step in enumerate(dec_list):
+                    h_next, kc, vc = attn_decoder_layer_decode_step(
+                        h_step,
+                        lw,
+                        cfg,
+                        kc,
+                        vc,
+                        seq_pos=pre_len + s_idx,
+                        compute_dtype=torch.float32,
+                    )
+                    dec_list[s_idx] = h_next
+                del kc, vc
+
+                if include_bf16:
+                    kc16 = torch.zeros(
+                        (max_seq, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16
+                    )
+                    vc16 = torch.zeros_like(kc16)
+                    h_pre_16, kc16, vc16 = attn_decoder_layer_prefill(
+                        pre_h_bf16[tag],
+                        lw,
+                        cfg,
+                        kc16,
+                        vc16,
+                        seq_pos=0,
+                        compute_dtype=torch.bfloat16,
+                    )
+                    pre_h_bf16[tag] = h_pre_16
+                    dec_list_16 = dec_h_bf16[tag]
+                    for s_idx, h_step_16 in enumerate(dec_list_16):
+                        h_next_16, kc16, vc16 = attn_decoder_layer_decode_step(
+                            h_step_16,
+                            lw,
+                            cfg,
+                            kc16,
+                            vc16,
+                            seq_pos=pre_len + s_idx,
+                            compute_dtype=torch.bfloat16,
+                        )
+                        dec_list_16[s_idx] = h_next_16
+                    del kc16, vc16
+        del lw
+        release_host_memory()
+        if layer_idx in (0, 15, 31, 47, cfg.num_hidden_layers - 1):
+            _sample_mem(f"after_layer_{layer_idx}")
+
+    norm_w = loader.load_tensor("model.language_model.norm.weight")
+    normed_pre: dict[str, torch.Tensor] = {}
+    normed_dec: dict[str, list[torch.Tensor]] = {}
+    normed_pre_bf16: dict[str, torch.Tensor] = {}
+    normed_dec_bf16: dict[str, list[torch.Tensor]] = {}
+    for tag in requests:
+        normed_pre[tag] = qwen3_rms_norm(
+            pre_h[tag][-1:],
+            norm_w,
+            cfg.rms_norm_eps,
+            zero_centered=cfg.zero_centered_rmsnorm,
+        )
+        normed_dec[tag] = [
+            qwen3_rms_norm(
+                h_step,
+                norm_w,
+                cfg.rms_norm_eps,
+                zero_centered=cfg.zero_centered_rmsnorm,
+            )
+            for h_step in dec_h[tag]
+        ]
+        if include_bf16:
+            normed_pre_bf16[tag] = qwen3_rms_norm(
+                pre_h_bf16[tag][-1:],
+                norm_w,
+                cfg.rms_norm_eps,
+                zero_centered=cfg.zero_centered_rmsnorm,
+            )
+            normed_dec_bf16[tag] = [
+                qwen3_rms_norm(
+                    h_step_16,
+                    norm_w,
+                    cfg.rms_norm_eps,
+                    zero_centered=cfg.zero_centered_rmsnorm,
+                )
+                for h_step_16 in dec_h_bf16[tag]
+            ]
+    del norm_w, pre_h, dec_h, pre_h_bf16, dec_h_bf16
+    release_host_memory()
+    _sample_mem("after_final_norm")
+
+    lm_head_w = loader.load_tensor("lm_head.weight")
+    results: dict[str, dict[str, Any]] = {}
+    for tag in requests:
+        pre_logits = chunked_fp32_lm_head(normed_pre[tag], lm_head_w)
+        dec_logits = [chunked_fp32_lm_head(hn, lm_head_w) for hn in normed_dec[tag]]
+        entry: dict[str, Any] = {
+            "prefill_logits": pre_logits,
+            "decode_logits": dec_logits,
+        }
+        if include_bf16:
+            entry["prefill_logits_bf16"] = chunked_bf16_lm_head(normed_pre_bf16[tag], lm_head_w)
+            entry["decode_logits_bf16"] = [
+                chunked_bf16_lm_head(hn, lm_head_w) for hn in normed_dec_bf16[tag]
+            ]
+        results[tag] = entry
+    del lm_head_w, normed_pre, normed_dec, normed_pre_bf16, normed_dec_bf16
+    release_host_memory()
+    _sample_mem("after_lm_head")
+
+    mem_stats = {
+        "peak_vm_rss_bytes": peak_rss,
+        "peak_vm_hwm_bytes": peak_hwm,
+        "limit_bytes": max_host_bytes,
+    }
+    return results, mem_stats
 
 
 def to_torch_tensor(value: Any) -> torch.Tensor:
-    """Convert HostArray / ExecutionResult into CPU torch.Tensor."""
+    """Convert `(Tensor, ExecutionResult)` tuple / HostArray / ExecutionResult into CPU torch.Tensor."""
+    if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], ExecutionResult):
+        return to_torch_tensor(value[0])
     if isinstance(value, ExecutionResult):
         for key in ("out", "output", "logits", "hidden", "y", "result"):
             if key in value.outputs:
@@ -501,6 +717,7 @@ def assert_p2_tensor_close(
     *,
     mode: str = "prefill",
     core: bool = False,
+    max_mismatch_ratio: float | None = None,
     label: str = "",
 ) -> dict[str, Any]:
     """Assert tensor closeness using frozen `FROZEN_P2_THRESHOLDS`."""
@@ -518,6 +735,7 @@ def assert_p2_tensor_close(
     else:
         raise ValueError(f"Unknown mode {mode!r}")
 
+    eff_mismatch = t.max_mismatch_ratio if max_mismatch_ratio is None else float(max_mismatch_ratio)
     metrics = eval_tensor_metrics(
         act_t,
         golden,
@@ -525,6 +743,7 @@ def assert_p2_tensor_close(
         atol=t.atol,
         max_rel_l2=max_rel_l2,
         min_cos_sim=min_cos,
+        max_mismatch_ratio=eff_mismatch,
     )
     assert metrics["passed"] is True, f"{label} failed FROZEN_P2_THRESHOLDS ({mode}): {metrics}"
     return metrics
@@ -542,6 +761,45 @@ def assert_p2_logits_close(
     metrics = eval_logits_metrics(act_t, golden_logits, thresholds=thresholds)
     assert metrics["passed"] is True, f"{label} failed frozen logits metrics: {metrics}"
     return metrics
+
+
+def assert_p2_64l_dual_logits_close(
+    actual_logits: Any,
+    golden_bf16: torch.Tensor,
+    golden_fp32: torch.Tensor,
+    *,
+    is_decode: bool = False,
+    label: str = "",
+) -> dict[str, Any]:
+    """Assert 64-layer real-BF16 logits under Project-Lead-approved `P21FullModelDualReferenceContract`."""
+    act_t = to_torch_tensor(actual_logits)
+    npu_last = act_t[-1:] if act_t.ndim == 2 and act_t.shape[0] > 1 else act_t.reshape(1, -1)
+    m_bf16 = eval_logits_metrics(npu_last, golden_bf16)
+    m_fp32 = eval_logits_metrics(npu_last, golden_fp32)
+    dual = P21_FULL_64L_DUAL_REF_CONTRACT.evaluate_dual_logits(m_bf16, m_fp32, is_decode=is_decode)
+    assert dual["passed"] is True, f"{label} failed P2.1 dual-reference contract: {dual}"
+    return dual
+
+
+def alloc_kv_cache_pair(
+    backend: DeviceBackend,
+    cfg: Qwen38FullConfig,
+    max_seq: int,
+    *,
+    k_init: torch.Tensor | None = None,
+    v_init: torch.Tensor | None = None,
+) -> tuple[BufferHandle, BufferHandle]:
+    """Allocate a device `[max_seq, num_kv_heads, head_dim]` BF16 `(k_cache, v_cache)` pair."""
+    kv_shape = (max_seq, cfg.num_key_value_heads, cfg.head_dim)
+    k_buf = backend.alloc_buffer(
+        BufferSpec(kv_shape, "bf16", "state", zero_init=(k_init is None)),
+        init_data=None if k_init is None else k_init.contiguous(),
+    )
+    v_buf = backend.alloc_buffer(
+        BufferSpec(kv_shape, "bf16", "state", zero_init=(v_init is None)),
+        init_data=None if v_init is None else v_init.contiguous(),
+    )
+    return k_buf, v_buf
 
 
 def build_synthetic_tokenizer() -> Qwen38Tokenizer:
@@ -670,3 +928,55 @@ def tiny_model_weights(tiny_full_cfg: Qwen38FullConfig) -> Qwen38ModelWeights:
 def synthetic_tokenizer() -> Qwen38Tokenizer:
     """Deterministic byte-level Qwen38Tokenizer fixture."""
     return build_synthetic_tokenizer()
+
+
+@pytest.fixture(scope="session")
+def full_64l_e2e_session() -> Iterator[dict[str, Any]]:
+    """Session-scoped resident 64-layer Qwen3.8-27B NPU runner (single 50 GiB load, <12 GiB Host RAM)."""
+    from ail.models.qwen3_8_gdn.full_config import QWEN3_8_27B_FULL_CONFIG
+
+    runner_cls = require_p2_symbol("ail.backends.pypto.qwen3_8_runner", "PyPTOQwen38Runner")
+    weights_dir = resolve_full_weights_dir(required=True)
+    tok_files = resolve_tokenizer_files(required=True)
+    assert weights_dir is not None and tok_files is not None
+
+    resolved_device = int(os.environ.get("AIL_LOGICAL_DEVICE_ID", "0"))
+    target = BackendTarget(
+        backend_type="ascend950",
+        execution_mode="onboard",
+        runtime_kind="tensormap_and_ringbuffer",
+        device_id=resolved_device,
+    )
+    backend = resolve_p2_npu_backend(target)
+    cfg = QWEN3_8_27B_FULL_CONFIG
+    runner = runner_cls(backend, cfg, max_seq=DEFAULT_P2_MAX_SEQ)
+    tokenizer = Qwen38Tokenizer.from_files(*tok_files)
+    try:
+        runner.prepare()
+        runner.load_weights(weights_dir)
+        release_host_memory()
+        rss_b, hwm_b = read_proc_mem_status_bytes()
+        assert max(rss_b, hwm_b) < HOST_PEAK_RSS_LIMIT_BYTES, (
+            f"Host memory after 64L NPU weight load exceeded 12 GiB: "
+            f"VmRSS={rss_b / (1024**3):.2f} GiB, VmHWM={hwm_b / (1024**3):.2f} GiB"
+        )
+        yield {
+            "cfg": cfg,
+            "weights_dir": weights_dir,
+            "backend": backend,
+            "runner": runner,
+            "tokenizer": tokenizer,
+            "host_rss_after_load_bytes": rss_b,
+            "host_hwm_after_load_bytes": hwm_b,
+        }
+    finally:
+        _BACKEND_PROGRAM_TRACKERS.pop(id(backend), None)
+        try:
+            runner.close()
+        except Exception:
+            pass
+        try:
+            backend.close()
+        except Exception:
+            pass
+        release_host_memory()

@@ -12,7 +12,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from ail.backends.pypto.attn_runner import (
+    alloc_attn_weight_handles,
+    free_attn_weight_handles,
+)
 from ail.backends.pypto.backend import PyPTOBackend
+from ail.backends.pypto.checkpoint import release_host_memory
 from ail.backends.pypto.gdn_decode import PyPTOGdnDecode
 from ail.backends.pypto.p2_contracts import (
     ASCEND950_PR_HBM_BYTES,
@@ -86,11 +91,13 @@ from ail.models.qwen3_8_gdn.weights import (
 )
 
 from .conftest import (
+    alloc_kv_cache_pair,
+    assert_p2_64l_dual_logits_close,
     assert_p2_logits_close,
     assert_p2_tensor_close,
     backend_registered_callable_count,
     build_in_memory_safetensors_shard,
-    load_cpu_model_weights_from_dir,
+    chunked_fp32_lm_head,
     make_mock_hf_http_get,
     require_p2_symbol,
     resolve_cached_layer0_gdn_path,
@@ -98,6 +105,7 @@ from .conftest import (
     resolve_p2_weights_dir,
     resolve_survey_2_dir,
     resolve_tokenizer_files,
+    stream_cpu_golden_requests,
     to_torch_tensor,
 )
 
@@ -305,11 +313,14 @@ def test_t1_f2_03_zero_centered_rmsnorm_npu_prefill_and_decode(p2_npu_backend: D
     runner = runner_cls(p2_npu_backend, cfg)
     w = _seed_bf16((cfg.hidden_size,), seed=206, scale=0.05)
 
-    for seq_len, mode in ((32, "prefill"), (1, "decode")):
-        x = _seed_bf16((seq_len, cfg.hidden_size), seed=207 + seq_len, scale=0.4)
-        golden = qwen3_rms_norm(x, w, cfg.rms_norm_eps, zero_centered=True)
-        actual = runner.rmsnorm_zero_centered(x, w)
-        assert_p2_tensor_close(actual, golden, mode=mode, core=True, label=f"T1-F2-03 T={seq_len}")
+    try:
+        for seq_len, mode in ((32, "prefill"), (1, "decode")):
+            x = _seed_bf16((seq_len, cfg.hidden_size), seed=207 + seq_len, scale=0.4)
+            golden = qwen3_rms_norm(x, w, cfg.rms_norm_eps, zero_centered=True)
+            actual = runner.rmsnorm_zero_centered(x, w)
+            assert_p2_tensor_close(actual, golden, mode=mode, core=True, label=f"T1-F2-03 T={seq_len}")
+    finally:
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -325,9 +336,19 @@ def test_t1_f2_04_per_head_zero_centered_qk_norm_in_full_attn_npu(p2_npu_backend
     vc = torch.zeros_like(kc)
     golden_out, _, _ = full_attn_prefill(x, weights, cfg, kc, vc, seq_pos=0, compute_dtype=torch.float32)
 
-    runner = attn_runner_cls(p2_npu_backend, cfg)
-    actual_out = to_torch_tensor(runner.prefill(x, weights, kc.clone(), vc.clone(), seq_pos=0))
-    assert_p2_tensor_close(actual_out, golden_out, mode="prefill", core=True, label="T1-F2-04")
+    runner = attn_runner_cls(p2_npu_backend, cfg, max_seq=160)
+    w_h = alloc_attn_weight_handles(p2_npu_backend, weights, cfg)
+    k_buf, v_buf = alloc_kv_cache_pair(p2_npu_backend, cfg, 160)
+    try:
+        actual_out = to_torch_tensor(
+            runner.forward_prefill(x, weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=0)
+        )
+        assert_p2_tensor_close(actual_out, golden_out, mode="prefill", core=True, label="T1-F2-04")
+    finally:
+        p2_npu_backend.free_buffer(k_buf)
+        p2_npu_backend.free_buffer(v_buf)
+        free_attn_weight_handles(p2_npu_backend, w_h)
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -352,8 +373,11 @@ def test_t1_f2_05_decoder_layer_zero_and_one_centered_norm_composition_npu(
         x, layer_w, cfg, GdnRequestState.zeros(cfg.gdn_config), gdn_compute_dtype=torch.float64
     )
     runner = dec_runner_cls(p2_npu_backend, cfg)
-    actual_out = to_torch_tensor(runner.run_gdn_layer_prefill(x, layer_w))
-    assert_p2_tensor_close(actual_out, golden_out, mode="prefill", label="T1-F2-05")
+    try:
+        actual_out = to_torch_tensor(runner.run_gdn_layer_prefill(x, layer_w))
+        assert_p2_tensor_close(actual_out, golden_out, mode="prefill", label="T1-F2-05")
+    finally:
+        runner.close()
 
 
 # ===========================================================================
@@ -420,9 +444,19 @@ def test_t1_f3_04_full_attn_prefill_rope_npu_pos_zero(p2_npu_backend: DeviceBack
     vc = torch.zeros_like(kc)
     golden_out, _, _ = full_attn_prefill(x, weights, cfg, kc, vc, seq_pos=0, compute_dtype=torch.float32)
 
-    runner = attn_runner_cls(p2_npu_backend, cfg)
-    actual_out = to_torch_tensor(runner.prefill(x, weights, kc.clone(), vc.clone(), seq_pos=0))
-    assert_p2_tensor_close(actual_out, golden_out, mode="prefill", core=True, label="T1-F3-04")
+    runner = attn_runner_cls(p2_npu_backend, cfg, max_seq=160)
+    w_h = alloc_attn_weight_handles(p2_npu_backend, weights, cfg)
+    k_buf, v_buf = alloc_kv_cache_pair(p2_npu_backend, cfg, 160)
+    try:
+        actual_out = to_torch_tensor(
+            runner.forward_prefill(x, weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=0)
+        )
+        assert_p2_tensor_close(actual_out, golden_out, mode="prefill", core=True, label="T1-F3-04")
+    finally:
+        p2_npu_backend.free_buffer(k_buf)
+        p2_npu_backend.free_buffer(v_buf)
+        free_attn_weight_handles(p2_npu_backend, w_h)
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -439,17 +473,19 @@ def test_t1_f3_05_full_attn_decode_rope_uses_absolute_seq_pos_npu(p2_npu_backend
     vc_g = torch.zeros_like(kc_g)
     _, kc_g, vc_g = full_attn_prefill(x[:16], weights, cfg, kc_g, vc_g, seq_pos=0, compute_dtype=torch.float32)
 
-    runner = attn_runner_cls(p2_npu_backend, cfg)
-    kc_d = torch.zeros_like(kc_g)
-    vc_d = torch.zeros_like(vc_g)
-    runner.prefill(x[:16], weights, kc_d, vc_d, seq_pos=0)
-    for step in range(4):
-        pos = 16 + step
-        g_step, kc_g, vc_g = full_attn_decode_step(
-            x[pos : pos + 1], weights, cfg, kc_g, vc_g, seq_pos=pos, compute_dtype=torch.float32
-        )
-        a_step = to_torch_tensor(runner.decode_step(x[pos : pos + 1], weights, kc_d, vc_d, seq_pos=pos))
-        assert_p2_tensor_close(a_step, g_step, mode="decode", label=f"T1-F3-05 step={step}")
+    runner = attn_runner_cls(p2_npu_backend, cfg, weights=weights, max_seq=160)
+    sid = runner.alloc_slot(max_seq=160)
+    try:
+        runner.prefill(sid, x[:16])
+        for step in range(4):
+            pos = 16 + step
+            g_step, kc_g, vc_g = full_attn_decode_step(
+                x[pos : pos + 1], weights, cfg, kc_g, vc_g, seq_pos=pos, compute_dtype=torch.float32
+            )
+            a_step = to_torch_tensor(runner.decode_step(sid, x[pos : pos + 1]))
+            assert_p2_tensor_close(a_step, g_step, mode="decode", label=f"T1-F3-05 step={step}")
+    finally:
+        runner.close()
 
 
 # ===========================================================================
@@ -609,19 +645,28 @@ def test_t1_f4_03_full_attn_npu_prefill_27b_dims(p2_npu_backend: DeviceBackend) 
     attn_runner_cls = require_p2_symbol("ail.backends.pypto.attn_runner", "PyPTOAttnRunner")
     cfg = QWEN3_8_27B_FULL_CONFIG
     weights = make_synthetic_full_attn_weights(cfg, seed=405)
-    runner = attn_runner_cls(p2_npu_backend, cfg)
-
-    for t in (32, 128):
-        x = _seed_bf16((t, cfg.hidden_size), seed=406 + t, scale=0.25)
-        kc_g = torch.zeros((256, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
-        vc_g = torch.zeros_like(kc_g)
-        golden_out, _, _ = full_attn_prefill(
-            x, weights, cfg, kc_g, vc_g, seq_pos=0, compute_dtype=torch.float32
-        )
-        kc_a = torch.zeros_like(kc_g)
-        vc_a = torch.zeros_like(vc_g)
-        actual_out = to_torch_tensor(runner.prefill(x, weights, kc_a, vc_a, seq_pos=0))
-        assert_p2_tensor_close(actual_out, golden_out, mode="prefill", core=True, label=f"T1-F4-03 T={t}")
+    runner = attn_runner_cls(p2_npu_backend, cfg, max_seq=256)
+    w_h = alloc_attn_weight_handles(p2_npu_backend, weights, cfg)
+    k_buf, v_buf = alloc_kv_cache_pair(p2_npu_backend, cfg, 256)
+    try:
+        for t in (32, 128):
+            p2_npu_backend.reset_buffer(k_buf, 0.0)
+            p2_npu_backend.reset_buffer(v_buf, 0.0)
+            x = _seed_bf16((t, cfg.hidden_size), seed=406 + t, scale=0.25)
+            kc_g = torch.zeros((256, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
+            vc_g = torch.zeros_like(kc_g)
+            golden_out, _, _ = full_attn_prefill(
+                x, weights, cfg, kc_g, vc_g, seq_pos=0, compute_dtype=torch.float32
+            )
+            actual_out = to_torch_tensor(
+                runner.forward_prefill(x, weights=w_h, k_cache=k_buf, v_cache=v_buf, seq_pos=0)
+            )
+            assert_p2_tensor_close(actual_out, golden_out, mode="prefill", core=True, label=f"T1-F4-03 T={t}")
+    finally:
+        p2_npu_backend.free_buffer(k_buf)
+        p2_npu_backend.free_buffer(v_buf)
+        free_attn_weight_handles(p2_npu_backend, w_h)
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -638,17 +683,19 @@ def test_t1_f4_04_full_attn_npu_t1_decode_accumulated_kv(p2_npu_backend: DeviceB
     vc_g = torch.zeros_like(kc_g)
     _, kc_g, vc_g = full_attn_prefill(x[:32], weights, cfg, kc_g, vc_g, seq_pos=0, compute_dtype=torch.float32)
 
-    runner = attn_runner_cls(p2_npu_backend, cfg)
-    kc_a = torch.zeros_like(kc_g)
-    vc_a = torch.zeros_like(vc_g)
-    runner.prefill(x[:32], weights, kc_a, vc_a, seq_pos=0)
-    for step in range(8):
-        pos = 32 + step
-        g_step, kc_g, vc_g = full_attn_decode_step(
-            x[pos : pos + 1], weights, cfg, kc_g, vc_g, seq_pos=pos, compute_dtype=torch.float32
-        )
-        a_step = to_torch_tensor(runner.decode_step(x[pos : pos + 1], weights, kc_a, vc_a, seq_pos=pos))
-        assert_p2_tensor_close(a_step, g_step, mode="decode", label=f"T1-F4-04 step={step}")
+    runner = attn_runner_cls(p2_npu_backend, cfg, weights=weights, max_seq=160)
+    sid = runner.alloc_slot(max_seq=160)
+    try:
+        runner.prefill(sid, x[:32])
+        for step in range(8):
+            pos = 32 + step
+            g_step, kc_g, vc_g = full_attn_decode_step(
+                x[pos : pos + 1], weights, cfg, kc_g, vc_g, seq_pos=pos, compute_dtype=torch.float32
+            )
+            a_step = to_torch_tensor(runner.decode_step(sid, x[pos : pos + 1]))
+            assert_p2_tensor_close(a_step, g_step, mode="decode", label=f"T1-F4-04 step={step}")
+    finally:
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -671,15 +718,30 @@ def test_t1_f4_05_cross_layer_weight_handle_swap_single_attn_program(
     out3_g, _, _ = full_attn_prefill(x, w_l3, cfg, kc3_g, vc3_g, seq_pos=0, compute_dtype=torch.float32)
     out7_g, _, _ = full_attn_prefill(x, w_l7, cfg, kc7_g, vc7_g, seq_pos=0, compute_dtype=torch.float32)
 
-    runner = attn_runner_cls(p2_npu_backend, cfg)
-    out3_a = to_torch_tensor(runner.prefill(x, w_l3, torch.zeros_like(kc3_g), torch.zeros_like(vc3_g), seq_pos=0))
-    cids_after_first = backend_registered_callable_count(p2_npu_backend)
-    out7_a = to_torch_tensor(runner.prefill(x, w_l7, torch.zeros_like(kc7_g), torch.zeros_like(vc7_g), seq_pos=0))
-    cids_after_second = backend_registered_callable_count(p2_npu_backend)
-    assert_p2_tensor_close(out3_a, out3_g, mode="prefill", label="T1-F4-05 layer3")
-    assert_p2_tensor_close(out7_a, out7_g, mode="prefill", label="T1-F4-05 layer7")
-    assert cids_after_second == cids_after_first
-    assert cids_after_second < MAX_REGISTERED_CALLABLE_IDS
+    runner = attn_runner_cls(p2_npu_backend, cfg, max_seq=160)
+    w_l3_h = alloc_attn_weight_handles(p2_npu_backend, w_l3, cfg)
+    w_l7_h = alloc_attn_weight_handles(p2_npu_backend, w_l7, cfg)
+    k3, v3 = alloc_kv_cache_pair(p2_npu_backend, cfg, 160)
+    k7, v7 = alloc_kv_cache_pair(p2_npu_backend, cfg, 160)
+    try:
+        out3_a = to_torch_tensor(
+            runner.forward_prefill(x, weights=w_l3_h, k_cache=k3, v_cache=v3, seq_pos=0)
+        )
+        cids_after_first = backend_registered_callable_count(p2_npu_backend)
+        out7_a = to_torch_tensor(
+            runner.forward_prefill(x, weights=w_l7_h, k_cache=k7, v_cache=v7, seq_pos=0)
+        )
+        cids_after_second = backend_registered_callable_count(p2_npu_backend)
+        assert_p2_tensor_close(out3_a, out3_g, mode="prefill", label="T1-F4-05 layer3")
+        assert_p2_tensor_close(out7_a, out7_g, mode="prefill", label="T1-F4-05 layer7")
+        assert cids_after_second == cids_after_first
+        assert cids_after_second < MAX_REGISTERED_CALLABLE_IDS
+    finally:
+        for h in (k3, v3, k7, v7):
+            p2_npu_backend.free_buffer(h)
+        free_attn_weight_handles(p2_npu_backend, w_l3_h)
+        free_attn_weight_handles(p2_npu_backend, w_l7_h)
+        runner.close()
 
 
 # ===========================================================================
@@ -724,8 +786,11 @@ def test_t1_f5_02_swiglu_mlp_npu_prefill_27b_dims(p2_npu_backend: DeviceBackend)
     golden = swiglu_mlp(x, w, compute_dtype=torch.float32)
 
     runner = runner_cls(p2_npu_backend, cfg)
-    actual = runner.swiglu_mlp(x, w)
-    assert_p2_tensor_close(actual, golden, mode="prefill", core=True, label="T1-F5-02")
+    try:
+        actual = runner.swiglu_mlp(x, w)
+        assert_p2_tensor_close(actual, golden, mode="prefill", core=True, label="T1-F5-02")
+    finally:
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -740,8 +805,11 @@ def test_t1_f5_03_swiglu_mlp_npu_t1_decode(p2_npu_backend: DeviceBackend) -> Non
     golden = swiglu_mlp(x, w, compute_dtype=torch.float32)
 
     runner = runner_cls(p2_npu_backend, cfg)
-    actual = runner.swiglu_mlp(x, w)
-    assert_p2_tensor_close(actual, golden, mode="decode", label="T1-F5-03")
+    try:
+        actual = runner.swiglu_mlp(x, w)
+        assert_p2_tensor_close(actual, golden, mode="decode", label="T1-F5-03")
+    finally:
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -753,12 +821,15 @@ def test_t1_f5_04_residual_add_npu_prefill_and_decode(p2_npu_backend: DeviceBack
     cfg = QWEN3_8_27B_FULL_CONFIG
     runner = runner_cls(p2_npu_backend, cfg)
 
-    for t, mode in ((32, "prefill"), (1, "decode")):
-        a = _seed_bf16((t, cfg.hidden_size), seed=520 + t, scale=0.5)
-        b = _seed_bf16((t, cfg.hidden_size), seed=530 + t, scale=0.5)
-        golden = (a.to(torch.float32) + b.to(torch.float32)).to(torch.bfloat16)
-        actual = runner.residual_add(a, b)
-        assert_p2_tensor_close(actual, golden, mode=mode, label=f"T1-F5-04 T={t}")
+    try:
+        for t, mode in ((32, "prefill"), (1, "decode")):
+            a = _seed_bf16((t, cfg.hidden_size), seed=520 + t, scale=0.5)
+            b = _seed_bf16((t, cfg.hidden_size), seed=530 + t, scale=0.5)
+            golden = (a.to(torch.float32) + b.to(torch.float32)).to(torch.bfloat16)
+            actual = runner.residual_add(a, b)
+            assert_p2_tensor_close(actual, golden, mode=mode, label=f"T1-F5-04 T={t}")
+    finally:
+        runner.close()
 
 
 @pytest.mark.e2e
@@ -776,15 +847,18 @@ def test_t1_f5_05_cross_layer_ffn_weight_swap_reuses_program(p2_npu_backend: Dev
     g1 = swiglu_mlp(x, w1, compute_dtype=torch.float32)
 
     runner = runner_cls(p2_npu_backend, cfg)
-    a0 = runner.swiglu_mlp(x, w0)
-    cids_after_first = backend_registered_callable_count(p2_npu_backend)
-    a1 = runner.swiglu_mlp(x, w1)
-    cids_after_second = backend_registered_callable_count(p2_npu_backend)
-    assert_p2_tensor_close(a0, g0, mode="prefill", label="T1-F5-05 layer0")
-    assert_p2_tensor_close(a1, g1, mode="prefill", label="T1-F5-05 layer1")
-    assert not torch.equal(to_torch_tensor(a0), to_torch_tensor(a1))
-    assert cids_after_second == cids_after_first
-    assert cids_after_second < MAX_REGISTERED_CALLABLE_IDS
+    try:
+        a0 = runner.swiglu_mlp(x, w0)
+        cids_after_first = backend_registered_callable_count(p2_npu_backend)
+        a1 = runner.swiglu_mlp(x, w1)
+        cids_after_second = backend_registered_callable_count(p2_npu_backend)
+        assert_p2_tensor_close(a0, g0, mode="prefill", label="T1-F5-05 layer0")
+        assert_p2_tensor_close(a1, g1, mode="prefill", label="T1-F5-05 layer1")
+        assert not torch.equal(to_torch_tensor(a0), to_torch_tensor(a1))
+        assert cids_after_second == cids_after_first
+        assert cids_after_second < MAX_REGISTERED_CALLABLE_IDS
+    finally:
+        runner.close()
 
 
 # ===========================================================================
@@ -880,13 +954,16 @@ def test_t1_f6_03_shared_gdn_executor_runs_multiple_layers_isolated(p2_npu_backe
     executor = shared_exec_cls(p2_npu_backend, cfg)
     x = _seed_bf16((16, cfg.hidden_size), seed=610, scale=0.25)
 
-    for layer_idx in (0, 1, 2):
-        gdn_w = make_synthetic_gdn_weights(cfg.gdn_config, seed=620 + layer_idx)
-        golden, _ = gdn_block_prefill(
-            x, gdn_w, cfg.gdn_config, GdnRequestState.zeros(cfg.gdn_config), compute_dtype=torch.float64
-        )
-        actual = to_torch_tensor(executor.prefill_layer(layer_idx, x, gdn_w))
-        assert_p2_tensor_close(actual, golden.to(torch.bfloat16), mode="prefill", label=f"T1-F6-03 L{layer_idx}")
+    try:
+        for layer_idx in (0, 1, 2):
+            gdn_w = make_synthetic_gdn_weights(cfg.gdn_config, seed=620 + layer_idx)
+            golden, _ = gdn_block_prefill(
+                x, gdn_w, cfg.gdn_config, GdnRequestState.zeros(cfg.gdn_config), compute_dtype=torch.float64
+            )
+            actual = to_torch_tensor(executor.prefill_layer(layer_idx, x, gdn_w))
+            assert_p2_tensor_close(actual, golden.to(torch.bfloat16), mode="prefill", label=f"T1-F6-03 L{layer_idx}")
+    finally:
+        executor.close()
 
 
 @pytest.mark.e2e
@@ -922,8 +999,8 @@ def test_t1_f6_04_real_layer0_gdn_decoder_layer_npu(p2_npu_backend: DeviceBacken
         )
 
     if norms_file.is_file() and mlp_file.is_file():
-        norms_d = torch.load(norms_file, map_location="cpu", weights_only=True)
-        mlp_d = torch.load(mlp_file, map_location="cpu", weights_only=True)
+        norms_d = torch.load(norms_file, map_location="cpu", mmap=True, weights_only=True)
+        mlp_d = torch.load(mlp_file, map_location="cpu", mmap=True, weights_only=True)
         if not isinstance(norms_d, dict) or not isinstance(mlp_d, dict):
             pytest.fail(f"Expected dict checkpoints in {norms_file} and {mlp_file}", pytrace=False)
         in_ln = _pick_tensor(norms_d, prefix0 + "input_layernorm.weight", "input_layernorm.weight")
@@ -1010,8 +1087,19 @@ def test_t1_f6_04_real_layer0_gdn_decoder_layer_npu(p2_npu_backend: DeviceBacken
     golden, _ = gdn_decoder_layer_prefill(
         x, layer_w, cfg, GdnRequestState.zeros(cfg.gdn_config), gdn_compute_dtype=torch.float64
     )
-    actual = to_torch_tensor(runner.run_gdn_layer_prefill(x, layer_w))
-    assert_p2_tensor_close(actual, golden, mode="prefill", label="T1-F6-04 real L0 GDN")
+    try:
+        actual = to_torch_tensor(runner.run_gdn_layer_prefill(x, layer_w))
+        assert_p2_tensor_close(
+            actual,
+            golden,
+            mode="prefill",
+            max_mismatch_ratio=FROZEN_P2_THRESHOLDS.real_bf16_max_mismatch_ratio,
+            label="T1-F6-04 real L0 GDN",
+        )
+    finally:
+        runner.close()
+        del layer_w, norms, mlp_w, gdn_w
+        release_host_memory()
 
 
 @pytest.mark.e2e
@@ -1513,17 +1601,21 @@ def test_t1_f11_02_token_io_embed_and_lm_head_npu(p2_npu_backend: DeviceBackend)
     embed_w = _seed_bf16((cfg.vocab_size, cfg.hidden_size), seed=1101, scale=0.02)
     lm_head_w = _seed_bf16((cfg.vocab_size, cfg.hidden_size), seed=1102, scale=0.02)
     token_io = token_io_cls(p2_npu_backend, cfg)
+    try:
+        for ids_list, mode in (([1, 42, 1024, 248045], "prefill"), ([42], "decode")):
+            ids = torch.tensor(ids_list, dtype=torch.long)
+            g_emb = F.embedding(ids, embed_w)
+            a_emb = to_torch_tensor(token_io.embed_tokens(ids, embed_w))
+            assert_p2_tensor_close(a_emb, g_emb, mode=mode, label=f"T1-F11-02 embed T={len(ids_list)}")
 
-    for ids_list, mode in (([1, 42, 1024, 248045], "prefill"), ([42], "decode")):
-        ids = torch.tensor(ids_list, dtype=torch.long)
-        g_emb = F.embedding(ids, embed_w)
-        a_emb = to_torch_tensor(token_io.embed_tokens(ids, embed_w))
-        assert_p2_tensor_close(a_emb, g_emb, mode=mode, label=f"T1-F11-02 embed T={len(ids_list)}")
-
-        hidden = g_emb[-1:]
-        g_logits = F.linear(hidden.float(), lm_head_w.float()).to(torch.bfloat16)
-        a_logits = to_torch_tensor(token_io.lm_head(hidden, lm_head_w))
-        assert_p2_logits_close(a_logits, g_logits, label=f"T1-F11-02 lm_head T={len(ids_list)}")
+            hidden = g_emb[-1:]
+            g_logits = chunked_fp32_lm_head(hidden, lm_head_w)
+            a_logits = to_torch_tensor(token_io.lm_head(hidden, lm_head_w))
+            assert_p2_logits_close(a_logits, g_logits, label=f"T1-F11-02 lm_head T={len(ids_list)}")
+    finally:
+        token_io.close()
+        del embed_w, lm_head_w
+        release_host_memory()
 
 
 @pytest.mark.e2e
@@ -1531,34 +1623,31 @@ def test_t1_f11_02_token_io_embed_and_lm_head_npu(p2_npu_backend: DeviceBackend)
 @pytest.mark.npu
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
-def test_t1_f11_03_full_64_layer_runner_prefill_t128_npu(p2_npu_backend: DeviceBackend) -> None:
-    runner_cls = require_p2_symbol("ail.backends.pypto.qwen3_8_runner", "PyPTOQwen38Runner")
-    weights_dir = resolve_full_weights_dir(required=True)
-    assert weights_dir is not None
+def test_t1_f11_03_full_64_layer_runner_prefill_t128_npu(full_64l_e2e_session: dict[str, Any]) -> None:
+    cfg: Qwen38FullConfig = full_64l_e2e_session["cfg"]
+    runner = full_64l_e2e_session["runner"]
+    weights_dir: Path = full_64l_e2e_session["weights_dir"]
 
-    cfg = QWEN3_8_27B_FULL_CONFIG
-    runner = runner_cls(p2_npu_backend, cfg)
-    runner.prepare()
-    runner.load_weights(weights_dir)
-
+    runner.reset()
     prompt_ids = [IM_START_TOKEN_ID] + [100 + (i % 500) for i in range(126)] + [IM_END_TOKEN_ID]
     logits = to_torch_tensor(runner.prefill(prompt_ids))
     assert logits.shape[-1] == cfg.vocab_size
     assert torch.isfinite(logits).all()
 
-    cpu_weights = load_cpu_model_weights_from_dir(weights_dir, cfg)
-    cpu_state = Qwen38RequestState.zeros(cfg, max_seq=DEFAULT_P2_MAX_SEQ)
-    golden_logits, _ = qwen3_8_forward_prefill(
-        prompt_ids,
-        cpu_weights,
+    golden_res, _ = stream_cpu_golden_requests(
+        weights_dir,
         cfg,
-        cpu_state,
-        gdn_compute_dtype=torch.float32,
-        attn_mlp_compute_dtype=torch.float32,
+        {"t128": {"prefill_ids": prompt_ids, "decode_ids": (), "max_seq": DEFAULT_P2_MAX_SEQ}},
+        verify_sha256=False,
+        include_bf16=True,
     )
-    del cpu_weights
-    npu_last = logits[-1:] if logits.ndim == 2 else logits.reshape(1, -1)
-    assert_p2_logits_close(npu_last, golden_logits, label="T1-F11-03 64L prefill T=128")
+    assert_p2_64l_dual_logits_close(
+        logits,
+        golden_res["t128"]["prefill_logits_bf16"],
+        golden_res["t128"]["prefill_logits"],
+        is_decode=False,
+        label="T1-F11-03 64L prefill T=128",
+    )
 
 
 @pytest.mark.e2e
@@ -1567,66 +1656,64 @@ def test_t1_f11_03_full_64_layer_runner_prefill_t128_npu(p2_npu_backend: DeviceB
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
 def test_t1_f11_04_full_64_layer_runner_32_step_continuous_decode_npu(
-    p2_npu_backend: DeviceBackend,
+    full_64l_e2e_session: dict[str, Any],
 ) -> None:
-    runner_cls = require_p2_symbol("ail.backends.pypto.qwen3_8_runner", "PyPTOQwen38Runner")
-    weights_dir = resolve_full_weights_dir(required=True)
-    assert weights_dir is not None
+    cfg: Qwen38FullConfig = full_64l_e2e_session["cfg"]
+    backend: DeviceBackend = full_64l_e2e_session["backend"]
+    runner = full_64l_e2e_session["runner"]
+    weights_dir: Path = full_64l_e2e_session["weights_dir"]
 
-    cfg = QWEN3_8_27B_FULL_CONFIG
-    runner = runner_cls(p2_npu_backend, cfg)
-    runner.prepare()
-    runner.load_weights(weights_dir)
-
-    cpu_weights = load_cpu_model_weights_from_dir(weights_dir, cfg)
-    cpu_state = Qwen38RequestState.zeros(cfg, max_seq=DEFAULT_P2_MAX_SEQ)
-
+    runner.reset()
     prompt_ids = [IM_START_TOKEN_ID, 25, 88, 314, 159, IM_END_TOKEN_ID]
     prefill_logits = to_torch_tensor(runner.prefill(prompt_ids))
-    golden_prefill, cpu_state = qwen3_8_forward_prefill(
-        prompt_ids,
-        cpu_weights,
-        cfg,
-        cpu_state,
-        gdn_compute_dtype=torch.float32,
-        attn_mlp_compute_dtype=torch.float32,
-    )
-    npu_prefill_last = (
-        prefill_logits[-1:] if prefill_logits.ndim == 2 else prefill_logits.reshape(1, -1)
-    )
-    assert_p2_logits_close(npu_prefill_last, golden_prefill, label="T1-F11-04 64L prefill")
 
-    stats_before = dict(p2_npu_backend.stats())
+    stats_before = dict(backend.stats())
     next_tok = int(torch.argmax(prefill_logits[-1]).item())
-
-    for step in range(32):
+    dec_inputs: list[int] = []
+    dec_logits: list[torch.Tensor] = []
+    for _ in range(32):
+        dec_inputs.append(next_tok)
         step_logits = to_torch_tensor(runner.decode_step(next_tok))
         assert step_logits.shape[-1] == cfg.vocab_size
         assert torch.isfinite(step_logits).all()
-        if step < 8:
-            golden_step, cpu_state = qwen3_8_forward_decode_step(
-                next_tok,
-                cpu_weights,
-                cfg,
-                cpu_state,
-                gdn_compute_dtype=torch.float32,
-                attn_mlp_compute_dtype=torch.float32,
-            )
-            npu_step = step_logits[-1:] if step_logits.ndim == 2 else step_logits.reshape(1, -1)
-            assert_p2_logits_close(
-                npu_step,
-                golden_step,
-                label=f"T1-F11-04 64L decode step={step}",
-            )
+        dec_logits.append(step_logits)
         next_tok = int(torch.argmax(step_logits[-1]).item())
 
-    del cpu_weights
-    stats_after = dict(p2_npu_backend.stats())
+    stats_after = dict(backend.stats())
     summary = runner.profile_summary()
     assert summary["seq_pos"] == len(prompt_ids) + 32
     # Weights remain resident: H2D bytes per decode step must stay minimal (token ID / scalar only).
     delta_h2d = int(stats_after.get("h2d_bytes", 0)) - int(stats_before.get("h2d_bytes", 0))
     assert delta_h2d < 1024 * 1024
+
+    golden_res, _ = stream_cpu_golden_requests(
+        weights_dir,
+        cfg,
+        {
+            "dec32": {
+                "prefill_ids": prompt_ids,
+                "decode_ids": dec_inputs[:8],
+                "max_seq": DEFAULT_P2_MAX_SEQ,
+            }
+        },
+        verify_sha256=False,
+        include_bf16=True,
+    )
+    assert_p2_64l_dual_logits_close(
+        prefill_logits,
+        golden_res["dec32"]["prefill_logits_bf16"],
+        golden_res["dec32"]["prefill_logits"],
+        is_decode=False,
+        label="T1-F11-04 64L prefill",
+    )
+    for step in range(8):
+        assert_p2_64l_dual_logits_close(
+            dec_logits[step],
+            golden_res["dec32"]["decode_logits_bf16"][step],
+            golden_res["dec32"]["decode_logits"][step],
+            is_decode=True,
+            label=f"T1-F11-04 64L decode step={step}",
+        )
 
 
 @pytest.mark.e2e
@@ -1634,15 +1721,9 @@ def test_t1_f11_04_full_64_layer_runner_32_step_continuous_decode_npu(
 @pytest.mark.npu
 @pytest.mark.p2_m4
 @pytest.mark.requires_full_weights
-def test_t1_f11_05_full_64_layer_runner_profile_summary_contract(p2_npu_backend: DeviceBackend) -> None:
-    runner_cls = require_p2_symbol("ail.backends.pypto.qwen3_8_runner", "PyPTOQwen38Runner")
-    weights_dir = resolve_full_weights_dir(required=True)
-    assert weights_dir is not None
-
-    cfg = QWEN3_8_27B_FULL_CONFIG
-    runner = runner_cls(p2_npu_backend, cfg)
-    runner.prepare()
-    runner.load_weights(weights_dir)
+def test_t1_f11_05_full_64_layer_runner_profile_summary_contract(full_64l_e2e_session: dict[str, Any]) -> None:
+    runner = full_64l_e2e_session["runner"]
+    runner.reset()
     runner.prefill([IM_START_TOKEN_ID, 42, 43, IM_END_TOKEN_ID])
     runner.decode_step(44)
 
