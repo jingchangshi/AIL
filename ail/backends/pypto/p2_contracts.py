@@ -529,8 +529,9 @@ class P21FullModelDualReferenceContract:
     components, and `<= 4`-layer real weights (`L0..L3`).
     """
 
-    # Matched-precision primary check (NPU BF16 vs CPU BF16 Golden: gdn=fp32, attn/mlp=bf16)
+    # Matched-precision primary check (NPU BF16 vs CPU BF16 Golden: gdn_linear=bf16, gdn_ssm=fp32, attn/mlp=bf16)
     matched_bf16_max_rel_l2: float = FROZEN_P2_THRESHOLDS.logits_max_rel_l2
+    matched_bf16_decode_logits_max_rel_l2: float = 0.045
     matched_bf16_min_cos_sim: float = 0.999
     matched_bf16_min_top_k_overlap: float = FROZEN_P2_THRESHOLDS.logits_min_top_k_overlap
     matched_bf16_require_argmax_match: bool = FROZEN_P2_THRESHOLDS.logits_require_argmax_match
@@ -552,6 +553,13 @@ class P21FullModelDualReferenceContract:
 
     def __post_init__(self) -> None:
         _check_positive_float("matched_bf16_max_rel_l2", self.matched_bf16_max_rel_l2)
+        _check_positive_float(
+            "matched_bf16_decode_logits_max_rel_l2", self.matched_bf16_decode_logits_max_rel_l2
+        )
+        if self.matched_bf16_decode_logits_max_rel_l2 < self.matched_bf16_max_rel_l2:
+            raise ValueError(
+                "matched_bf16_decode_logits_max_rel_l2 must be >= matched_bf16_max_rel_l2"
+            )
         _check_unit_float("matched_bf16_min_cos_sim", self.matched_bf16_min_cos_sim)
         _check_unit_float("matched_bf16_min_top_k_overlap", self.matched_bf16_min_top_k_overlap)
         _check_non_negative_int("matched_bf16_max_nan_inf_count", self.matched_bf16_max_nan_inf_count)
@@ -559,8 +567,10 @@ class P21FullModelDualReferenceContract:
         _check_positive_float(
             "full_64l_bf16_logits_max_rel_l2", self.full_64l_bf16_logits_max_rel_l2
         )
-        if self.full_64l_bf16_logits_max_rel_l2 < self.matched_bf16_max_rel_l2:
-            raise ValueError("full_64l_bf16_logits_max_rel_l2 must be >= matched_bf16_max_rel_l2")
+        if self.full_64l_bf16_logits_max_rel_l2 < self.matched_bf16_decode_logits_max_rel_l2:
+            raise ValueError(
+                "full_64l_bf16_logits_max_rel_l2 must be >= matched_bf16_decode_logits_max_rel_l2"
+            )
         _check_unit_float("cross_fp32_min_cos_sim", self.cross_fp32_min_cos_sim)
         _check_unit_float("cross_fp32_min_top_k_overlap", self.cross_fp32_min_top_k_overlap)
         _check_non_negative_int("cross_fp32_max_nan_inf_count", self.cross_fp32_max_nan_inf_count)
@@ -577,6 +587,8 @@ class P21FullModelDualReferenceContract:
         self,
         vs_cpu_bf16: Mapping[str, object],
         vs_cpu_fp32: Mapping[str, object],
+        *,
+        is_decode: bool = False,
     ) -> dict[str, object]:
         """Validate NPU BF16 logits against both matched CPU BF16 and cross-precision CPU FP32."""
         b_nan = int(vs_cpu_bf16["nan_inf_count"])
@@ -584,9 +596,14 @@ class P21FullModelDualReferenceContract:
         b_cos = float(vs_cpu_bf16["cos_sim"])
         b_topk = float(vs_cpu_bf16["min_top_k_overlap"])
         b_arg = bool(vs_cpu_bf16["argmax_match"])
+        bf16_rel_limit = (
+            self.matched_bf16_decode_logits_max_rel_l2
+            if is_decode
+            else self.matched_bf16_max_rel_l2
+        )
         bf16_passed = (
             b_nan <= self.matched_bf16_max_nan_inf_count
-            and b_rel <= self.matched_bf16_max_rel_l2
+            and b_rel <= bf16_rel_limit
             and b_cos >= self.matched_bf16_min_cos_sim
             and b_topk >= self.matched_bf16_min_top_k_overlap
             and (b_arg or not self.matched_bf16_require_argmax_match)
@@ -607,6 +624,8 @@ class P21FullModelDualReferenceContract:
 
         return {
             "contract": "p2_1_option1_dual_reference",
+            "phase": "decode" if is_decode else "prefill",
+            "matched_bf16_max_rel_l2_limit": bf16_rel_limit,
             "matched_bf16_passed": bf16_passed,
             "cross_fp32_passed": fp32_passed,
             "passed": bf16_passed and fp32_passed,

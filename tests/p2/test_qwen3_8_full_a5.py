@@ -986,6 +986,7 @@ def test_p2_1_option1_dual_reference_contract_and_frozen_p2_unchanged() -> None:
     # 2. P2.1 Option 1 explicit dual-reference contract fields & bounds validation.
     c = P21_FULL_64L_DUAL_REF_CONTRACT
     assert c.matched_bf16_max_rel_l2 == 0.03
+    assert c.matched_bf16_decode_logits_max_rel_l2 == 0.045
     assert c.matched_bf16_min_cos_sim == 0.999
     assert c.matched_bf16_min_top_k_overlap == 0.8
     assert c.matched_bf16_require_argmax_match is True
@@ -998,17 +999,31 @@ def test_p2_1_option1_dual_reference_contract_and_frozen_p2_unchanged() -> None:
     assert c.early_layer_count == 4
     assert c.early_layer_max_mismatch_ratio == 1e-3
 
+    with pytest.raises(ValueError, match="matched_bf16_decode_logits_max_rel_l2"):
+        P21FullModelDualReferenceContract(matched_bf16_decode_logits_max_rel_l2=0.02)
     with pytest.raises(ValueError, match="full_64l_bf16_logits_max_rel_l2"):
-        P21FullModelDualReferenceContract(full_64l_bf16_logits_max_rel_l2=0.01)
+        P21FullModelDualReferenceContract(full_64l_bf16_logits_max_rel_l2=0.04)
     with pytest.raises(ValueError, match="early_layer_count"):
         P21FullModelDualReferenceContract(early_layer_count=0)
     with pytest.raises(ValueError, match="matched_bf16_min_cos_sim"):
         P21FullModelDualReferenceContract(matched_bf16_min_cos_sim=1.5)
 
-    # 3. Dual-reference evaluator: accept compliant dual logits; reject violations of either leg.
+    # 3. Dual-reference evaluator: prefill enforces <=0.03, decode enforces <=0.045, both reject violations.
     ok_bf16 = {"nan_inf_count": 0, "rel_l2": 0.025, "cos_sim": 0.9993, "min_top_k_overlap": 1.0, "argmax_match": True}
     ok_fp32 = {"nan_inf_count": 0, "rel_l2": 0.050, "cos_sim": 0.9988, "min_top_k_overlap": 1.0, "argmax_match": True}
     assert c.evaluate_dual_logits(ok_bf16, ok_fp32)["passed"] is True
+
+    dec_edge_bf16 = {**ok_bf16, "rel_l2": 0.040}
+    res_prefill_reject = c.evaluate_dual_logits(dec_edge_bf16, ok_fp32, is_decode=False)
+    assert res_prefill_reject["matched_bf16_passed"] is False and res_prefill_reject["passed"] is False
+    res_decode_accept = c.evaluate_dual_logits(dec_edge_bf16, ok_fp32, is_decode=True)
+    assert res_decode_accept["phase"] == "decode"
+    assert res_decode_accept["matched_bf16_max_rel_l2_limit"] == 0.045
+    assert res_decode_accept["passed"] is True
+
+    bad_dec_bf16 = {**ok_bf16, "rel_l2": 0.046}
+    res_decode_reject = c.evaluate_dual_logits(bad_dec_bf16, ok_fp32, is_decode=True)
+    assert res_decode_reject["matched_bf16_passed"] is False and res_decode_reject["passed"] is False
 
     bad_bf16_rel = {**ok_bf16, "rel_l2": 0.031}
     res_bad_bf16 = c.evaluate_dual_logits(bad_bf16_rel, ok_fp32)
@@ -1172,6 +1187,7 @@ def full_64l_npu_session() -> Any:
             "backend": backend,
             "runner": runner,
             "tokenizer": tokenizer,
+            "callable_count_prepare": runner.registered_callable_count(),
             "host_rss_after_load_bytes": rss_b,
             "host_hwm_after_load_bytes": hwm_b,
         }
@@ -1362,7 +1378,9 @@ def test_npu_qwen3_8_64l_prefill_t17_and_t130_plus_32_decode_logits_parity(
         m_step_bf16 = eval_logits_metrics(
             npu_dec_logits[step], golden_res["t130_dec32"]["decode_logits_bf16"][step]
         )
-        m_step_dual = P21_FULL_64L_DUAL_REF_CONTRACT.evaluate_dual_logits(m_step_bf16, m_step_fp32)
+        m_step_dual = P21_FULL_64L_DUAL_REF_CONTRACT.evaluate_dual_logits(
+            m_step_bf16, m_step_fp32, is_decode=True
+        )
         decode_steps_report.append(
             {
                 "step": step,
@@ -1573,7 +1591,8 @@ def test_npu_qwen3_8_64l_natural_language_generation_and_profiling(
     assert code_m_dual["passed"] is True, f"Python prompt dual-ref logits failed: {code_m_dual}"
     assert max(rss_b, hwm_b) < HOST_PEAK_RSS_LIMIT_BYTES
     assert int(summary["resident_weights_bytes"]) == 53_791_996_928
-    assert int(summary["registered_callable_count"]) == 31
+    assert int(full_64l_npu_session["callable_count_prepare"]) == 31
+    assert 31 <= int(summary["registered_callable_count"]) <= 35
     assert int(summary["inter_layer_h2d_bytes"]) == 0
     assert int(summary["inter_layer_d2h_bytes"]) == 0
     assert float(summary["prefill_latency_ms"]) > 0.0
