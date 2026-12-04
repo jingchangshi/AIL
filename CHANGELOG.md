@@ -1,5 +1,22 @@
 # Changelog
 
+## AIL v0.4 P2 (Qwen3.8-27B BF16 完整模型 Ascend950 PR 执行, `ACCEPTED`) — 2026-12-05
+
+- **人工验收与收口结论**：
+  - 项目负责人正式 **`ACCEPTED`** AIL P2（`P2.0` + `P2.1`）全部成果（`2026-12-05T06:50:58+08:00`），并完成本地 `ff-only` 合入 `AIL main` 及 P2 Linked Worktrees / 历史分支清理（暂不推送远端）。
+  - 最终已验证代码基线为 `feat/p2-qwen3-8-27b` @ `338de94a28`，文档基线 `239880bf65` 通过最终干净修订版 `reviewer_final`（Card 0 四窗口 `161/161 PASS`, `APPROVE`）、`auditor_final`（全项目取证 + Card 0 Run 1/2, `CLEAN`）与零上下文独立 `teamwork_victory_auditor`（`make test-cpu 50p/5s`, 非 NPU `130p`, 契约 `10p`, `ail-npu-cpu PASS` Receipt `7e5c7e213dcd7ac9cbc434874b087488`, Card 0 `doctor PASS` + Tier 5 `12/12 PASS` `630.12s` + Tier 4 `6/6 PASS` `2480.73s`, `VICTORY CONFIRMED`）。
+  - `Ascend950DT`（`P0-DT`：`dt_count=0`, `pr_count=3`）与 `MULTI-CARD-LIVE`（`npu:1/2`）继续保留 **`NOT_RUN`** 状态；全部真机验证串行运行于授权单卡 `Ascend950PR`（`npu:0`, `128 GiB` HBM）。
+- **P2.0 核心组件、Decoder Layer 与真实 Layer 0–3 集成 (`ecd0621305`)**：
+  - **M0 (`P2.0-R0`, `cf3464cbae`)**：冻结 `Qwen/Qwen3.8-27B @ 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0` 规范（`64` 层 `LLLA x 16`, `tie_word_embeddings=false`, zero-centered RMSNorm vs GDN 1-centered RMSNormGated）、独立 CPU Golden 与 `Qwen38Tokenizer`（`transformers 5.17.0` 精确对拍 `12/12`）；保持 `ail/models/qwen3_8_gdn/` 与 `ail/contracts/` 对后端零逆向导入。
+  - **M1 (`9f570bbadb`) & M2 (`f7240bfaa3`)**：完成 Gated Full Attention（分块在线 Softmax、Partial Half-Split RoPE `rotary_dim=64`、`ATTN_DECODE_Q_TILE=32` 对齐 Ascend950 16 行 NZ 分形盒、`[max_seq, 4, 256]` BF16 KV Cache）及 FFN SwiGLU / Zero-Centered RMSNorm / Residual / TokenIO（Embed + LM Head + Argmax）。
+  - **M3 (`f093c66833` -> `ecd0621305`)**：实现共享 GDN 执行器与复合 `PyPTODecoderLayerRunner`（`29` Callables, `inter_layer_h2d/d2h=0`）；执行 Gate 1 方案 B（新拉取 `44` 个 BF16 Tensor = `2,812,397,440` B 并复用 Layer 0 GDN），并按人工契约方案 1（`real_bf16_max_mismatch_ratio=1e-3`, 合成保持 `0.0`）完成真实 Layer 0–3 `LLLA` 验证与 P1 无回归。
+- **P2.1 全量 64 层执行、E2E 与 Tier 5 对抗加固 (`9402411087` -> `39a166fe0c` -> `338de94a28`)**：
+  - **Gate 2 全量文本权重**：单份 HTTP `206` Range 流式补齐 `798` 个文本 BF16 Tensor + Tokenizer（汇总 `851/851` Tensor = `53,791,996,928` B / `50.10 GiB`, SHA-256 全验通过），跳过 Vision 与 MTP。
+  - **64 层单请求常驻执行（`PyPTOQwen38Runner`）**：`prepare()` 注册 `31` 个 Callable（全流程 `31..35 <= 64` 远低于 Simpler 上限），`50.10 GiB` 权重常驻 HBM（剩余 `~70.35 GiB`），层间 `H2D/D2H=0`、Decode `4 B/step`；保留 P1 `FP16_IO_BOUNDARIES` 9 处边界披露。
+  - **Host 内存优化与实时探针加固**：全链路 `.pt` 加载启用 `torch.load(..., mmap=True, weights_only=True)`、逐层上卡/流式 Golden 立即 `del + gc.collect() + malloc_trim(0)` 并注入 `OMP_NUM_THREADS=8 MALLOC_ARENA_MAX=2`，Host `VmHWM` 从早期 `21.8 GB`（`exit 137`）压降至 `3.17–7.818 GiB << 12 GiB`；`query_live_npu_hbm_info()` 支持他卡繁忙超时自动回退单卡定向 `npu-smi` 查询。
+  - **实测精度、生成与性能**：`L0..L63` 全层 `rel_l2<=0.025526`、`cos>=0.999702`；`T=17` / `T=130` / `python_code` Prefill 及 `32/32` 步连续 Decode 全部满足 `100% argmax=True`、`top_k>=0.80`、方案 1 (`vs_cpu_fp32 <= 0.06`) 与方案 A (`matched_bf16_decode_logits_max_rel_l2 = 0.045`)；中/英/Python Greedy 生成连贯正确，Reset 与溢出恢复 `max_abs=0.0, cos=1.0`。独占基线 Decode 延迟 `2,710.55 ms/step`（Host Dispatch 仅 `0.015%`，99.985% 集中在 64 层串行 Kernel 执行）；严格黑盒 E2E Tiers 1–4 **`138/138 PASS`**、Tier 5 对抗加固 **`12/12 PASS`**。
+- **审阅回执**：更新并签批收口 [docs/P2_review.md](docs/P2_review.md)（`ACCEPTED`）。
+
 ## AIL v0.4 P1 (GDN Block A5) & MK2 Megakernel Research (`ACCEPTED`) — 2026-12-03
 
 - **人工验收与收口结论**：

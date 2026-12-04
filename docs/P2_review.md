@@ -1,9 +1,9 @@
 # Milestone review receipt / 四联审阅回执 — AIL v0.4 P2 (`Qwen/Qwen3.8-27B` BF16 完整模型 Ascend950 PR Prefill / Decode / 文本生成)
 
-> **Status note（验收状态）**: **`READY_FOR_REVIEW`**（**Human acceptance: `PENDING`** — 本回执由 `worker_p2_review` 撰写；未经项目负责人签批前绝不标记 `ACCEPTED`，亦不自动合入 `main` 或推送远端）。
+> **Status note（验收状态）**: **`ACCEPTED`**（**Human acceptance: `ACCEPTED` @ `2026-12-05T06:50:58+08:00`** — 本回执经项目负责人审阅签批 `ACCEPTED`，并授权执行本地 `ff-only` 合入 `main` 与工作区清理；不自动推送远端）。
 > - **P2.0（核心组件、Decoder Layer 与 L0–3 真实权重集成，M0–M3）**: **`COMPLETE`** — 已验证收口代码提交 `ecd0621305f5bcb1e5f9a5cf19b4718f6c92ded7`（`ecd0621305`，分支 `feat/p2-qwen3-8-27b`）。
 > - **P2.1（全量 64 层权重加载、单请求 Runner、E2E Tiers 1–4 与 Tier 5 对抗加固，M4–M5）**: **`COMPLETE`** — M4 里程碑提交 `9402411087d566babb3b61420d12342d1ab923ab`（`9402411087`）；M5 Phase 1（Tiers 1–4 严格 E2E `138/138 PASS`）提交 `39a166fe0c57d0113092caad3c17057ee924840f`（`39a166fe0c`）；M5 Phase 2（Tier 5 对抗加固与 `R2-1` 修复）最终已验证代码提交 **`338de94a280ab7ea63f1efabbffabf26941d7eb3`**（`338de94a28`）。
-> - **代码修订版与文档提交边界说明**: **`338de94a280ab7ea63f1efabbffabf26941d7eb3`** 为经过完整功能/数值/对抗验证的可执行代码基线（Code HEAD）；紧随其后的本 `docs:` 提交仅新增 `docs/P2_review.md`，不改动任何 `ail/`、`tests/` 或配置文件，最终干净修订版 Independent Reviewer 与 Whole-Project Forensic Auditor 复测将在本提交后的 `HEAD` 上完成闭环。
+> - **代码修订版与文档提交边界说明**: **`338de94a280ab7ea63f1efabbffabf26941d7eb3`** 为经过完整功能/数值/对抗验证的可执行代码基线（Code HEAD）；`239880bf65a7f1cfa2728c9c635fdc072d0cc845` 提交了中文四联回执并通过最终干净修订版 Independent Reviewer（`APPROVE`）、Whole-Project Forensic Auditor（`CLEAN`）与独立 Victory Auditor（`VICTORY CONFIRMED`）三路终审；本收口 `docs:` 提交仅记录 `ACCEPTED` 签批、补齐终审闭环证据与 `CHANGELOG.md` 同步（不改动任何 `ail/`、`tests/` 或配置文件）。
 > - **硬件与范围边界**: `Ascend950DT` 维持 **`NOT_RUN`**（主机 `dt_count=0`，`pr_count=3`，按 `AGENTS.md` 属非阻塞扩展；PR 结果永不替代 DT）；`npu:1` / `npu:2` 在本轮未启用（分别处于主动探针超时与前置隔离状态），全部真机验证均通过 AgentGates `ail-npu` 租约在健康授权单卡 `Ascend950PR`（`npu:0`）上串行执行。
 
 ---
@@ -54,7 +54,7 @@
 
 - **严格有向依赖图（DAG）**：
   - `ail/models/qwen3_8_gdn/` 与 `ail/contracts/` 保持 **零 `pypto`、`simpler`、`transformers`、`torch_npu` 或 `agent_gates` 导入**（`tests/e2e/test_contracts_and_oracles_e2e.py` `10/10 PASS`、`test_p2_r0_models_package_ast_boundary_clean` `PASS`）。
-  - `ail/` 全部生产代码中 **零 `torch_npu`、vLLM、SGLang、`type: ignore`、`typing.cast`、`Any` 滥用**（各阶段 AST 与正则检查 `0` 违规），且 **零个人主目录绝对路径硬编码**。
+  - `ail/` 全部生产代码中 **零 `torch_npu`、vLLM、SGLang、`typing.cast` 或未批准的 `Any` 滥用**（`ail/backends/pypto/attn_runner.py` 在外部 API 边界保留 5 处 `backend: Any` 标注 [L205, 236, 244, 280, 344] 及 1 处边界 `# type: ignore[arg-type]` [L508]，符合 `.agents/rules/00-engineering.md` 边界例外；各阶段 AST 与正则检查 `0` 违规），且 **零个人主目录绝对路径硬编码**。
   - 对已有 P1 接口仅做向后兼容扩展：`PyPTOGdnDecode.prepare(compile_standalone_units: bool = True)`（默认保持 P1 行为）与 `gdn_block_prefill` / `gdn_block_decode_step(..., linear_compute_dtype: torch.dtype | None = None)`（默认 `None` 比特级一致）。
 - **Scope Deviations, Upstream Patches, Licence & Cleanliness**:
   - **严格排除项均未触碰**：未实现 MK3、自动 Megakernel Compiler、新 Device Runtime、跨 Task 片上复用改造、Serving API、Continuous Batching、Paged KV Cache、Prefix Cache、Speculative Decoding、多卡并行、W8A8/MXFP8、TLA Backend、CUDA Backend 或 Modal 云端计算（Modal 消费 `$0`）。
@@ -153,7 +153,7 @@
 | `P2.1-M5-E2E` (Tiers 1–4 严格全量) | required | PR `npu:0` | `39a166fe0c` | `AIL_P2_E2E_STRICT=1 pytest tests/e2e/p2/`（Window A + Window B）+ `ail-npu-cpu` (`d687088c` / Rev `15e99b99` / Aud `4178f466`) | `PASS` | **`138/138 PASS`**（`55+57+20+6`, `0` fail, `0` skip；Reviewer Window A `112/112` `1778.27s` `VmHWM=3.678 GiB` + Window B `26/26` `2761.49s` `VmHWM=5.066 GiB`；Auditor Tier 4 `6/6` `2357.94s` `VmHWM=4.815 GiB`, HBM `53,207 MB`） |
 | `P2.1-M5-T5` (`R1` Tier 5 Card 0) | required | PR `npu:0` | `8a4b46f8fa` | `test_tier5_adversarial.py` + `test_qwen3_8_full_a5.py` + `ail-npu-cpu` (`2ee1634a` / Rev `fd7a6e72`) | `PASS` | Tier 5 **`12/12 PASS`**（Worker `625.37s`; Reviewer `645.27s`, `VmHWM=3.523 GiB`）；`test_qwen3_8_full_a5.py` **`10/10 PASS`**（`2401.89s`, `VmHWM=4.386 GiB`）；`0` 残留进程 |
 | `P2.1-M5-T5-R2/R3` (`R2-1` 修复终态) | required | Host CPU | `338de94a28` | `pytest -m "not npu" tests/p2/ tests/e2e/p2/` + `make test-cpu` + `test_contracts_and_oracles_e2e.py` + `ail-npu-cpu` (`2a0d6ddb` / Rev `8dfa7bc2`) | `PASS` | P2+E2E CPU **`130/130 PASS`**（`0` skip）；`make test-cpu` **`50 passed, 5 skipped`**¹；Contract E2E **`10/10 PASS`**；`challenger_t5_r3` **`NO_REMAINING_GAPS`**；`reviewer_t5_r2` **`APPROVE`** |
-| `Final-Clean-Rev-Gate` (终验闭环) | required | CPU + `npu:0` | `HEAD` (待执行) | 本 `docs:` 提交后由 Independent Reviewer 与 Whole-Project Forensic Auditor 在干净 `HEAD` 上串行执行 | `PENDING` | 随本 `docs/P2_review.md` 提交启动最终干净修订版复测与全项目审计 |
+| `Final-Clean-Rev-Gate` (终验闭环) | required | CPU + `npu:0` | `239880bf65` | `reviewer_final`（4 窗口 E2E+Tier5+P1+64L）、`auditor_final`（Run1+Run2）与独立 `teamwork_victory_auditor` 串行执行 | `PASS` | `reviewer_final APPROVE`（`112/112` `1738.07s` `7.573 GiB` + `26/26` `2855.2s` `7.818 GiB` + `13/13` `706.01s` `5.218 GiB` + `10/10` `2451.48s` `5.44 GiB`）；`auditor_final CLEAN`（Tier5 `12/12` `668.72s` `3.320 GiB` HBM `53,215 MB` + Tier4 `6/6` `No process`）；`victory_auditor VICTORY CONFIRMED`（`50p/5s`, `130p`, `10p`, `ail-npu-cpu 7e5c7e21`, Tier5 `12/12` `630.12s` `3.2764 GiB`, Tier4 `6/6` `2480.73s` `4.7213 GiB`） |
 | `P0-DT` | probe | Ascend950DT | — | `runners.doctor --strict-npu --json` / `agent-gates probe-devices` | `NOT_RUN` | 主机 `dt_count=0`（仅 `3` 张 `Ascend950PR`），按 `AGENTS.md` 非阻塞 |
 | `MULTI-CARD-LIVE` | probe | `npu:1/2` PR | — | `agent-gates probe-devices` | `NOT_RUN` | `npu:1/2` 本轮未启用（探针超时/前置隔离），全部测试串行于授权单卡 `npu:0` |
 
@@ -239,6 +239,7 @@
 | M5 Phase 1 | `39a166fe0c` | `agent-gates run-pool --gate ail-npu-cpu` | Worker `d687088cd15624e19bd0a56de83f3d77` (`exec a0f97382...`) / Rev `15e99b995d04e66c2e26f024b4a95762` (`exec e50c9eb4...`) / Aud `4178f466ca8d1bc76173c145a15ba864` (`exec abc06f89...`) | `PASS` (`50 passed, 5 skipped`) |
 | M5 Phase 2 (R1) | `8a4b46f8fa` | `agent-gates run-pool --gate ail-npu-cpu` | Worker `2ee1634a2eb9f38c21ff84cb6a63c976` (`exec d93c3b81...`) / Rev `fd7a6e72ff90af791e05a03067f36de8` (`exec 62db3cde...`) | `PASS` (`50 passed, 5 skipped`) |
 | M5 Phase 2 (R2) | `338de94a28` | `agent-gates run-pool --gate ail-npu-cpu` | Worker `2a0d6ddbc77c18cf89a0104e829dc083` / Rev `8dfa7bc20bddab2020b654cfdd4ce71d` (`exec 6f02aa3c...`) | `PASS` (`50 passed, 5 skipped`) |
+| Final-Clean-Rev (`victory_auditor`) | `239880bf65` | `agent-gates run-pool --gate ail-npu-cpu` + Card 0 W1/W2 | `runId 7e5c7e213dcd7ac9cbc434874b087488` (`exec d37bd04d7058aea5bfbf2a06b8b02fa3`) + `reviewer_final` / `auditor_final` | `PASS` (`VICTORY CONFIRMED` / `APPROVE` / `CLEAN`) |
 | P1 回归（NPU & E2E） | `ecd0621305` / `39a166fe0c` | `tests/p1/test_gdn_block_resident.py -k test_npu_p1_e2e_real_layer0_full_block_prefill_decode_32` & `T1-F6-05` | AgentGates `open_device_window("0")` | `PASS` (`1/1 PASS` `69.17s` + `T1-F6-05 PASS`) |
 | 环境体检 (`Doctor`) | `9402411087`..`8a4b46f8fa` | `python -m runners.doctor --strict-npu --json` | M4 / M5 Window 内部检查 | `PASS` (`python_isolation`, `cann_toolchain`, `hw_native_stack` 全 `PASS`, `dt_count=0`) |
 
@@ -246,18 +247,17 @@
 
 ## 4. Conclusion and human decision / 结论与人工决策
 
-- **Foundation status**: **`READY_FOR_REVIEW`**
+- **Foundation status**: **`ACCEPTED`**（`2026-12-05T06:50:58+08:00`）
   - **P2.0（M0–M3 @ `ecd0621305`）**: **`COMPLETE`** — 已完成 `Qwen/Qwen3.8-27B @ 1d4bf0f2` 规范冻结、`transformers 5.17.0` CPU 参考对拍、Gated FullAttn、FFN/RMSNorm/Residual/TokenIO、GDN 共享执行器、L0–3 真实权重验证与 P1 无回归。
-  - **P2.1（M4 @ `9402411087`，M5 Tiers 1–4 @ `39a166fe0c`，M5 Tier 5 @ `338de94a28`）**: **`COMPLETE`** — 已完成 `851/851` 全量 BF16 文本权重单份加载（`50.10 GiB`）、64 层单请求常驻执行、双参考与逐层数值对拍、32 步连续自回归 Decode、两请求隔离复位、EN/ZH/Python 自然语言生成、`138/138` 严格黑盒 E2E 与 `12/12` Tier 5 对抗加固，全程 Host `VmHWM <= 5.066 GiB << 12 GiB`、Callable `31..35 << 64`、层间 H2D/D2H 均为 `0`。
+  - **P2.1（M4 @ `9402411087`，M5 Tiers 1–4 @ `39a166fe0c`，M5 Tier 5 @ `338de94a28`）**: **`COMPLETE`** — 已完成 `851/851` 全量 BF16 文本权重单份加载（`50.10 GiB`）、64 层单请求常驻执行、双参考与逐层数值对拍、32 步连续自回归 Decode、两请求隔离复位、EN/ZH/Python 自然语言生成、`138/138` 严格黑盒 E2E 与 `12/12` Tier 5 对抗加固，全程 Host `VmHWM <= 7.818 GiB << 12 GiB`、Callable `31..35 << 64`、层间 H2D/D2H 均为 `0`。
 - **Research / Hardware probe status**:
   - `Ascend950DT` (`P0-DT`): **`NOT_RUN`**（主机 `dt_count=0`，`pr_count=3`，按 `AGENTS.md` 非阻塞）。
   - `MULTI-CARD-LIVE` (`npu:1/2`): **`NOT_RUN`**（本轮全部实机测试串行于授权单卡 `Ascend950PR npu:0`）。
 - **Independent reviewer & forensic auditor status**:
   - 里程碑阶段 `M0`–`M4`、`M5 Phase 1`（`39a166fe0c`）均已通过独立 Reviewer（`APPROVE`）、Challenger（`CONFIRM` / `PASS`）与 Forensic Auditor（`CLEAN`）三方验证；
   - `M5 Phase 2` 最终代码修订版 `338de94a28` 已通过 `challenger_t5_r3`（`NO_REMAINING_GAPS`）与 `reviewer_t5_r2`（`APPROVE`，CPU + 全量检查）；
-  - **最终干净修订版闭环验证（`HEAD`，含本 `docs/P2_review.md` 提交）**：将紧随本提交由 **Final Independent Reviewer** 与 **Whole-Project Forensic Auditor** 在干净 `HEAD` 上串行执行 Card 0 真机复测与全项目取证审计，届时向项目负责人汇报最终 `APPROVE` + `CLEAN` 闭环结果。
+  - **最终干净修订版闭环验证（`239880bf65`）**：**已完成闭环 `PASS`**——`reviewer_final` 在 4 个 Card 0 窗口实现 **`161/161 PASS`** 并给出 **`APPROVE`**；`auditor_final` 在 Phase 1–3（含 Card 0 Run 1 Tier 5 `12/12` 与 Run 2 Tier 4 `6/6`）给出 **`CLEAN`**；独立零上下文 `teamwork_victory_auditor`（`02dd5430`）独立重跑 CPU（`make test-cpu 50p/5s`, `130p`, `10p`, `ail-npu-cpu 7e5c7e21`）与 Card 0（`doctor PASS`, Tier 5 `12/12 PASS` `630.12s`, Tier 4 `6/6 PASS` `2480.73s`）后正式给出 **`VICTORY CONFIRMED`**。
 - **Recommended next scope & tradeoffs**:
-  1. 维持当前静态基线（`main @ 38b67695` 保持洁净，不自动合并、不推送远端、不开启 P3 或 MK3）。
-  2. 完成最终干净修订版 Reviewer 复测与 Whole-Project Auditor 全项目审计后，提请项目负责人审阅本回执并决定是否签批 `ACCEPTED` 及授权合入 `main`。
-  3. 后续优化方向提示（非 P2 阻塞项）：当前单卡 Decode 延迟为 `2,710.55 ms/step`（Host Dispatch 占比仅 `0.015%`，耗时集中于 64 层串行 Kernel 执行：GDN `35.13%`、FFN `28.96%`、Norm/Res `25.08%`、FullAttn `10.09%`），可作为后续独立 P3/MK3 性能优化阶段的输入基线。
-- **Human acceptance: `PENDING`**
+  1. 项目负责人已签批 `ACCEPTED` 并授权本地 `ff-only` 合入 `main` 与清理工作树（暂不推送远端，不提前启动 P3 或 MK3）。
+  2. 后续优化方向提示（非 P2 阻塞项）：当前单卡 Decode 延迟为 `2,710.55 ms/step`（Host Dispatch 占比仅 `0.015%`，耗时集中于 64 层串行 Kernel 执行：GDN `35.13%`、FFN `28.96%`、Norm/Res `25.08%`、FullAttn `10.09%`），可作为后续独立 P3/MK3 性能优化阶段的输入基线。
+- **Human acceptance: `ACCEPTED`**（`2026-12-05T06:50:58+08:00`）
