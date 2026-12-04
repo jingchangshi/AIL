@@ -141,6 +141,7 @@ def pytest_configure(config: pytest.Config) -> None:
         "p2_e2e_tier2: P2 E2E Tier 2 boundary and negative tests",
         "p2_e2e_tier3: P2 E2E Tier 3 cross-feature combination tests",
         "p2_e2e_tier4: P2 E2E Tier 4 real-world application scenario tests",
+        "p2_e2e_tier5: P2 E2E Tier 5 white-box adversarial hardening tests",
         "p2_m1: Requires Milestone M1 (PyPTOAttnBlock / PyPTOAttnRunner)",
         "p2_m2: Requires Milestone M2 (PyPTOMlpNormRunner / PyPTOTokenIO)",
         "p2_m3: Requires Milestone M3 (PyPTOGdnSharedExecutor / PyPTODecoderLayerRunner / StreamingCheckpointLoader)",
