@@ -871,8 +871,7 @@ class PyPTOQwen38Runner:
         ):
             if not isinstance(handle, BufferHandle):
                 raise TypeError(f"{name} must be BufferHandle, got {type(handle).__name__}")
-            if not handle.is_valid:
-                raise InvalidBufferHandleError(f"{name} BufferHandle {handle.handle_id!r} is freed/invalid")
+            self._backend._require_live_buffer(handle)
             if tuple(handle.shape) != exp_shape or normalize_dtype_name(handle.dtype) != "bf16":
                 raise UnsupportedShapeError(
                     f"{name} must have shape {exp_shape} and dtype 'bf16', "
@@ -900,8 +899,7 @@ class PyPTOQwen38Runner:
             ):
                 if not isinstance(nh, BufferHandle):
                     raise TypeError(f"{norm_name} must be BufferHandle, got {type(nh).__name__}")
-                if not nh.is_valid:
-                    raise InvalidBufferHandleError(f"{norm_name} BufferHandle {nh.handle_id!r} is freed/invalid")
+                self._backend._require_live_buffer(nh)
                 if tuple(nh.shape) != (cfg.hidden_size,) or normalize_dtype_name(nh.dtype) != "bf16":
                     raise UnsupportedShapeError(
                         f"{norm_name} must have shape {(cfg.hidden_size,)} and dtype 'bf16'"
@@ -913,13 +911,16 @@ class PyPTOQwen38Runner:
             ):
                 if not isinstance(mh, BufferHandle):
                     raise TypeError(f"{mlp_name} must be BufferHandle, got {type(mh).__name__}")
-                if not mh.is_valid:
-                    raise InvalidBufferHandleError(f"{mlp_name} BufferHandle {mh.handle_id!r} is freed/invalid")
+                self._backend._require_live_buffer(mh)
             _validate_resident_mlp_weights(lw.mlp, cfg)
             if isinstance(lw, ResidentGdnLayerWeights):
                 _validate_resident_gdn_weights(lw.linear_attn, cfg.gdn_config)
+                for handle in lw.linear_attn.all_handles():
+                    self._backend._require_live_buffer(handle)
             else:
                 validate_attn_weight_handles(lw.self_attn, cfg)
+                for handle in lw.self_attn.all_handles():
+                    self._backend._require_live_buffer(handle)
 
     def load_weights(
         self,
@@ -933,8 +934,14 @@ class PyPTOQwen38Runner:
         self._require_open()
         if isinstance(weights_or_dir, ResidentModelWeights):
             self._validate_resident_model_weights(weights_or_dir)
+            if weights_or_dir is self._weights:
+                self._weight_load_time_ms = float(weights_or_dir.load_seconds) * 1000.0
+                return weights_or_dir
             if self._owns_weights and self._weights is not None:
-                free_resident_model_weights(self._backend, self._weights)
+                keep_handle_ids = {h.handle_id for h in weights_or_dir.all_handles()}
+                for old_h in self._weights.all_handles():
+                    if old_h.handle_id not in keep_handle_ids and old_h.is_valid:
+                        self._backend.free_buffer(old_h)
             self._weights = weights_or_dir
             self._owns_weights = False
             self._weight_load_time_ms = float(weights_or_dir.load_seconds) * 1000.0

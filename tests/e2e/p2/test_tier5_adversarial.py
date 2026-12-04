@@ -475,8 +475,67 @@ def test_t5_03_runner_failed_reload_preserves_weights_and_validates_resident(
         with pytest.raises(InvalidBufferHandleError):
             runner.load_weights(bad_resident)
         assert runner.weights is loaded
+
+        # R2-1a: Self-aliasing reload preserves weights, ownership, and live execution.
+        reloaded_same = runner.load_weights(loaded)
+        assert reloaded_same is loaded
+        assert runner.weights is loaded
+        assert runner._owns_weights is True
+        assert backend.stats()["active_buffers"] == buf_count_before
+        assert loaded.embed_tokens.is_valid
+        out_same = runner.prefill([1, 2, 3])
+        assert tuple(out_same.shape) == (1, cfg.vocab_size)
+
+        # R2-1b/c: Foreign-backend ResidentModelWeights rejected upfront in load_weights(),
+        # and partial-shared reload only frees unshared old handles.
+        backend2 = _make_cpu_fake_backend(monkeypatch, tmp_path / "b2")
+        runner2 = runner_cls(backend2, cfg, max_seq=160)
+        try:
+            runner2.prepare()
+            with pytest.raises(InvalidBufferHandleError, match="another backend"):
+                runner2.load_weights(loaded)
+            assert runner2.weights is None
+
+            rw2 = runner2.load_weights(model_w2)
+            foreign_layer_bundle = ResidentModelWeights(
+                embed_tokens=rw2.embed_tokens,
+                layers=loaded.layers,
+                final_norm=rw2.final_norm,
+                lm_head=rw2.lm_head,
+                total_bytes=rw2.total_bytes,
+                tensor_count=rw2.tensor_count,
+                load_seconds=0.0,
+            )
+            with pytest.raises(InvalidBufferHandleError, match="another backend"):
+                runner2.load_weights(foreign_layer_bundle)
+            assert runner2.weights is rw2
+
+            alt_embed = backend2.alloc_buffer(
+                BufferSpec((cfg.vocab_size, cfg.hidden_size), "bf16", "weight")
+            )
+            partial_shared = ResidentModelWeights(
+                embed_tokens=alt_embed,
+                layers=rw2.layers,
+                final_norm=rw2.final_norm,
+                lm_head=rw2.lm_head,
+                total_bytes=rw2.total_bytes,
+                tensor_count=rw2.tensor_count,
+                load_seconds=0.0,
+            )
+            runner2.load_weights(partial_shared)
+            assert runner2.weights is partial_shared
+            assert not rw2.embed_tokens.is_valid
+            assert partial_shared.embed_tokens.is_valid
+            assert partial_shared.final_norm.is_valid
+            assert all(h.is_valid for h in partial_shared.layers[0].all_handles())
+            out_partial = runner2.prefill([1, 2])
+            assert tuple(out_partial.shape) == (1, cfg.vocab_size)
+        finally:
+            runner2.close()
+            backend2.close()
     finally:
         runner.close()
+        assert all(not h.is_valid for h in loaded.all_handles())
         backend.close()
 
 

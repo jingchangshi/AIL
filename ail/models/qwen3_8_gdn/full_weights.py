@@ -536,7 +536,7 @@ def inspect_hf_group_range_plan(
         header_len = struct.unpack("<Q", raw_len)[0]
         if header_len <= 0:
             raise ValueError(f"Invalid safetensors header_len={header_len} for {shard}")
-        raw_header = fh_bytes = http_get(base + shard, (8, 8 + header_len - 1))
+        raw_header = http_get(base + shard, (8, 8 + header_len - 1))
         if len(raw_header) != header_len:
             raise RuntimeError(
                 f"Expected {header_len}-byte header for {shard}, got {len(raw_header)} bytes"
