@@ -401,6 +401,7 @@ def qwen3_8_forward_prefill(
     return_all_logits: bool = False,
     gdn_compute_dtype: torch.dtype = torch.float64,
     attn_mlp_compute_dtype: torch.dtype | None = None,
+    gdn_linear_compute_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, Qwen38RequestState]:
     """Run full-model (4-layer LLLA or 64-layer) prefill on CPU and return `(logits, next_state)`."""
     if len(weights.layers) != cfg.num_hidden_layers:
@@ -432,6 +433,7 @@ def qwen3_8_forward_prefill(
                     g_state,
                     gdn_compute_dtype=gdn_compute_dtype,
                     mlp_compute_dtype=attn_mlp_compute_dtype,
+                    gdn_linear_compute_dtype=gdn_linear_compute_dtype,
                 )
                 next_conv[idx] = updated_gdn.conv_state
                 next_rec[idx] = updated_gdn.recurrent_state
@@ -480,6 +482,7 @@ def qwen3_8_forward_decode_step(
     *,
     gdn_compute_dtype: torch.dtype = torch.float64,
     attn_mlp_compute_dtype: torch.dtype | None = None,
+    gdn_linear_compute_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, Qwen38RequestState]:
     """Run one `T=1` autoregressive decode step on CPU and return `(logits [1, vocab], next_state)`."""
     if len(weights.layers) != cfg.num_hidden_layers:
@@ -521,6 +524,7 @@ def qwen3_8_forward_decode_step(
                     g_state,
                     gdn_compute_dtype=gdn_compute_dtype,
                     mlp_compute_dtype=attn_mlp_compute_dtype,
+                    gdn_linear_compute_dtype=gdn_linear_compute_dtype,
                 )
                 next_conv[idx] = updated_gdn.conv_state
                 next_rec[idx] = updated_gdn.recurrent_state
@@ -585,8 +589,10 @@ def eval_tensor_metrics(
 
     a_f = a_cpu.to(torch.float64)
     g_f = g_cpu.to(torch.float64)
-    nan_count = int(torch.isnan(a_f).sum().item())
-    inf_count = int(torch.isinf(a_f).sum().item())
+    nan_mask = torch.isnan(a_f) | torch.isnan(g_f)
+    inf_mask = torch.isinf(a_f) | torch.isinf(g_f)
+    nan_count = int(nan_mask.sum().item())
+    inf_count = int(inf_mask.sum().item())
     nan_inf_count = nan_count + inf_count
 
     diff = (a_f - g_f).abs()
@@ -607,7 +613,7 @@ def eval_tensor_metrics(
         cos_sim = float((torch.dot(a_flat, g_flat) / (a_norm * g_norm)).item())
 
     tol = atol + rtol * g_f.abs()
-    mismatch_mask = (diff > tol) | torch.isnan(a_f) | torch.isinf(a_f)
+    mismatch_mask = (diff > tol) | nan_mask | inf_mask
     mismatch_count = int(mismatch_mask.sum().item())
     numel = int(a_f.numel())
     mismatch_ratio = mismatch_count / max(numel, 1)
@@ -654,6 +660,8 @@ def eval_logits_metrics(
         raise ValueError(f"Logits last dimension must be >= 2, got {tuple(a_cpu.shape)}")
 
     k = thresholds.logits_top_k if top_k is None else top_k
+    if isinstance(k, bool) or not isinstance(k, int) or k <= 0:
+        raise ValueError(f"top_k must be a positive int, got {k!r}")
     k = min(k, a_cpu.shape[-1])
     tensor_metrics = eval_tensor_metrics(
         a_cpu,

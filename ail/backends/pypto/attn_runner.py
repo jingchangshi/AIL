@@ -992,7 +992,7 @@ class PyPTOAttnRunner:
                         pass
                 if self._owns_block:
                     for prog in self._block.registered_programs().values():
-                        if prog.is_registered:
+                        if prog.is_registered and not self._block.is_external_o_proj(prog):
                             try:
                                 self._backend.unregister(prog)
                             except Exception:

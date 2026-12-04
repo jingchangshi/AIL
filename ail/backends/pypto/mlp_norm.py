@@ -827,7 +827,10 @@ class PyPTOMlpNormRunner:
                 padded[:eff].copy_(host_x[start : start + eff])
                 self._backend.copy_h2d(ws.x, padded)
                 h2d_bytes += int(padded.numel() * padded.element_size())
-                res = self._backend.run(prog, [ws.x, w_buf, eff], [ws.out])
+                rmsnorm_args: list[BufferHandle | int] = (
+                    [ws.x, w_buf] if cap == 1 else [ws.x, w_buf, eff]
+                )
+                res = self._backend.run(prog, rmsnorm_args, [ws.out])
                 results.append(res)
                 chunk_out = to_host_torch_tensor(
                     self._backend.copy_d2h(ws.out), expected_shape=(cap, h), expected_dtype="bf16"

@@ -534,7 +534,9 @@ def inspect_hf_group_range_plan(
         if len(raw_len) != 8:
             raise RuntimeError(f"Expected 8-byte header length for {shard}, got {len(raw_len)} bytes")
         header_len = struct.unpack("<Q", raw_len)[0]
-        raw_header = http_get(base + shard, (8, 8 + header_len - 1))
+        if header_len <= 0:
+            raise ValueError(f"Invalid safetensors header_len={header_len} for {shard}")
+        raw_header = fh_bytes = http_get(base + shard, (8, 8 + header_len - 1))
         if len(raw_header) != header_len:
             raise RuntimeError(
                 f"Expected {header_len}-byte header for {shard}, got {len(raw_header)} bytes"
@@ -648,9 +650,16 @@ def fetch_hf_group_range_slice(
             )
 
     tmp_file = out_file.with_suffix(out_file.suffix + ".tmp")
-    torch.save(raw_tensors, tmp_file)
-    tmp_file.replace(out_file)
-    pt_sha256 = hashlib.sha256(out_file.read_bytes()).hexdigest()
+    try:
+        torch.save(raw_tensors, tmp_file)
+        tmp_file.replace(out_file)
+        pt_sha256 = hashlib.sha256(out_file.read_bytes()).hexdigest()
+    finally:
+        if tmp_file.exists():
+            try:
+                tmp_file.unlink()
+            except OSError:
+                pass
 
     manifest: dict[str, Any] = {
         "repo": repo,

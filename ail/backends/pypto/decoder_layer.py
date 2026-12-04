@@ -49,7 +49,12 @@ from ail.contracts.errors import (
 )
 from ail.models.qwen3_8_gdn.config import Qwen38GdnConfig
 from ail.models.qwen3_8_gdn.full_config import QWEN3_8_27B_FULL_CONFIG, Qwen38FullConfig
-from ail.models.qwen3_8_gdn.full_state import DEFAULT_P2_MAX_SEQ, Qwen38RequestState, Qwen38StateSpec
+from ail.models.qwen3_8_gdn.full_state import (
+    DEFAULT_P2_MAX_SEQ,
+    MIN_P2_MAX_SEQ,
+    Qwen38RequestState,
+    Qwen38StateSpec,
+)
 from ail.models.qwen3_8_gdn.full_weights import (
     AttnDecoderLayerWeights,
     DecoderLayerNormWeights,
@@ -1255,30 +1260,49 @@ class PyPTODecoderLayerRunner:
     def gdn_executor(self) -> PyPTOGdnSharedExecutor:
         return self._gdn_executor
 
-    def _ensure_attn_runner(self) -> PyPTOAttnRunner:
-        if self._attn_runner is not None:
-            return self._attn_runner
+    def _ensure_attn_runner(
+        self,
+        *,
+        need_prefill: bool = True,
+        need_decode: bool = True,
+    ) -> PyPTOAttnRunner:
         share_o_proj = self._config.gdn_config.value_width == self._config.q_width
-        self._attn_runner = PyPTOAttnRunner(
-            self._backend,
-            self._config,
-            max_seq=self._max_seq,
-            chunk_tokens=self._chunk_tokens,
-            runtime=self._runtime,
-            o_proj_prefill_program=(
-                self._gdn_executor.out_proj_program("prefill") if share_o_proj else None
-            ),
-            o_proj_decode_program=(
-                self._gdn_executor.out_proj_program("decode") if share_o_proj else None
-            ),
-            owns_backend=False,
-        )
+        if self._attn_runner is None:
+            self._attn_runner = PyPTOAttnRunner(
+                self._backend,
+                self._config,
+                max_seq=self._max_seq,
+                chunk_tokens=self._chunk_tokens,
+                runtime=self._runtime,
+                o_proj_prefill_program=(
+                    self._gdn_executor.out_proj_program("prefill")
+                    if (share_o_proj and need_prefill)
+                    else None
+                ),
+                o_proj_decode_program=(
+                    self._gdn_executor.out_proj_program("decode")
+                    if (share_o_proj and need_decode)
+                    else None
+                ),
+                owns_backend=False,
+            )
+            return self._attn_runner
+        if share_o_proj:
+            blk = self._attn_runner.block
+            if need_prefill and blk._external_o_proj_prefill is None:
+                blk.set_external_o_proj(
+                    prefill=self._gdn_executor.out_proj_program("prefill")
+                )
+            if need_decode and blk._external_o_proj_decode is None:
+                blk.set_external_o_proj(
+                    decode=self._gdn_executor.out_proj_program("decode")
+                )
         return self._attn_runner
 
     @property
     def attn_runner(self) -> PyPTOAttnRunner:
         self._require_open()
-        return self._ensure_attn_runner()
+        return self._ensure_attn_runner(need_prefill=True, need_decode=True)
 
     def _require_open(self) -> None:
         if self._closed:
@@ -1311,7 +1335,9 @@ class PyPTODecoderLayerRunner:
         ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
         self._mlp_norm.prepare_prefill(self._chunk_tokens)
         self._gdn_executor.prepare_prefill()
-        self._ensure_attn_runner().prepare_prefill(chunk_tokens=self._chunk_tokens, max_seq=ms)
+        self._ensure_attn_runner(need_prefill=True, need_decode=False).prepare_prefill(
+            chunk_tokens=self._chunk_tokens, max_seq=ms
+        )
         self._ensure_activation_buffers(self._chunk_tokens)
 
     def prepare_decode(self, *, max_seq: int | None = None) -> None:
@@ -1319,7 +1345,7 @@ class PyPTODecoderLayerRunner:
         ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
         self._mlp_norm.prepare_decode()
         self._gdn_executor.prepare_decode()
-        self._ensure_attn_runner().prepare_decode(max_seq=ms)
+        self._ensure_attn_runner(need_prefill=False, need_decode=True).prepare_decode(max_seq=ms)
         self._ensure_activation_buffers(1)
 
     def prepare(self, *, prefill: bool = True, decode: bool = True, max_seq: int | None = None) -> None:
@@ -1357,6 +1383,14 @@ class PyPTODecoderLayerRunner:
             if lt not in ("linear_attention", "full_attention"):
                 raise ValueError(f"Unsupported layer_type {lt!r}")
         ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
+        if ms < MIN_P2_MAX_SEQ:
+            raise ValueError(
+                f"max_seq must be an int >= {MIN_P2_MAX_SEQ} (128 prefill + 32 decode), got {ms!r}"
+            )
+        if ms > self._config.max_position_embeddings:
+            raise ValueError(
+                f"max_seq ({ms}) exceeds max_position_embeddings ({self._config.max_position_embeddings})"
+            )
 
         gdn_spec = GdnStateSpec.from_config(
             self._config.gdn_config, conv_dtype=torch.float32, recurrent_dtype=torch.float32
@@ -1949,25 +1983,56 @@ class PyPTODecoderLayerRunner:
         self._require_open()
         cfg = self._config
         ct = self._chunk_tokens
-        res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
-
         owns_kv = False
+        k_buf: BufferHandle | None = None
+        v_buf: BufferHandle | None = None
+        res_w: ResidentAttnLayerWeights | None = None
+        owns_w = False
         if isinstance(k_cache, BufferHandle) and isinstance(v_cache, BufferHandle):
+            if not k_cache.is_valid or not v_cache.is_valid:
+                raise InvalidBufferHandleError("KV cache BufferHandle is freed/invalid")
+            if len(k_cache.shape) != 3 or len(v_cache.shape) != 3:
+                raise UnsupportedShapeError(
+                    f"KV cache must have 3D shape [max_seq, {cfg.num_key_value_heads}, {cfg.head_dim}], "
+                    f"got k={tuple(k_cache.shape)} v={tuple(v_cache.shape)}"
+                )
+            max_seq = int(k_cache.shape[0])
+            kv_shape = (max_seq, cfg.num_key_value_heads, cfg.head_dim)
+            if (
+                max_seq <= 0
+                or tuple(k_cache.shape) != kv_shape
+                or tuple(v_cache.shape) != kv_shape
+                or normalize_dtype_name(k_cache.dtype) != "bf16"
+                or normalize_dtype_name(v_cache.dtype) != "bf16"
+            ):
+                raise UnsupportedShapeError(
+                    f"KV cache BufferHandles must have shape ({max_seq}>0, {cfg.num_key_value_heads}, {cfg.head_dim}) bf16"
+                )
             k_buf = k_cache
             v_buf = v_cache
-            max_seq = int(k_buf.shape[0])
         elif isinstance(k_cache, torch.Tensor) and isinstance(v_cache, torch.Tensor):
+            if k_cache.ndim != 3 or v_cache.ndim != 3 or int(k_cache.shape[0]) <= 0:
+                raise UnsupportedShapeError(
+                    f"KV cache tensors must have 3D shape [max_seq>0, {cfg.num_key_value_heads}, {cfg.head_dim}], "
+                    f"got k={tuple(k_cache.shape)} v={tuple(v_cache.shape)}"
+                )
             max_seq = int(k_cache.shape[0])
             kv_shape = (max_seq, cfg.num_key_value_heads, cfg.head_dim)
             k_host = to_host_torch_tensor(k_cache, expected_shape=kv_shape, expected_dtype="bf16")
             v_host = to_host_torch_tensor(v_cache, expected_shape=kv_shape, expected_dtype="bf16")
             k_buf = self._backend.alloc_buffer(BufferSpec(kv_shape, "bf16", "state"), init_data=k_host)
-            v_buf = self._backend.alloc_buffer(BufferSpec(kv_shape, "bf16", "state"), init_data=v_host)
+            try:
+                v_buf = self._backend.alloc_buffer(BufferSpec(kv_shape, "bf16", "state"), init_data=v_host)
+            except Exception:
+                if k_buf.is_valid:
+                    self._backend.free_buffer(k_buf)
+                raise
             owns_kv = True
         else:
             raise TypeError("k_cache and v_cache must both be BufferHandles or both be torch.Tensors")
 
         try:
+            res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
             if isinstance(seq_pos, bool) or not isinstance(seq_pos, int) or seq_pos < 0:
                 raise UnsupportedShapeError(f"seq_pos must be non-negative int, got {seq_pos!r}")
             if isinstance(x, BufferHandle):
@@ -2124,12 +2189,12 @@ class PyPTODecoderLayerRunner:
                 },
             )
         finally:
-            if owns_w:
+            if owns_w and res_w is not None:
                 free_resident_layer_weights(self._backend, res_w)
             if owns_kv:
-                if k_buf.is_valid:
+                if k_buf is not None and k_buf.is_valid:
                     self._backend.free_buffer(k_buf)
-                if v_buf.is_valid:
+                if v_buf is not None and v_buf.is_valid:
                     self._backend.free_buffer(v_buf)
 
     def run_attn_layer_decode_step(
@@ -2146,7 +2211,27 @@ class PyPTODecoderLayerRunner:
         self._require_open()
         if isinstance(seq_pos, bool) or not isinstance(seq_pos, int) or seq_pos < 0:
             raise UnsupportedShapeError(f"seq_pos must be non-negative int, got {seq_pos!r}")
+        if not isinstance(k_cache, BufferHandle) or not isinstance(v_cache, BufferHandle):
+            raise TypeError("k_cache and v_cache must be BufferHandles")
+        if not k_cache.is_valid or not v_cache.is_valid:
+            raise InvalidBufferHandleError("KV cache BufferHandle is freed/invalid")
+        if len(k_cache.shape) != 3 or len(v_cache.shape) != 3:
+            raise UnsupportedShapeError(
+                f"KV cache must have 3D shape [max_seq, {self._config.num_key_value_heads}, {self._config.head_dim}], "
+                f"got k={tuple(k_cache.shape)} v={tuple(v_cache.shape)}"
+            )
         max_seq = int(k_cache.shape[0])
+        kv_shape = (max_seq, self._config.num_key_value_heads, self._config.head_dim)
+        if (
+            max_seq <= 0
+            or tuple(k_cache.shape) != kv_shape
+            or tuple(v_cache.shape) != kv_shape
+            or normalize_dtype_name(k_cache.dtype) != "bf16"
+            or normalize_dtype_name(v_cache.dtype) != "bf16"
+        ):
+            raise UnsupportedShapeError(
+                f"KV cache BufferHandles must have shape ({max_seq}>0, {self._config.num_key_value_heads}, {self._config.head_dim}) bf16"
+            )
         if seq_pos + 1 > max_seq:
             raise UnsupportedShapeError(
                 f"KV cache capacity exceeded: seq_pos={seq_pos} + 1 > max_seq={max_seq}"

@@ -636,10 +636,25 @@ class P21FullModelDualReferenceContract:
     def evaluate_64l_hidden_layers(
         self,
         per_layer_metrics: Sequence[Mapping[str, object]],
+        *,
+        expected_layers: int | None = 64,
     ) -> dict[str, object]:
         """Validate all 64 layers (rel_l2, cos_sim, nan_inf) and L0..L3 mismatch_ratio <= 1e-3."""
         if not per_layer_metrics:
             raise ValueError("per_layer_metrics must be non-empty")
+        if expected_layers is not None:
+            if (
+                isinstance(expected_layers, bool)
+                or not isinstance(expected_layers, int)
+                or expected_layers <= 0
+            ):
+                raise ValueError(
+                    f"expected_layers must be a positive int or None, got {expected_layers!r}"
+                )
+            if len(per_layer_metrics) != expected_layers:
+                raise ValueError(
+                    f"Expected {expected_layers} layer metric entries, got {len(per_layer_metrics)}"
+                )
         layer_rows: list[dict[str, object]] = []
         failed_layers: list[int] = []
         for idx, m in enumerate(per_layer_metrics):

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import gc
 import hashlib
 import json
+import math
 from pathlib import Path
 import struct
 import time
@@ -168,6 +169,17 @@ def _read_safetensors_tensor(loc: SafetensorsTensorLocation) -> torch.Tensor:
     torch_dtype = _SAFETENSOR_TORCH_DTYPES.get(loc.dtype_str)
     if torch_dtype is None:
         raise ValueError(f"Unsupported safetensors dtype {loc.dtype_str!r} for {loc.name!r}")
+    if any(isinstance(d, bool) or not isinstance(d, int) or d <= 0 for d in loc.shape):
+        raise ValueError(
+            f"Invalid non-positive shape {loc.shape!r} for safetensors tensor {loc.name!r}"
+        )
+    elem_size = torch.empty((), dtype=torch_dtype).element_size()
+    expected_nbytes = math.prod(loc.shape) * elem_size
+    if loc.nbytes <= 0 or loc.nbytes != expected_nbytes:
+        raise ValueError(
+            f"Safetensors span {loc.nbytes} B != expected {expected_nbytes} B "
+            f"for {loc.name!r} (shape={loc.shape}, dtype={loc.dtype_str!r})"
+        )
     raw = bytearray(loc.nbytes)
     with loc.shard_path.open("rb") as fh:
         fh.seek(8 + loc.header_len + loc.start)
@@ -241,7 +253,7 @@ def load_cached_layer0_gdn_weights(
     cfg: Qwen38FullConfig = QWEN3_8_27B_FULL_CONFIG,
     verify_sha256: bool = True,
     expected_repo: str = QWEN3_8_27B_BF16_REPO,
-    expected_revision: str = QWEN3_8_27B_BF16_REVISION,
+    expected_revision: str | None = QWEN3_8_27B_BF16_REVISION,
 ) -> GdnLayerWeights:
     """Load and verify cached Layer 0 GDN BF16 weights against its manifest."""
     pt_file = Path(pt_path)
@@ -270,7 +282,7 @@ def load_cached_layer0_gdn_weights(
             raise ValueError(
                 f"Manifest repo mismatch: got {manifest.get('repo')!r}, expected {expected_repo!r}"
             )
-        if manifest.get("revision") != expected_revision:
+        if expected_revision is not None and manifest.get("revision") != expected_revision:
             raise ValueError(
                 f"Manifest revision mismatch: got {manifest.get('revision')!r}, "
                 f"expected {expected_revision!r}"
@@ -820,15 +832,31 @@ class StreamingSafetensorsLoader:
                 if not isinstance(raw_info, dict):
                     raise ValueError(f"Invalid header entry for {key!r} in {shard_path}")
                 dtype_str = str(raw_info.get("dtype", ""))
+                torch_dtype = _SAFETENSOR_TORCH_DTYPES.get(dtype_str)
+                if torch_dtype is None:
+                    raise ValueError(
+                        f"Unsupported safetensors dtype {dtype_str!r} for {key!r} in {shard_path}"
+                    )
                 shape_raw = raw_info.get("shape")
                 offsets_raw = raw_info.get("data_offsets")
                 if not isinstance(shape_raw, list) or not isinstance(offsets_raw, list) or len(offsets_raw) != 2:
                     raise ValueError(f"Malformed shape/data_offsets for {key!r} in {shard_path}")
+                if any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape_raw):
+                    raise ValueError(f"Invalid negative/non-int shape {shape_raw!r} for {key!r} in {shard_path}")
+                if any(isinstance(o, bool) or not isinstance(o, int) for o in offsets_raw):
+                    raise ValueError(f"Invalid non-int data_offsets {offsets_raw!r} for {key!r} in {shard_path}")
                 shape = tuple(int(d) for d in shape_raw)
                 start, end = int(offsets_raw[0]), int(offsets_raw[1])
                 if start < 0 or end < start or 8 + header_len + end > file_size:
                     raise ValueError(
                         f"Out-of-bounds data_offsets [{start}, {end}) for {key!r} in {shard_path}"
+                    )
+                elem_size = torch.empty((), dtype=torch_dtype).element_size()
+                expected_nbytes = math.prod(shape) * elem_size
+                if end - start != expected_nbytes or expected_nbytes == 0:
+                    raise ValueError(
+                        f"Invalid data_offsets [{start}, {end}) (span={end - start} B) for {key!r} "
+                        f"with shape={shape} dtype={dtype_str!r} (expected {expected_nbytes} B > 0) in {shard_path}"
                     )
                 if key in locations:
                     raise ValueError(f"Duplicate text tensor {key!r} across safetensors shards")
@@ -1221,11 +1249,7 @@ class StreamingSafetensorsLoader:
                         l0_path,
                         cfg=self._cfg,
                         verify_sha256=self._verify_cached_sha256,
-                        expected_revision=(
-                            self._expected_revision
-                            if self._expected_revision is not None
-                            else QWEN3_8_27B_BF16_REVISION
-                        ),
+                        expected_revision=self._expected_revision,
                     )
                     for short_k, t in gdn_w.as_dict().items():
                         raw[gdn_prefix + short_k] = t

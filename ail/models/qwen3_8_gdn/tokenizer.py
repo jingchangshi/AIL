@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
+import operator
 from pathlib import Path
 import re
 import unicodedata
@@ -395,7 +396,11 @@ class Qwen38Tokenizer:
                 byte_buf.clear()
 
         for raw_id in token_ids:
-            tid = int(raw_id)
+            if isinstance(raw_id, bool) or isinstance(raw_id, float):
+                raise TypeError(
+                    f"token_ids must contain integer IDs, got {type(raw_id).__name__}"
+                )
+            tid = operator.index(raw_id)
             if skip_special_tokens and tid in self.special_token_ids:
                 continue
             if tid in self._id_to_added:

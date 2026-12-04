@@ -1126,6 +1126,48 @@ class PyPTOAttnBlock:
                 unique[prog.program_id] = prog
         return unique
 
+    def has_prefill_programs(
+        self,
+        *,
+        chunk_tokens: int = ATTN_PREFILL_CHUNK_TOKENS,
+        max_seq: int = 512,
+    ) -> bool:
+        cached = self._prefill_programs.get((chunk_tokens, max_seq))
+        return cached is not None and all(p.is_registered for p in cached.all_programs())
+
+    def has_decode_programs(self, *, max_seq: int = 512) -> bool:
+        cached = self._decode_programs.get(max_seq)
+        return cached is not None and all(p.is_registered for p in cached.all_programs())
+
+    def has_any_prefill_programs(self, *, chunk_tokens: int = ATTN_PREFILL_CHUNK_TOKENS) -> bool:
+        return any(
+            ct == chunk_tokens and all(p.is_registered for p in st.all_programs())
+            for (ct, _), st in self._prefill_programs.items()
+        )
+
+    def has_any_decode_programs(self) -> bool:
+        return any(
+            all(p.is_registered for p in st.all_programs())
+            for st in self._decode_programs.values()
+        )
+
+    def is_external_o_proj(self, program: CompiledProgramHandle) -> bool:
+        return (
+            program is self._external_o_proj_prefill
+            or program is self._external_o_proj_decode
+        )
+
+    def set_external_o_proj(
+        self,
+        *,
+        prefill: CompiledProgramHandle | None = None,
+        decode: CompiledProgramHandle | None = None,
+    ) -> None:
+        if prefill is not None:
+            self._external_o_proj_prefill = prefill
+        if decode is not None:
+            self._external_o_proj_decode = decode
+
     def o_proj_program(
         self,
         mode: Literal["prefill", "decode"],

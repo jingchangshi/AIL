@@ -12,6 +12,7 @@ import time
 
 import torch
 
+from ail.backends.pypto.attn_runner import validate_attn_weight_handles
 from ail.backends.pypto.backend import PyPTOBackend, _resolve_runtime_name
 from ail.backends.pypto.checkpoint import (
     ResidentAttnLayerWeights,
@@ -24,8 +25,11 @@ from ail.backends.pypto.decoder_layer import (
     DEFAULT_DECODER_CHUNK_TOKENS,
     HybridDeviceState,
     PyPTODecoderLayerRunner,
+    _validate_resident_gdn_weights,
     alloc_decoder_layer_weights,
 )
+from ail.backends.pypto.dtypes import normalize_dtype_name
+from ail.backends.pypto.mlp_norm import _validate_resident_mlp_weights
 from ail.backends.pypto.p2_contracts import (
     MAX_REGISTERED_CALLABLE_IDS,
     SharedActivationWorkspaceSpec,
@@ -37,7 +41,13 @@ from ail.contracts.backend import (
     CompiledProgramHandle,
     ExecutionResult,
 )
-from ail.contracts.errors import BackendError, CompilationError, DevicePoisonedError
+from ail.contracts.errors import (
+    BackendError,
+    CompilationError,
+    DevicePoisonedError,
+    InvalidBufferHandleError,
+    UnsupportedShapeError,
+)
 from ail.models.qwen3_8_gdn.full_config import QWEN3_8_27B_FULL_CONFIG, Qwen38FullConfig
 from ail.models.qwen3_8_gdn.full_state import DEFAULT_P2_MAX_SEQ, MIN_P2_MAX_SEQ
 from ail.models.qwen3_8_gdn.full_weights import (
@@ -236,6 +246,11 @@ def _query_scoped_npu_hbm_info(
         r"Process id\s*:\s*(\d+)\s+Process name\s*:\s*(.*?)\s+Process memory\(MB\)\s*:\s*(\d+)"
     )
     proc_matches = list(proc_line_re.finditer(proc_out))
+    if not proc_matches and "no process in device" not in proc_out.lower():
+        raise BackendError(
+            f"Unable to parse process occupancy from scoped `npu-smi info -t proc-mem -i {npu_id}`: "
+            f"{proc_out.strip()!r}"
+        )
     proc_count = len(proc_matches)
     proc_mem_mb = sum(int(m.group(3)) for m in proc_matches)
 
@@ -649,6 +664,107 @@ class PyPTOQwen38Runner:
     def registered_callable_count(self) -> int:
         return len(self.registered_programs())
 
+    def _backend_registered_callable_count(self) -> int:
+        backend_programs = getattr(self._backend, "_programs", {})
+        backend_count = sum(
+            1
+            for rec in backend_programs.values()
+            if rec.registration_handle is not None
+            and not getattr(rec.registration_handle, "closed", False)
+        )
+        return max(self.registered_callable_count(), backend_count)
+
+    def _estimate_additional_callables(
+        self,
+        *,
+        max_seq: int,
+        need_prefill: bool,
+        need_decode: bool,
+        include_batched_lm_head: bool = False,
+    ) -> int:
+        est = 0
+        ct = self._chunk_tokens
+        mlp_norm = self._decoder_runner.mlp_norm_runner
+        gdn_exec = self._decoder_runner.gdn_executor
+        attn_runner = self._decoder_runner._attn_runner
+        share_o_proj = self._config.gdn_config.value_width == self._config.q_width
+
+        if mlp_norm._residual_program is None or not mlp_norm._residual_program.is_registered:
+            est += 1
+        if mlp_norm._swiglu_program is None or not mlp_norm._swiglu_program.is_registered:
+            est += 1
+        if need_prefill:
+            mp = mlp_norm._mode_programs.get(ct)
+            if mp is None or not all(
+                p.is_registered for p in (mp.rmsnorm_zc, mp.gate_up_linear, mp.down_linear)
+            ):
+                est += 3
+            gs = gdn_exec._stage_programs.get((ct, gdn_exec._core_out_dtype))
+            if gs is None or not all(p.is_registered for p in gs.all_programs()):
+                est += 7
+            if attn_runner is None:
+                est += 4 if share_o_proj else 5
+            elif not attn_runner.block.has_prefill_programs(chunk_tokens=ct, max_seq=max_seq):
+                if attn_runner.block.has_any_prefill_programs(chunk_tokens=ct):
+                    est += 2
+                else:
+                    est += 4 if share_o_proj else 5
+        if need_decode:
+            mp_d = mlp_norm._mode_programs.get(1)
+            if mp_d is None or not all(
+                p.is_registered for p in (mp_d.rmsnorm_zc, mp_d.gate_up_linear, mp_d.down_linear)
+            ):
+                est += 3
+            gs_d = gdn_exec._stage_programs.get((1, gdn_exec._core_out_dtype))
+            if gs_d is None or not all(p.is_registered for p in gs_d.all_programs()):
+                est += 7
+            if attn_runner is None:
+                est += 4 if share_o_proj else 5
+            elif not attn_runner.block.has_decode_programs(max_seq=max_seq):
+                if attn_runner.block.has_any_decode_programs():
+                    est += 2
+                else:
+                    est += 4 if share_o_proj else 5
+
+        if self._token_io._embed_program is None or not self._token_io._embed_program.is_registered:
+            est += 1
+        if self._token_io._lm_head_t1_program is None or not self._token_io._lm_head_t1_program.is_registered:
+            est += 1
+        if include_batched_lm_head and (
+            self._token_io._lm_head_batch_program is None
+            or not self._token_io._lm_head_batch_program.is_registered
+        ):
+            est += 1
+        return est
+
+    def _enforce_callable_budget(
+        self,
+        *,
+        max_seq: int,
+        need_prefill: bool,
+        need_decode: bool,
+        include_batched_lm_head: bool = False,
+    ) -> None:
+        current = self._backend_registered_callable_count()
+        needed = self._estimate_additional_callables(
+            max_seq=max_seq,
+            need_prefill=need_prefill,
+            need_decode=need_decode,
+            include_batched_lm_head=include_batched_lm_head,
+        )
+        if current >= MAX_REGISTERED_CALLABLE_IDS or (current + needed) >= MAX_REGISTERED_CALLABLE_IDS:
+            raise CompilationError(
+                f"Callable budget exceeded: current={current} + additional={needed} "
+                f">= MAX_REGISTERED_CALLABLE_IDS={MAX_REGISTERED_CALLABLE_IDS} (max_seq={max_seq})"
+            )
+
+    def _assert_callable_budget_after_prepare(self) -> None:
+        cid_count = self._backend_registered_callable_count()
+        if cid_count >= MAX_REGISTERED_CALLABLE_IDS:
+            raise CompilationError(
+                f"Registered callable count {cid_count} violates MAX_REGISTERED_CALLABLE_IDS={MAX_REGISTERED_CALLABLE_IDS}"
+            )
+
     def alloc_state(self, *, max_seq: int | None = None) -> HybridDeviceState:
         """Allocate a resident device state for one request (48 GDN + 16 KV)."""
         self._require_open()
@@ -658,6 +774,18 @@ class PyPTOQwen38Runner:
         if ms > self._config.max_position_embeddings:
             raise ValueError(
                 f"max_seq ({ms}) exceeds max_position_embeddings ({self._config.max_position_embeddings})"
+            )
+        attn_runner = self._decoder_runner._attn_runner
+        already_has_ms = attn_runner is not None and (
+            attn_runner.block.has_decode_programs(max_seq=ms)
+            or attn_runner.block.has_prefill_programs(chunk_tokens=self._chunk_tokens, max_seq=ms)
+        )
+        if not already_has_ms:
+            self._enforce_callable_budget(
+                max_seq=ms,
+                need_prefill=False,
+                need_decode=True,
+                include_batched_lm_head=False,
             )
         return self._decoder_runner.alloc_model_state(self._config.layer_types, max_seq=ms)
 
@@ -687,6 +815,12 @@ class PyPTOQwen38Runner:
     ) -> None:
         """Compile & register all shared callables (`<= 31` core) and allocate resident state."""
         self._require_open()
+        self._enforce_callable_budget(
+            max_seq=self._max_seq,
+            need_prefill=prefill,
+            need_decode=decode,
+            include_batched_lm_head=include_batched_lm_head,
+        )
         t0 = time.perf_counter()
         self._decoder_runner.prepare(prefill=prefill, decode=decode, max_seq=self._max_seq)
         self._token_io.prepare(include_batched_lm_head=include_batched_lm_head)
@@ -697,14 +831,11 @@ class PyPTOQwen38Runner:
         self._ensure_default_state()
         self._compile_and_register_time_ms += (time.perf_counter() - t0) * 1000.0
         self._prepared = True
-        cid_count = self.registered_callable_count()
-        if cid_count >= MAX_REGISTERED_CALLABLE_IDS:
-            raise CompilationError(
-                f"Registered callable count {cid_count} violates MAX_REGISTERED_CALLABLE_IDS={MAX_REGISTERED_CALLABLE_IDS}"
-            )
+        self._assert_callable_budget_after_prepare()
 
     def check_hbm_preflight(self) -> LiveHbmInfo | None:
         """Verify live free HBM on target NPU suffices for resident weights + states + margin."""
+        self._require_open()
         info = self._query_live_hbm()
         if info is None:
             return None
@@ -731,6 +862,65 @@ class PyPTOQwen38Runner:
             )
         return info
 
+    def _validate_resident_model_weights(self, res_weights: ResidentModelWeights) -> None:
+        cfg = self._config
+        for name, handle, exp_shape in (
+            ("embed_tokens", res_weights.embed_tokens, (cfg.vocab_size, cfg.hidden_size)),
+            ("final_norm", res_weights.final_norm, (cfg.hidden_size,)),
+            ("lm_head", res_weights.lm_head, (cfg.vocab_size, cfg.hidden_size)),
+        ):
+            if not isinstance(handle, BufferHandle):
+                raise TypeError(f"{name} must be BufferHandle, got {type(handle).__name__}")
+            if not handle.is_valid:
+                raise InvalidBufferHandleError(f"{name} BufferHandle {handle.handle_id!r} is freed/invalid")
+            if tuple(handle.shape) != exp_shape or normalize_dtype_name(handle.dtype) != "bf16":
+                raise UnsupportedShapeError(
+                    f"{name} must have shape {exp_shape} and dtype 'bf16', "
+                    f"got shape={tuple(handle.shape)} dtype={handle.dtype!r}"
+                )
+        if len(res_weights.layers) != cfg.num_hidden_layers:
+            raise ValueError(
+                f"ResidentModelWeights has {len(res_weights.layers)} layers, "
+                f"expected {cfg.num_hidden_layers}"
+            )
+        for idx, (ltype, lw) in enumerate(zip(cfg.layer_types, res_weights.layers)):
+            if ltype == "linear_attention":
+                if not isinstance(lw, ResidentGdnLayerWeights):
+                    raise TypeError(
+                        f"Layer {idx} expects ResidentGdnLayerWeights, got {type(lw).__name__}"
+                    )
+            else:
+                if not isinstance(lw, ResidentAttnLayerWeights):
+                    raise TypeError(
+                        f"Layer {idx} expects ResidentAttnLayerWeights, got {type(lw).__name__}"
+                    )
+            for norm_name, nh in (
+                (f"layer_{idx}.input_layernorm", lw.norms.input_layernorm),
+                (f"layer_{idx}.post_attention_layernorm", lw.norms.post_attention_layernorm),
+            ):
+                if not isinstance(nh, BufferHandle):
+                    raise TypeError(f"{norm_name} must be BufferHandle, got {type(nh).__name__}")
+                if not nh.is_valid:
+                    raise InvalidBufferHandleError(f"{norm_name} BufferHandle {nh.handle_id!r} is freed/invalid")
+                if tuple(nh.shape) != (cfg.hidden_size,) or normalize_dtype_name(nh.dtype) != "bf16":
+                    raise UnsupportedShapeError(
+                        f"{norm_name} must have shape {(cfg.hidden_size,)} and dtype 'bf16'"
+                    )
+            for mlp_name, mh in (
+                (f"layer_{idx}.mlp.gate_proj", lw.mlp.gate_proj),
+                (f"layer_{idx}.mlp.up_proj", lw.mlp.up_proj),
+                (f"layer_{idx}.mlp.down_proj", lw.mlp.down_proj),
+            ):
+                if not isinstance(mh, BufferHandle):
+                    raise TypeError(f"{mlp_name} must be BufferHandle, got {type(mh).__name__}")
+                if not mh.is_valid:
+                    raise InvalidBufferHandleError(f"{mlp_name} BufferHandle {mh.handle_id!r} is freed/invalid")
+            _validate_resident_mlp_weights(lw.mlp, cfg)
+            if isinstance(lw, ResidentGdnLayerWeights):
+                _validate_resident_gdn_weights(lw.linear_attn, cfg.gdn_config)
+            else:
+                validate_attn_weight_handles(lw.self_attn, cfg)
+
     def load_weights(
         self,
         weights_or_dir: str | Path | ResidentModelWeights | Qwen38ModelWeights,
@@ -742,11 +932,7 @@ class PyPTOQwen38Runner:
         """Validate and load all 64-layer text weights into resident HBM (with HBM preflight)."""
         self._require_open()
         if isinstance(weights_or_dir, ResidentModelWeights):
-            if len(weights_or_dir.layers) != self._config.num_hidden_layers:
-                raise ValueError(
-                    f"ResidentModelWeights has {len(weights_or_dir.layers)} layers, "
-                    f"expected {self._config.num_hidden_layers}"
-                )
+            self._validate_resident_model_weights(weights_or_dir)
             if self._owns_weights and self._weights is not None:
                 free_resident_model_weights(self._backend, self._weights)
             self._weights = weights_or_dir
@@ -754,39 +940,64 @@ class PyPTOQwen38Runner:
             self._weight_load_time_ms = float(weights_or_dir.load_seconds) * 1000.0
             return weights_or_dir
 
-        if self._owns_weights and self._weights is not None:
-            free_resident_model_weights(self._backend, self._weights)
-            self._weights = None
-            self._owns_weights = False
-
-        hbm_before = self.check_hbm_preflight()
-        self._hbm_before_load = hbm_before
-
-        t0 = time.perf_counter()
         if isinstance(weights_or_dir, Qwen38ModelWeights):
+            if len(weights_or_dir.layers) != self._config.num_hidden_layers:
+                raise ValueError(
+                    f"weights.layers length ({len(weights_or_dir.layers)}) != "
+                    f"num_hidden_layers ({self._config.num_hidden_layers})"
+                )
+            hbm_before = self.check_hbm_preflight()
+            t0 = time.perf_counter()
             res_weights = _alloc_model_weights_from_host(
                 self._backend, weights_or_dir, self._config
             )
-        elif isinstance(weights_or_dir, (str, Path)):
-            wdir = Path(weights_or_dir)
-            if not wdir.is_dir():
-                raise FileNotFoundError(f"Weights directory not found: {wdir}")
-            loader = StreamingCheckpointLoader(
-                wdir,
-                self._config,
-                expected_revision=expected_revision,
-                verify_cached_sha256=verify_sha256,
-            )
-            res_weights = loader.stream_model_to_device(
-                self._backend,
-                validate_full_inventory=validate_full_inventory,
-            )
-        else:
+            if self._owns_weights and self._weights is not None:
+                try:
+                    free_resident_model_weights(self._backend, self._weights)
+                except Exception:
+                    free_resident_model_weights(self._backend, res_weights)
+                    raise
+            self._hbm_before_load = hbm_before
+            self._weight_load_time_ms = (time.perf_counter() - t0) * 1000.0
+            self._weights = res_weights
+            self._owns_weights = True
+            self._hbm_after_load = self._query_live_hbm()
+            return res_weights
+
+        if not isinstance(weights_or_dir, (str, Path)):
             raise TypeError(
                 "weights_or_dir must be Path/str, Qwen38ModelWeights, or ResidentModelWeights, "
                 f"got {type(weights_or_dir).__name__}"
             )
 
+        wdir = Path(weights_or_dir)
+        if not wdir.is_dir():
+            raise FileNotFoundError(f"Weights directory not found: {wdir}")
+        loader = StreamingCheckpointLoader(
+            wdir,
+            self._config,
+            expected_revision=expected_revision,
+            verify_cached_sha256=verify_sha256,
+        )
+        loader._ensure_indexed()
+        if validate_full_inventory:
+            loader.validate_full_text_inventory()
+
+        hbm_before = self.check_hbm_preflight()
+        self._hbm_before_load = hbm_before
+
+        # Free previously owned resident weights only after pre-validation and HBM preflight pass,
+        # so 50 GiB reloads do not exceed 128 GiB HBM while preserving weights on preflight failure.
+        if self._owns_weights and self._weights is not None:
+            free_resident_model_weights(self._backend, self._weights)
+            self._weights = None
+            self._owns_weights = False
+
+        t0 = time.perf_counter()
+        res_weights = loader.stream_model_to_device(
+            self._backend,
+            validate_full_inventory=validate_full_inventory,
+        )
         self._weight_load_time_ms = (time.perf_counter() - t0) * 1000.0
         self._weights = res_weights
         self._owns_weights = True
@@ -1061,12 +1272,22 @@ class PyPTOQwen38Runner:
 
         ct = self._chunk_tokens
         full_end = (seq_len // ct) * ct
-        if full_end > 0:
+        need_prefill = full_end > 0
+        need_decode = full_end < seq_len
+        need_batched_lm_head = return_all_logits and full_end > 0
+        self._enforce_callable_budget(
+            max_seq=target_state.max_seq,
+            need_prefill=need_prefill,
+            need_decode=need_decode,
+            include_batched_lm_head=need_batched_lm_head,
+        )
+        if need_prefill:
             self._decoder_runner.prepare_prefill(max_seq=target_state.max_seq)
-        if full_end < seq_len:
+        if need_decode:
             self._decoder_runner.prepare_decode(max_seq=target_state.max_seq)
-        self._token_io.prepare(include_batched_lm_head=(return_all_logits and full_end > 0))
+        self._token_io.prepare(include_batched_lm_head=need_batched_lm_head)
         self._prepared = True
+        self._assert_callable_budget_after_prepare()
 
         ids_t = torch.tensor(ids_list, dtype=torch.int32)
         chunk_slices: list[torch.Tensor] = []
@@ -1183,9 +1404,16 @@ class PyPTOQwen38Runner:
             raise
 
         self._validate_and_check_state_capacity(target_state, 1)
+        self._enforce_callable_budget(
+            max_seq=target_state.max_seq,
+            need_prefill=False,
+            need_decode=True,
+            include_batched_lm_head=False,
+        )
         self._decoder_runner.prepare_decode(max_seq=target_state.max_seq)
         self._token_io.prepare(include_batched_lm_head=False)
         self._prepared = True
+        self._assert_callable_budget_after_prepare()
 
         t0 = time.perf_counter()
         try:
@@ -1253,9 +1481,14 @@ class PyPTOQwen38Runner:
         eos_token_ids: Sequence[int] | None = None,
     ) -> list[int]:
         """Run single-request greedy `argmax` generation (`prefill` + autoregressive `decode_step`)."""
+        self._require_open()
+        self._require_weights()
         if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 0:
             raise ValueError(f"max_new_tokens must be a non-negative int, got {max_new_tokens!r}")
         if max_new_tokens == 0:
+            target_state = self._resolve_state(state)
+            _coerce_token_id_list(prompt_ids, self._config.vocab_size)
+            self._validate_and_check_state_capacity(target_state, 0)
             return []
 
         eos_set = set(
@@ -1482,9 +1715,15 @@ class PyPTOQwen38Runner:
                         free_resident_model_weights(self._backend, self._weights)
                     except Exception:
                         pass
-                self._token_io.close()
-                self._decoder_runner.close()
         finally:
+            try:
+                self._token_io.close()
+            except Exception:
+                pass
+            try:
+                self._decoder_runner.close()
+            except Exception:
+                pass
             self._token_ids_ws.clear()
             self._default_state = None
             self._weights = None
