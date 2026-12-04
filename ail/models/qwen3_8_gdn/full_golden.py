@@ -255,6 +255,7 @@ def gdn_decoder_layer_prefill(
     *,
     gdn_compute_dtype: torch.dtype = torch.float64,
     mlp_compute_dtype: torch.dtype | None = None,
+    gdn_linear_compute_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, GdnRequestState]:
     """Execute one GDN Decoder Layer prefill (`RMSNorm -> GDN -> Res -> RMSNorm -> MLP -> Res`)."""
     normed = qwen3_rms_norm(
@@ -269,6 +270,7 @@ def gdn_decoder_layer_prefill(
         cfg.gdn_config,
         state,
         compute_dtype=gdn_compute_dtype,
+        linear_compute_dtype=gdn_linear_compute_dtype,
     )
     hidden = x + mixer_out.to(x.dtype)
     post_norm = qwen3_rms_norm(
@@ -289,6 +291,7 @@ def gdn_decoder_layer_decode_step(
     *,
     gdn_compute_dtype: torch.dtype = torch.float64,
     mlp_compute_dtype: torch.dtype | None = None,
+    gdn_linear_compute_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, GdnRequestState]:
     """Execute one GDN Decoder Layer `T=1` decode step."""
     normed = qwen3_rms_norm(
@@ -303,6 +306,7 @@ def gdn_decoder_layer_decode_step(
         cfg.gdn_config,
         state,
         compute_dtype=gdn_compute_dtype,
+        linear_compute_dtype=gdn_linear_compute_dtype,
     )
     hidden = x_t + mixer_out.to(x_t.dtype)
     post_norm = qwen3_rms_norm(

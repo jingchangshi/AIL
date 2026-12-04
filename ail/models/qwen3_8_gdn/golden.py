@@ -298,6 +298,7 @@ def gdn_block_prefill(
     *,
     chunk_size: int | None = None,
     compute_dtype: torch.dtype = torch.float64,
+    linear_compute_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, GdnRequestState]:
     """Run full Qwen3.8 GDN prefill over `[T, hidden_size]` and return `(out, updated_state)`."""
     cur = _prepare_state(cfg, state)
@@ -308,11 +309,12 @@ def gdn_block_prefill(
         h, hg = cfg.linear_num_value_heads, cfg.linear_num_key_heads
         dk, dv = cfg.linear_key_head_dim, cfg.linear_value_head_dim
         key_w = cfg.key_width
+        proj_dtype = compute_dtype if linear_compute_dtype is None else linear_compute_dtype
 
-        qkv = _linear(x, weights.in_proj_qkv, compute_dtype)
-        z = _linear(x, weights.in_proj_z, compute_dtype).reshape(t, h, dv)
-        a_proj = _linear(x, weights.in_proj_a, compute_dtype)
-        b_proj = _linear(x, weights.in_proj_b, compute_dtype)
+        qkv = _linear(x, weights.in_proj_qkv, proj_dtype)
+        z = _linear(x, weights.in_proj_z, proj_dtype).reshape(t, h, dv)
+        a_proj = _linear(x, weights.in_proj_a, proj_dtype)
+        b_proj = _linear(x, weights.in_proj_b, proj_dtype)
 
         qkv_conv, next_conv = short_conv_prefill(
             qkv,
@@ -341,8 +343,11 @@ def gdn_block_prefill(
             initial_state=cur.recurrent_state,
             compute_dtype=compute_dtype,
         )
-        y = gated_rmsnorm(o, z, weights.norm_weight, eps=cfg.rms_norm_eps, compute_dtype=compute_dtype)
-        out = _linear(y.reshape(t, cfg.value_width), weights.out_proj, compute_dtype)
+        o_in = o if linear_compute_dtype is None else o.to(proj_dtype)
+        y = gated_rmsnorm(o_in, z, weights.norm_weight, eps=cfg.rms_norm_eps, compute_dtype=compute_dtype)
+        if linear_compute_dtype is not None:
+            y = y.to(proj_dtype)
+        out = _linear(y.reshape(t, cfg.value_width), weights.out_proj, proj_dtype)
 
         next_state = GdnRequestState(
             spec=cur.spec,
@@ -365,6 +370,7 @@ def gdn_block_decode_step(
     state: GdnRequestState,
     *,
     compute_dtype: torch.dtype = torch.float64,
+    linear_compute_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, GdnRequestState]:
     """Run one `T=1` Qwen3.8 GDN decode step and return `(out_t [1, hidden_size], next_state)`."""
     cur = _prepare_state(cfg, state)
@@ -374,11 +380,12 @@ def gdn_block_decode_step(
         h, hg = cfg.linear_num_value_heads, cfg.linear_num_key_heads
         dk, dv = cfg.linear_key_head_dim, cfg.linear_value_head_dim
         key_w = cfg.key_width
+        proj_dtype = compute_dtype if linear_compute_dtype is None else linear_compute_dtype
 
-        qkv = _linear(x_t, weights.in_proj_qkv, compute_dtype)
-        z = _linear(x_t, weights.in_proj_z, compute_dtype).reshape(1, h, dv)
-        a_proj = _linear(x_t, weights.in_proj_a, compute_dtype)
-        b_proj = _linear(x_t, weights.in_proj_b, compute_dtype)
+        qkv = _linear(x_t, weights.in_proj_qkv, proj_dtype)
+        z = _linear(x_t, weights.in_proj_z, proj_dtype).reshape(1, h, dv)
+        a_proj = _linear(x_t, weights.in_proj_a, proj_dtype)
+        b_proj = _linear(x_t, weights.in_proj_b, proj_dtype)
 
         qkv_conv, next_conv = short_conv_decode_step(
             qkv,
@@ -406,8 +413,11 @@ def gdn_block_decode_step(
             cur.recurrent_state,
             compute_dtype=compute_dtype,
         )
-        y = gated_rmsnorm(o, z, weights.norm_weight, eps=cfg.rms_norm_eps, compute_dtype=compute_dtype)
-        out = _linear(y.reshape(1, cfg.value_width), weights.out_proj, compute_dtype)
+        o_in = o if linear_compute_dtype is None else o.to(proj_dtype)
+        y = gated_rmsnorm(o_in, z, weights.norm_weight, eps=cfg.rms_norm_eps, compute_dtype=compute_dtype)
+        if linear_compute_dtype is not None:
+            y = y.to(proj_dtype)
+        out = _linear(y.reshape(1, cfg.value_width), weights.out_proj, proj_dtype)
 
         next_state = GdnRequestState(
             spec=cur.spec,

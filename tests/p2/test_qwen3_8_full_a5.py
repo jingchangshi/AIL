@@ -767,6 +767,7 @@ def _stream_cpu_golden_requests(
                         st_gdn_16,
                         gdn_compute_dtype=torch.float32,
                         mlp_compute_dtype=torch.bfloat16,
+                        gdn_linear_compute_dtype=torch.bfloat16,
                     )
                     pre_h_bf16[tag] = h_pre_16
                     dec_list_16 = dec_h_bf16[tag]
@@ -778,6 +779,7 @@ def _stream_cpu_golden_requests(
                             st_gdn_16,
                             gdn_compute_dtype=torch.float32,
                             mlp_compute_dtype=torch.bfloat16,
+                            gdn_linear_compute_dtype=torch.bfloat16,
                         )
                         dec_list_16[s_idx] = h_next_16
                     del st_gdn_16
@@ -1044,6 +1046,69 @@ def test_p2_1_option1_dual_reference_contract_and_frozen_p2_unchanged() -> None:
     layers_bad_l50[50]["rel_l2"] = 0.035
     eval_bad_l50 = c.evaluate_64l_hidden_layers(layers_bad_l50)
     assert eval_bad_l50["passed"] is False and eval_bad_l50["failed_layers"] == (50,)
+
+
+@pytest.mark.cpu
+def test_p2_1_gdn_linear_compute_dtype_true_bf16_and_backward_compat() -> None:
+    from ail.models.qwen3_8_gdn.full_golden import (
+        gdn_decoder_layer_decode_step,
+        gdn_decoder_layer_prefill,
+    )
+    from ail.models.qwen3_8_gdn.golden import gdn_block_decode_step, gdn_block_prefill
+    from ail.models.qwen3_8_gdn.state import GdnRequestState
+
+    cfg = make_test_full_config()
+    model_w = make_synthetic_model_weights(cfg, seed=20261212)
+    lw0 = model_w.layers[0]
+    assert isinstance(lw0, GdnDecoderLayerWeights)
+
+    gen = torch.Generator(device="cpu").manual_seed(99)
+    x_pre = torch.randn((5, cfg.hidden_size), generator=gen, dtype=torch.float32).to(torch.bfloat16)
+    x_dec = torch.randn((1, cfg.hidden_size), generator=gen, dtype=torch.float32).to(torch.bfloat16)
+
+    # 1. Backward compatibility: `linear_compute_dtype=None` is bit-identical to default.
+    st_a = GdnRequestState.zeros(cfg.gdn_config)
+    st_b = GdnRequestState.zeros(cfg.gdn_config)
+    o_a, st_a = gdn_block_prefill(x_pre, lw0.linear_attn, cfg.gdn_config, st_a, compute_dtype=torch.float32)
+    o_b, st_b = gdn_block_prefill(
+        x_pre, lw0.linear_attn, cfg.gdn_config, st_b, compute_dtype=torch.float32, linear_compute_dtype=None
+    )
+    assert torch.equal(o_a, o_b)
+    assert torch.equal(st_a.conv_state, st_b.conv_state)
+    assert torch.equal(st_a.recurrent_state, st_b.recurrent_state)
+
+    d_a, st_a = gdn_block_decode_step(x_dec, lw0.linear_attn, cfg.gdn_config, st_a, compute_dtype=torch.float32)
+    d_b, st_b = gdn_block_decode_step(
+        x_dec, lw0.linear_attn, cfg.gdn_config, st_b, compute_dtype=torch.float32, linear_compute_dtype=None
+    )
+    assert torch.equal(d_a, d_b)
+
+    # 2. True-BF16 mode: GDN Linear GEMMs run in BF16 while conv/recurrent states stay FP32.
+    st_l_a = GdnRequestState.zeros(cfg.gdn_config)
+    out_true, st_true = gdn_decoder_layer_prefill(
+        x_pre,
+        lw0,
+        cfg,
+        st_l_a,
+        gdn_compute_dtype=torch.float32,
+        mlp_compute_dtype=torch.bfloat16,
+        gdn_linear_compute_dtype=torch.bfloat16,
+    )
+    assert out_true.dtype == torch.bfloat16
+    assert st_true.conv_state.dtype == torch.float32
+    assert st_true.recurrent_state.dtype == torch.float32
+    d_true, st_true2 = gdn_decoder_layer_decode_step(
+        x_dec,
+        lw0,
+        cfg,
+        st_true,
+        gdn_compute_dtype=torch.float32,
+        mlp_compute_dtype=torch.bfloat16,
+        gdn_linear_compute_dtype=torch.bfloat16,
+    )
+    assert d_true.dtype == torch.bfloat16 and torch.isfinite(d_true).all()
+    assert st_true2.conv_state.dtype == torch.float32
+    assert st_true2.recurrent_state.dtype == torch.float32
 
 
 # ---------------------------------------------------------------------------
@@ -1480,12 +1545,12 @@ def test_npu_qwen3_8_64l_natural_language_generation_and_profiling(
         flush=True,
     )
 
-    # Benchmark >= 128 token prefill + 32 decode steps cleanly for profile_summary
+    # Benchmark >= 128 token non-64-aligned prefill + 32 decode steps cleanly for profile_summary
     runner.reset()
-    long_items = " ".join(f"item_{i}={i * 3 + 1}," for i in range(28))
+    long_items = " ".join(f"item_{i}={i * 3 + 1}," for i in range(16))
     long_prompt = format_chat_prompt(f"List the last three values from: {long_items}", enable_thinking=False)
     long_ids = tokenizer.encode(long_prompt)
-    assert len(long_ids) >= 128
+    assert len(long_ids) >= 128 and len(long_ids) % 64 != 0
     _ = runner.generate(long_ids, max_new_tokens=32, eos_token_ids=())
 
     summary = runner.profile_summary()
