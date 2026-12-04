@@ -138,20 +138,134 @@ def parse_npu_smi_hbm_info(smi_output: str, physical_device_id: int) -> LiveHbmI
     )
 
 
+def _run_smi_cmd(
+    args: list[str],
+    clean_env: dict[str, str],
+    *,
+    timeout: int,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=clean_env,
+        check=False,
+    )
+
+
+def _query_scoped_npu_hbm_info(
+    physical_device_id: int,
+    clean_env: dict[str, str],
+) -> LiveHbmInfo:
+    """Query single-device HBM/health/occupancy via `-i <npu_id>` when global `npu-smi info` stalls."""
+    try:
+        map_proc = _run_smi_cmd(["npu-smi", "info", "-m"], clean_env, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BackendError(
+            f"Pre-flight live HBM check failed invoking `npu-smi info -m` for NPU {physical_device_id}: {exc}"
+        ) from exc
+    if map_proc.returncode != 0:
+        detail = ((map_proc.stdout or "") + (map_proc.stderr or "")).strip()
+        raise BackendError(f"Pre-flight `npu-smi info -m` failed (exit={map_proc.returncode}): {detail}")
+
+    npu_id: int | None = None
+    found_model = f"NPU_{physical_device_id}"
+    for line in (map_proc.stdout or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and all(f.isdigit() for f in fields[:4]):
+            if int(fields[3]) == physical_device_id:
+                npu_id = int(fields[0])
+                found_model = " ".join(fields[4:]).strip() or found_model
+                break
+        elif len(fields) >= 3 and all(f.isdigit() for f in fields[:3]):
+            if int(fields[2]) == physical_device_id:
+                npu_id = int(fields[0])
+                found_model = " ".join(fields[3:]).strip() or found_model
+                break
+    if npu_id is None:
+        raise BackendError(
+            f"Physical NPU {physical_device_id} not found in `npu-smi info -m` output"
+        )
+
+    try:
+        usages_proc = _run_smi_cmd(
+            ["npu-smi", "info", "-t", "usages", "-i", str(npu_id)], clean_env, timeout=15
+        )
+        health_proc = _run_smi_cmd(
+            ["npu-smi", "info", "-t", "health", "-i", str(npu_id)], clean_env, timeout=15
+        )
+        proc_proc = _run_smi_cmd(
+            ["npu-smi", "info", "-t", "proc-mem", "-i", str(npu_id)], clean_env, timeout=15
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BackendError(
+            f"Pre-flight scoped npu-smi probe failed for NPU {physical_device_id} (npu_id={npu_id}): {exc}"
+        ) from exc
+
+    for label, p in (("usages", usages_proc), ("health", health_proc), ("proc-mem", proc_proc)):
+        if p.returncode != 0:
+            detail = ((p.stdout or "") + (p.stderr or "")).strip()
+            raise BackendError(
+                f"Pre-flight `npu-smi info -t {label} -i {npu_id}` failed (exit={p.returncode}): {detail}"
+            )
+
+    usages_out = usages_proc.stdout or ""
+    m_cap = re.search(r"HBM\s+Capacity\s*\(\s*MB\s*\)\s*:\s*(\d+)", usages_out)
+    m_pct = re.search(r"HBM\s+Usage\s+Rate\s*\(\s*%\s*\)\s*:\s*(\d+)", usages_out)
+    if m_cap is None or m_pct is None:
+        raise BackendError(
+            f"Unable to parse HBM capacity/usage from scoped `npu-smi info -t usages -i {npu_id}`"
+        )
+    hbm_total_mb = int(m_cap.group(1))
+    hbm_pct = int(m_pct.group(1))
+
+    m_health = re.search(
+        r"Health(?:\s+Status)?\s*:\s*([A-Za-z0-9_-]+)",
+        health_proc.stdout or "",
+        re.IGNORECASE,
+    )
+    if m_health is None:
+        raise BackendError(
+            f"Unable to parse Health Status from scoped `npu-smi info -t health -i {npu_id}`"
+        )
+    found_health = m_health.group(1).strip()
+
+    proc_out = proc_proc.stdout or ""
+    proc_line_re = re.compile(
+        r"Process id\s*:\s*(\d+)\s+Process name\s*:\s*(.*?)\s+Process memory\(MB\)\s*:\s*(\d+)"
+    )
+    proc_matches = list(proc_line_re.finditer(proc_out))
+    proc_count = len(proc_matches)
+    proc_mem_mb = sum(int(m.group(3)) for m in proc_matches)
+
+    hbm_used_mb = max((hbm_total_mb * hbm_pct + 99) // 100, proc_mem_mb)
+    total_bytes = hbm_total_mb * _MIB
+    used_bytes = min(total_bytes, hbm_used_mb * _MIB)
+    free_bytes = max(0, total_bytes - used_bytes)
+    occupancy = "free" if proc_count == 0 else f"shared({proc_count})"
+    return LiveHbmInfo(
+        physical_device_id=physical_device_id,
+        device_model=found_model,
+        health=found_health,
+        total_bytes=total_bytes,
+        used_bytes=used_bytes,
+        free_bytes=free_bytes,
+        occupancy=occupancy,
+        process_count=proc_count,
+        process_memory_bytes=proc_mem_mb * _MIB,
+    )
+
+
 def query_live_npu_hbm_info(physical_device_id: int) -> LiveHbmInfo:
-    """Query `npu-smi info` (with full physical visibility) for live free HBM."""
+    """Query `npu-smi info` (with scoped `-i <id>` fallback on timeout) for live free HBM."""
     clean_env = dict(os.environ)
     clean_env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
     try:
-        proc = subprocess.run(
-            ["npu-smi", "info"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            env=clean_env,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        proc = _run_smi_cmd(["npu-smi", "info"], clean_env, timeout=15)
+    except subprocess.TimeoutExpired:
+        return _query_scoped_npu_hbm_info(physical_device_id, clean_env)
+    except OSError as exc:
         raise BackendError(
             f"Pre-flight live HBM check failed invoking npu-smi for NPU {physical_device_id}: {exc}"
         ) from exc

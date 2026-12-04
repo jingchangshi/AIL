@@ -493,6 +493,44 @@ def test_p2_1_hbm_preflight_rejects_insufficient_hbm_and_parses_npu_smi(
         runner_alarm.close()
         backend.close()
 
+    # 3. Timeout on global `npu-smi info` falls back cleanly to per-card scoped probes.
+    import subprocess
+    from ail.backends.pypto import qwen3_8_runner as _runner_mod
+
+    def _fake_smi_run(args: list[str], *_pos: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        if args == ["npu-smi", "info"]:
+            raise subprocess.TimeoutExpired(args, 15)
+        if args == ["npu-smi", "info", "-m"]:
+            return subprocess.CompletedProcess(
+                args,
+                0,
+                stdout=(
+                    "NPU ID  Slot ID  Chip ID  Chip Phy-ID  Chip Name\n"
+                    "0       74       0        0            Ascend950PR\n"
+                ),
+                stderr="",
+            )
+        if args == ["npu-smi", "info", "-t", "usages", "-i", "0"]:
+            return subprocess.CompletedProcess(
+                args,
+                0,
+                stdout="\tHBM Capacity(MB) : 131072\n\tHBM Usage Rate(%) : 5\n",
+                stderr="",
+            )
+        if args == ["npu-smi", "info", "-t", "health", "-i", "0"]:
+            return subprocess.CompletedProcess(args, 0, stdout="\tHealth Status : OK\n", stderr="")
+        if args == ["npu-smi", "info", "-t", "proc-mem", "-i", "0"]:
+            return subprocess.CompletedProcess(args, 0, stdout="\tNPU ID : 0\n\tNo process in device.\n", stderr="")
+        raise AssertionError(f"Unexpected smi command: {args}")
+
+    monkeypatch.setattr(_runner_mod.subprocess, "run", _fake_smi_run)
+    scoped = _runner_mod.query_live_npu_hbm_info(0)
+    assert scoped.device_model == "Ascend950PR"
+    assert scoped.health == "OK"
+    assert scoped.total_bytes == 131072 * 1024 * 1024
+    assert scoped.used_bytes == ((131072 * 5 + 99) // 100) * 1024 * 1024
+    assert scoped.occupancy == "free"
+
 
 @pytest.mark.cpu
 def test_p2_1_runner_synthetic_64l_lifecycle_callables_capture_and_profile(
