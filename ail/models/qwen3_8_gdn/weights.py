@@ -161,7 +161,7 @@ def load_gdn_layer_weights(
     strict_bf16: bool = True,
 ) -> GdnLayerWeights:
     """Load and strictly validate one extracted BF16 GDN layer `.pt` slice."""
-    loaded = torch.load(Path(path), map_location="cpu", weights_only=True)
+    loaded = torch.load(Path(path), map_location="cpu", mmap=True, weights_only=True)
     if not isinstance(loaded, dict):
         raise ValueError(f"{path}: expected dict of weight tensors, got {type(loaded).__name__}")
     return validate_gdn_layer_weights(loaded, cfg, strict_bf16=strict_bf16)

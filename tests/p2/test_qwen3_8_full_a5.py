@@ -18,6 +18,7 @@ from ail.backends.pypto.checkpoint import (
     free_resident_model_weights,
     load_model_to_device,
     load_model_weights_from_dir,
+    release_host_memory,
 )
 from ail.backends.pypto.p2_contracts import MAX_REGISTERED_CALLABLE_IDS
 from ail.backends.pypto.qwen3_8_runner import (
@@ -597,6 +598,270 @@ def test_p2_1_runner_synthetic_64l_lifecycle_callables_capture_and_profile(
         assert backend.stats()["active_buffers"] == 0
 
 
+HOST_PEAK_RSS_LIMIT_BYTES = 12 * (1024 ** 3)
+
+
+def _read_proc_mem_status_bytes() -> tuple[int, int]:
+    """Return `(vm_rss_bytes, vm_hwm_bytes)` parsed from `/proc/self/status`."""
+    vm_rss_kb = 0
+    vm_hwm_kb = 0
+    status_path = Path("/proc/self/status")
+    if status_path.is_file():
+        for line in status_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    vm_rss_kb = int(parts[1])
+            elif line.startswith("VmHWM:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    vm_hwm_kb = int(parts[1])
+    return vm_rss_kb * 1024, vm_hwm_kb * 1024
+
+
+def _chunked_fp32_lm_head(
+    normed_x: torch.Tensor,
+    lm_head_bf16: torch.Tensor,
+    *,
+    chunk_rows: int = 16384,
+) -> torch.Tensor:
+    """Compute FP32-accumulated BF16 logits without casting full `lm_head` to FP32."""
+    xf = normed_x.float()
+    total_rows = int(lm_head_bf16.shape[0])
+    parts: list[torch.Tensor] = []
+    for start in range(0, total_rows, chunk_rows):
+        end = min(start + chunk_rows, total_rows)
+        parts.append(torch.nn.functional.linear(xf, lm_head_bf16[start:end].float()))
+    return torch.cat(parts, dim=-1).to(torch.bfloat16)
+
+
+def _stream_cpu_golden_requests(
+    weights_dir: Path,
+    cfg: Qwen38FullConfig,
+    requests: dict[str, dict[str, Any]],
+    *,
+    verify_sha256: bool = False,
+    max_host_bytes: int = HOST_PEAK_RSS_LIMIT_BYTES,
+) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+    """Run layer-by-layer streaming CPU golden without holding 64 layers in RAM."""
+    from ail.models.qwen3_8_gdn.full_golden import (
+        attn_decoder_layer_decode_step,
+        attn_decoder_layer_prefill,
+        gdn_decoder_layer_decode_step,
+        gdn_decoder_layer_prefill,
+        qwen3_rms_norm,
+    )
+    from ail.models.qwen3_8_gdn.state import GdnRequestState
+
+    loader = StreamingCheckpointLoader(
+        weights_dir,
+        cfg,
+        verify_cached_sha256=verify_sha256,
+    )
+    peak_rss = 0
+    peak_hwm = 0
+
+    def _sample_mem(stage: str) -> None:
+        nonlocal peak_rss, peak_hwm
+        rss, hwm = _read_proc_mem_status_bytes()
+        peak_rss = max(peak_rss, rss)
+        peak_hwm = max(peak_hwm, hwm)
+        if max(rss, hwm) > max_host_bytes:
+            raise AssertionError(
+                f"Host memory exceeded limit at {stage}: "
+                f"VmRSS={rss / (1024**3):.2f} GiB, VmHWM={hwm / (1024**3):.2f} GiB "
+                f"> limit={max_host_bytes / (1024**3):.2f} GiB"
+            )
+
+    # Stage 0: Stream embed_tokens only, then release immediately.
+    embed_w = loader.load_tensor("model.language_model.embed_tokens.weight")
+    pre_h: dict[str, torch.Tensor] = {}
+    dec_h: dict[str, list[torch.Tensor]] = {}
+    captured_layers: dict[str, dict[int, torch.Tensor]] = {}
+    for tag, spec in requests.items():
+        pre_ids = torch.tensor(list(spec["prefill_ids"]), dtype=torch.long)
+        pre_h[tag] = torch.nn.functional.embedding(pre_ids, embed_w).clone()
+        dec_list: list[torch.Tensor] = []
+        for tid in spec.get("decode_ids", ()):
+            tid_t = torch.tensor([int(tid)], dtype=torch.long)
+            dec_list.append(torch.nn.functional.embedding(tid_t, embed_w).clone())
+        dec_h[tag] = dec_list
+        if spec.get("capture_layers", False):
+            captured_layers[tag] = {}
+    del embed_w
+    release_host_memory()
+    _sample_mem("after_embed_tokens")
+
+    # Stage 1: Stream strictly 1 decoder layer at a time (`0..num_hidden_layers-1`).
+    for layer_idx in range(cfg.num_hidden_layers):
+        ltype = cfg.layer_types[layer_idx]
+        lw = loader.load_decoder_layer_weights(layer_idx)
+        for tag, spec in requests.items():
+            pre_len = len(spec["prefill_ids"])
+            dec_list = dec_h[tag]
+            max_seq = int(spec.get("max_seq", max(DEFAULT_P2_MAX_SEQ, pre_len + len(dec_list))))
+            if ltype == "linear_attention":
+                assert isinstance(lw, GdnDecoderLayerWeights)
+                st_gdn = GdnRequestState.zeros(cfg.gdn_config)
+                h_pre, st_gdn = gdn_decoder_layer_prefill(
+                    pre_h[tag],
+                    lw,
+                    cfg,
+                    st_gdn,
+                    gdn_compute_dtype=torch.float32,
+                    mlp_compute_dtype=torch.float32,
+                )
+                pre_h[tag] = h_pre
+                if tag in captured_layers:
+                    captured_layers[tag][layer_idx] = h_pre.detach().cpu().clone()
+                for s_idx, h_step in enumerate(dec_list):
+                    h_next, st_gdn = gdn_decoder_layer_decode_step(
+                        h_step,
+                        lw,
+                        cfg,
+                        st_gdn,
+                        gdn_compute_dtype=torch.float32,
+                        mlp_compute_dtype=torch.float32,
+                    )
+                    dec_list[s_idx] = h_next
+                del st_gdn
+            else:
+                assert isinstance(lw, AttnDecoderLayerWeights)
+                kc = torch.zeros(
+                    (max_seq, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16
+                )
+                vc = torch.zeros_like(kc)
+                h_pre, kc, vc = attn_decoder_layer_prefill(
+                    pre_h[tag],
+                    lw,
+                    cfg,
+                    kc,
+                    vc,
+                    seq_pos=0,
+                    compute_dtype=torch.float32,
+                )
+                pre_h[tag] = h_pre
+                if tag in captured_layers:
+                    captured_layers[tag][layer_idx] = h_pre.detach().cpu().clone()
+                for s_idx, h_step in enumerate(dec_list):
+                    h_next, kc, vc = attn_decoder_layer_decode_step(
+                        h_step,
+                        lw,
+                        cfg,
+                        kc,
+                        vc,
+                        seq_pos=pre_len + s_idx,
+                        compute_dtype=torch.float32,
+                    )
+                    dec_list[s_idx] = h_next
+                del kc, vc
+        del lw
+        release_host_memory()
+        if layer_idx in (0, 15, 31, 47, cfg.num_hidden_layers - 1):
+            _sample_mem(f"after_layer_{layer_idx}")
+
+    # Stage 2: Stream final_norm, release, then stream chunked lm_head, release.
+    norm_w = loader.load_tensor("model.language_model.norm.weight")
+    normed_pre: dict[str, torch.Tensor] = {}
+    normed_dec: dict[str, list[torch.Tensor]] = {}
+    for tag in requests:
+        normed_pre[tag] = qwen3_rms_norm(
+            pre_h[tag][-1:],
+            norm_w,
+            cfg.rms_norm_eps,
+            zero_centered=cfg.zero_centered_rmsnorm,
+        )
+        normed_dec[tag] = [
+            qwen3_rms_norm(
+                h_step,
+                norm_w,
+                cfg.rms_norm_eps,
+                zero_centered=cfg.zero_centered_rmsnorm,
+            )
+            for h_step in dec_h[tag]
+        ]
+    del norm_w, pre_h, dec_h
+    release_host_memory()
+    _sample_mem("after_final_norm")
+
+    lm_head_w = loader.load_tensor("lm_head.weight")
+    results: dict[str, dict[str, Any]] = {}
+    for tag in requests:
+        pre_logits = _chunked_fp32_lm_head(normed_pre[tag], lm_head_w)
+        dec_logits = [_chunked_fp32_lm_head(hn, lm_head_w) for hn in normed_dec[tag]]
+        results[tag] = {
+            "prefill_logits": pre_logits,
+            "decode_logits": dec_logits,
+            "layer_outputs": captured_layers.get(tag),
+        }
+    del lm_head_w, normed_pre, normed_dec
+    release_host_memory()
+    _sample_mem("after_lm_head")
+
+    mem_stats = {
+        "peak_vm_rss_bytes": peak_rss,
+        "peak_vm_hwm_bytes": peak_hwm,
+        "limit_bytes": max_host_bytes,
+    }
+    return results, mem_stats
+
+
+@pytest.mark.cpu
+def test_p2_1_streaming_cpu_golden_equivalence_and_host_memory_guard(tmp_path: Path) -> None:
+    cfg = make_test_full_config()
+    model_w = make_synthetic_model_weights(cfg, seed=20261211)
+    pt_dir = tmp_path / "pt_stream_golden"
+    _build_synthetic_pt_model_dir(pt_dir, cfg, model_w)
+
+    ids_pre = [1, 7, 13, 19, 25, 31, 37]
+    dec_toks = [41, 43, 47, 53]
+
+    # Monolithic baseline
+    st = Qwen38RequestState.zeros(cfg, max_seq=160)
+    mono_pre, st = qwen3_8_forward_prefill(
+        ids_pre,
+        model_w,
+        cfg,
+        st,
+        gdn_compute_dtype=torch.float32,
+        attn_mlp_compute_dtype=torch.float32,
+    )
+    mono_decs: list[torch.Tensor] = []
+    for tok in dec_toks:
+        dl, st = qwen3_8_forward_decode_step(
+            tok,
+            model_w,
+            cfg,
+            st,
+            gdn_compute_dtype=torch.float32,
+            attn_mlp_compute_dtype=torch.float32,
+        )
+        mono_decs.append(dl)
+
+    # Layer-by-layer streaming CPU golden
+    streamed, mem_stats = _stream_cpu_golden_requests(
+        pt_dir,
+        cfg,
+        {
+            "seq": {
+                "prefill_ids": ids_pre,
+                "decode_ids": dec_toks,
+                "capture_layers": True,
+                "max_seq": 160,
+            }
+        },
+        verify_sha256=True,
+    )
+    seq_res = streamed["seq"]
+    assert torch.equal(seq_res["prefill_logits"], mono_pre)
+    assert len(seq_res["decode_logits"]) == len(dec_toks)
+    for got, exp in zip(seq_res["decode_logits"], mono_decs):
+        assert torch.equal(got, exp)
+    assert seq_res["layer_outputs"] is not None
+    assert len(seq_res["layer_outputs"]) == cfg.num_hidden_layers
+    assert mem_stats["peak_vm_hwm_bytes"] < HOST_PEAK_RSS_LIMIT_BYTES
+
+
 # ---------------------------------------------------------------------------
 # Ascend950 PR Real-Weight 64-Layer NPU Verification Suite (P2.1)
 # ---------------------------------------------------------------------------
@@ -604,7 +869,7 @@ def test_p2_1_runner_synthetic_64l_lifecycle_callables_capture_and_profile(
 
 @pytest.fixture(scope="module")
 def full_64l_npu_session() -> Any:
-    """Module-scoped resident 64-layer Qwen3.8-27B NPU + CPU golden session."""
+    """Module-scoped resident 64-layer Qwen3.8-27B NPU session (streaming load, <12 GiB Host RSS)."""
     if not os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip():
         pytest.skip("ASCEND_RT_VISIBLE_DEVICES not set (CPU isolation)")
     weights_dir, tok_json, tok_cfg = _require_full_weights_and_tokenizer()
@@ -625,71 +890,46 @@ def full_64l_npu_session() -> Any:
     )
     runner = PyPTOQwen38Runner(backend, cfg, max_seq=DEFAULT_P2_MAX_SEQ)
     tokenizer = Qwen38Tokenizer.from_files(tok_json, tok_cfg)
-    cpu_weights: Qwen38ModelWeights | None = None
     try:
+        import time as _time
+
+        _t0 = _time.perf_counter()
+        print("[P2.1_SESSION] calling runner.prepare()...", flush=True)
         runner.prepare()
         assert runner.registered_callable_count() == 31
+        print(
+            f"[P2.1_SESSION] prepare() done in {_time.perf_counter() - _t0:.2f}s (callables=31)",
+            flush=True,
+        )
+
+        _t1 = _time.perf_counter()
+        print(f"[P2.1_SESSION] streaming runner.load_weights({weights_dir})...", flush=True)
         runner.load_weights(weights_dir)
-        cpu_weights = load_model_weights_from_dir(weights_dir, cfg)
+        release_host_memory()
+        rss_b, hwm_b = _read_proc_mem_status_bytes()
+        print(
+            f"[P2.1_SESSION] runner.load_weights() done in {_time.perf_counter() - _t1:.2f}s; "
+            f"Host VmRSS={rss_b / (1024**3):.2f} GiB, VmHWM={hwm_b / (1024**3):.2f} GiB",
+            flush=True,
+        )
+        assert max(rss_b, hwm_b) < HOST_PEAK_RSS_LIMIT_BYTES, (
+            f"Host memory after NPU weight load exceeded 12 GiB: "
+            f"VmRSS={rss_b / (1024**3):.2f} GiB, VmHWM={hwm_b / (1024**3):.2f} GiB"
+        )
         yield {
             "cfg": cfg,
             "weights_dir": weights_dir,
             "ev_dir": ev_dir,
             "backend": backend,
             "runner": runner,
-            "cpu_weights": cpu_weights,
             "tokenizer": tokenizer,
+            "host_rss_after_load_bytes": rss_b,
+            "host_hwm_after_load_bytes": hwm_b,
         }
     finally:
-        del cpu_weights
         runner.close()
         backend.close()
-
-
-def _run_cpu_golden_with_layer_capture(
-    token_ids: list[int],
-    weights: Qwen38ModelWeights,
-    cfg: Qwen38FullConfig,
-) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
-    from ail.models.qwen3_8_gdn.full_golden import (
-        attn_decoder_layer_prefill,
-        gdn_decoder_layer_prefill,
-        qwen3_rms_norm,
-    )
-    from ail.models.qwen3_8_gdn.state import GdnRequestState
-
-    ids = torch.tensor(token_ids, dtype=torch.long)
-    hidden = torch.nn.functional.embedding(ids, weights.embed_tokens)
-    layer_outs: dict[int, torch.Tensor] = {}
-    for idx, ltype in enumerate(cfg.layer_types):
-        lw = weights.layers[idx]
-        if ltype == "linear_attention":
-            assert isinstance(lw, GdnDecoderLayerWeights)
-            hidden, _ = gdn_decoder_layer_prefill(
-                hidden,
-                lw,
-                cfg,
-                GdnRequestState.zeros(cfg.gdn_config),
-                gdn_compute_dtype=torch.float32,
-                mlp_compute_dtype=torch.float32,
-            )
-        else:
-            assert isinstance(lw, AttnDecoderLayerWeights)
-            kc = torch.zeros((len(token_ids), cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
-            vc = torch.zeros_like(kc)
-            hidden, _, _ = attn_decoder_layer_prefill(
-                hidden,
-                lw,
-                cfg,
-                kc,
-                vc,
-                seq_pos=0,
-                compute_dtype=torch.float32,
-            )
-        layer_outs[idx] = hidden.detach().cpu()
-    normed = qwen3_rms_norm(hidden[-1:], weights.norm, cfg.rms_norm_eps, zero_centered=cfg.zero_centered_rmsnorm)
-    logits = torch.nn.functional.linear(normed.float(), weights.lm_head.float()).to(torch.bfloat16)
-    return logits, layer_outs
+        release_host_memory()
 
 
 @pytest.mark.npu
@@ -700,21 +940,97 @@ def test_npu_qwen3_8_64l_prefill_t17_and_t130_plus_32_decode_logits_parity(
     cfg: Qwen38FullConfig = full_64l_npu_session["cfg"]
     runner: PyPTOQwen38Runner = full_64l_npu_session["runner"]
     backend: PyPTOBackend = full_64l_npu_session["backend"]
-    cpu_weights: Qwen38ModelWeights = full_64l_npu_session["cpu_weights"]
+    weights_dir: Path = full_64l_npu_session["weights_dir"]
     ev_dir: Path = full_64l_npu_session["ev_dir"]
 
     report: dict[str, Any] = {
         "revision": QWEN3_8_27B_BF16_REVISION,
         "callable_count_prepare": runner.registered_callable_count(),
         "aicpu_dlopen_count_prepare": int(backend.stats()["aicpu_dlopen_count"]),
+        "host_rss_after_load_bytes": int(full_64l_npu_session["host_rss_after_load_bytes"]),
+        "host_hwm_after_load_bytes": int(full_64l_npu_session["host_hwm_after_load_bytes"]),
     }
 
-    # 1. Non-aligned T=17 fixed Token IDs prefill + 64-layer capture parity diagnostic
+    # 1. NPU Non-aligned T=17 prefill (+ 64-layer capture diagnostic)
     runner.reset()
-    ids_17 = [IM_START_TOKEN_ID, 8948, 198, 2610, 525, 264, 10950, 17847, 13, IM_END_TOKEN_ID, 198, IM_START_TOKEN_ID, 872, 198, 9707, 11, 2117]
+    ids_17 = [
+        IM_START_TOKEN_ID, 8948, 198, 2610, 525, 264, 10950, 17847, 13,
+        IM_END_TOKEN_ID, 198, IM_START_TOKEN_ID, 872, 198, 9707, 11, 2117,
+    ]
+    print("[P2.1_T17] running NPU prefill(T=17, capture_layer_outputs=True)...", flush=True)
     npu_l17, npu_layers17 = runner.prefill(ids_17, capture_layer_outputs=True)
     assert isinstance(npu_l17, torch.Tensor) and isinstance(npu_layers17, dict)
-    gold_l17, gold_layers17 = _run_cpu_golden_with_layer_capture(ids_17, cpu_weights, cfg)
+
+    # 2. NPU T=130 (>= 128) prefill + 32 continuous decode steps (pos=130..161)
+    runner.reset()
+    ids_130 = [
+        IM_START_TOKEN_ID, 8948, 198, 2610, 525, 264, 10950, 17847, 13,
+        IM_END_TOKEN_ID, 198, IM_START_TOKEN_ID, 872, 198,
+    ]
+    while len(ids_130) < 128:
+        ids_130.extend([100 + (len(ids_130) % 500), 220, 15, 16, 17, 11])
+    ids_130 = ids_130[:129] + [IM_END_TOKEN_ID]
+    assert len(ids_130) == 130
+
+    stats_before_pre = dict(backend.stats())
+    print("[P2.1_T130] running NPU prefill(T=130)...", flush=True)
+    npu_l130 = runner.prefill(ids_130)
+    assert isinstance(npu_l130, torch.Tensor)
+    assert runner.last_execution_result is not None
+    assert runner.last_execution_result.metadata["inter_layer_h2d_bytes"] == 0
+    assert runner.last_execution_result.metadata["inter_layer_d2h_bytes"] == 0
+
+    stats_before_dec = dict(backend.stats())
+    dec_inputs_32: list[int] = []
+    npu_dec_logits: list[torch.Tensor] = []
+    next_tok = int(torch.argmax(npu_l130[-1]).item())
+    print("[P2.1_DEC] running 32 continuous NPU decode steps (pos=130..161)...", flush=True)
+    for step in range(32):
+        dec_inputs_32.append(next_tok)
+        npu_step = runner.decode_step(next_tok)
+        assert isinstance(npu_step, torch.Tensor)
+        assert runner.last_execution_result is not None
+        assert runner.last_execution_result.metadata["inter_layer_h2d_bytes"] == 0
+        assert runner.last_execution_result.metadata["inter_layer_d2h_bytes"] == 0
+        npu_dec_logits.append(npu_step)
+        next_tok = int(torch.argmax(npu_step[-1]).item())
+
+    stats_after_dec = dict(backend.stats())
+    dec_h2d_delta = int(stats_after_dec["h2d_bytes"]) - int(stats_before_dec["h2d_bytes"])
+    assert dec_h2d_delta == 32 * 4, f"Expected 32*4=128B H2D during 32 decode steps, got {dec_h2d_delta}"
+    assert runner.registered_callable_count() == 31
+    assert int(stats_after_dec["aicpu_dlopen_count"]) == int(stats_before_pre["aicpu_dlopen_count"])
+
+    # 3. Single streaming layer-by-layer CPU golden pass for T=17 and T=130 + 32 decode steps
+    print("[P2.1_GOLDEN] running streaming 64L CPU golden (T=17 + T=130 + 32 decode)...", flush=True)
+    golden_res, golden_mem = _stream_cpu_golden_requests(
+        weights_dir,
+        cfg,
+        {
+            "t17": {
+                "prefill_ids": ids_17,
+                "decode_ids": (),
+                "capture_layers": True,
+                "max_seq": DEFAULT_P2_MAX_SEQ,
+            },
+            "t130_dec32": {
+                "prefill_ids": ids_130,
+                "decode_ids": dec_inputs_32,
+                "capture_layers": False,
+                "max_seq": DEFAULT_P2_MAX_SEQ,
+            },
+        },
+        verify_sha256=False,
+    )
+    print(
+        f"[P2.1_GOLDEN_MEM] peak_vm_rss={golden_mem['peak_vm_rss_bytes'] / (1024**3):.2f} GiB, "
+        f"peak_vm_hwm={golden_mem['peak_vm_hwm_bytes'] / (1024**3):.2f} GiB",
+        flush=True,
+    )
+
+    gold_l17 = golden_res["t17"]["prefill_logits"]
+    gold_layers17 = golden_res["t17"]["layer_outputs"]
+    assert isinstance(gold_l17, torch.Tensor) and isinstance(gold_layers17, dict)
 
     per_layer_17: dict[str, Any] = {}
     first_bad_layer: int | None = None
@@ -740,73 +1056,36 @@ def test_npu_qwen3_8_64l_prefill_t17_and_t130_plus_32_decode_logits_parity(
             first_bad_layer = idx
 
     m_l17 = eval_logits_metrics(npu_l17, gold_l17)
-    print(f"[P2.1_T17_LOGITS] {m_l17} first_bad_layer={first_bad_layer}")
+    print(f"[P2.1_T17_LOGITS] {m_l17} first_bad_layer={first_bad_layer}", flush=True)
     report["t17_logits"] = m_l17
     report["t17_first_bad_layer"] = first_bad_layer
     report["t17_per_layer_summary"] = per_layer_17
     assert m_l17["passed"] is True, f"T=17 64L logits parity failed (first_bad_layer={first_bad_layer}): {m_l17}"
 
-    # 2. T=130 (>= 128) fixed Token IDs prefill + 32 continuous decode steps (pos=130..161)
-    runner.reset()
-    ids_130 = [IM_START_TOKEN_ID, 8948, 198, 2610, 525, 264, 10950, 17847, 13, IM_END_TOKEN_ID, 198, IM_START_TOKEN_ID, 872, 198]
-    while len(ids_130) < 128:
-        ids_130.extend([100 + (len(ids_130) % 500), 220, 15, 16, 17, 11])
-    ids_130 = ids_130[:129] + [IM_END_TOKEN_ID]
-    assert len(ids_130) == 130
-
-    stats_before_pre = dict(backend.stats())
-    npu_l130 = runner.prefill(ids_130)
-    assert isinstance(npu_l130, torch.Tensor)
-    assert runner.last_execution_result is not None
-    assert runner.last_execution_result.metadata["inter_layer_h2d_bytes"] == 0
-    assert runner.last_execution_result.metadata["inter_layer_d2h_bytes"] == 0
-
-    cpu_state = Qwen38RequestState.zeros(cfg, max_seq=DEFAULT_P2_MAX_SEQ)
-    gold_l130, cpu_state = qwen3_8_forward_prefill(
-        ids_130,
-        cpu_weights,
-        cfg,
-        cpu_state,
-        gdn_compute_dtype=torch.float32,
-        attn_mlp_compute_dtype=torch.float32,
-    )
+    gold_l130 = golden_res["t130_dec32"]["prefill_logits"]
     m_l130 = eval_logits_metrics(npu_l130, gold_l130)
-    print(f"[P2.1_T130_LOGITS] {m_l130}")
+    print(f"[P2.1_T130_LOGITS] {m_l130}", flush=True)
     report["t130_logits"] = m_l130
     assert m_l130["passed"] is True, f"T=130 64L logits parity failed: {m_l130}"
 
-    stats_before_dec = dict(backend.stats())
     decode_steps_report: list[dict[str, Any]] = []
-    next_tok = int(torch.argmax(npu_l130[-1]).item())
     for step in range(32):
-        npu_step = runner.decode_step(next_tok)
-        assert isinstance(npu_step, torch.Tensor)
-        assert runner.last_execution_result is not None
-        assert runner.last_execution_result.metadata["inter_layer_h2d_bytes"] == 0
-        assert runner.last_execution_result.metadata["inter_layer_d2h_bytes"] == 0
-
-        gold_step, cpu_state = qwen3_8_forward_decode_step(
-            next_tok,
-            cpu_weights,
-            cfg,
-            cpu_state,
-            gdn_compute_dtype=torch.float32,
-            attn_mlp_compute_dtype=torch.float32,
+        m_step = eval_logits_metrics(npu_dec_logits[step], golden_res["t130_dec32"]["decode_logits"][step])
+        decode_steps_report.append(
+            {"step": step, "pos": 130 + step, "token_in": dec_inputs_32[step], **m_step}
         )
-        m_step = eval_logits_metrics(npu_step, gold_step)
-        decode_steps_report.append({"step": step, "pos": 130 + step, "token_in": next_tok, **m_step})
-        print(f"[P2.1_DEC_{step:02d}] pos={130 + step} tok={next_tok} cos={m_step['cos_sim']:.6f} rel_l2={m_step['rel_l2']:.6f} topk={m_step['top_k_overlap']:.2f} argmax={m_step['argmax_match']} low_margin={m_step['low_margin']}")
+        print(
+            f"[P2.1_DEC_{step:02d}] pos={130 + step} tok={dec_inputs_32[step]} "
+            f"cos={m_step['cos_sim']:.6f} rel_l2={m_step['rel_l2']:.6f} "
+            f"topk={m_step['top_k_overlap']:.2f} argmax={m_step['argmax_match']} "
+            f"low_margin={m_step['low_margin']}",
+            flush=True,
+        )
         assert m_step["passed"] is True, f"Decode step={step} failed: {m_step}"
-        next_tok = int(torch.argmax(npu_step[-1]).item())
-
-    stats_after_dec = dict(backend.stats())
-    dec_h2d_delta = int(stats_after_dec["h2d_bytes"]) - int(stats_before_dec["h2d_bytes"])
-    assert dec_h2d_delta == 32 * 4, f"Expected 32*4=128B H2D during 32 decode steps, got {dec_h2d_delta}"
-    assert runner.registered_callable_count() == 31
-    assert int(stats_after_dec["aicpu_dlopen_count"]) == int(stats_before_pre["aicpu_dlopen_count"])
 
     report["decode_32_steps"] = decode_steps_report
     report["decode_32_h2d_bytes"] = dec_h2d_delta
+    report["host_memory_golden"] = golden_mem
     (ev_dir / "p2_1_logits_parity_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
@@ -895,7 +1174,7 @@ def test_npu_qwen3_8_64l_natural_language_generation_and_profiling(
 ) -> None:
     cfg: Qwen38FullConfig = full_64l_npu_session["cfg"]
     runner: PyPTOQwen38Runner = full_64l_npu_session["runner"]
-    cpu_weights: Qwen38ModelWeights = full_64l_npu_session["cpu_weights"]
+    weights_dir: Path = full_64l_npu_session["weights_dir"]
     tokenizer: Qwen38Tokenizer = full_64l_npu_session["tokenizer"]
     ev_dir: Path = full_64l_npu_session["ev_dir"]
 
@@ -926,21 +1205,27 @@ def test_npu_qwen3_8_64l_natural_language_generation_and_profiling(
                 "generated_text": out_text,
             }
         )
-        print(f"[P2.1_GEN_{tag}] ({len(prompt_ids)}+{len(gen_ids)} tok): {out_text!r}")
+        print(f"[P2.1_GEN_{tag}] ({len(prompt_ids)}+{len(gen_ids)} tok): {out_text!r}", flush=True)
 
-    # Verify CPU golden prefill logits parity on the Python coding prompt too.
+    # Verify streaming CPU golden prefill logits parity on the Python coding prompt too.
     runner.reset()
     code_ids = tokenizer.encode(prompts[2][1])
     npu_code_logits = runner.prefill(code_ids)
     assert isinstance(npu_code_logits, torch.Tensor)
-    gold_code_logits, _ = qwen3_8_forward_prefill(
-        code_ids,
-        cpu_weights,
+    gold_code_res, code_mem = _stream_cpu_golden_requests(
+        weights_dir,
         cfg,
-        Qwen38RequestState.zeros(cfg, max_seq=DEFAULT_P2_MAX_SEQ),
-        gdn_compute_dtype=torch.float32,
-        attn_mlp_compute_dtype=torch.float32,
+        {
+            "python_code": {
+                "prefill_ids": code_ids,
+                "decode_ids": (),
+                "capture_layers": False,
+                "max_seq": DEFAULT_P2_MAX_SEQ,
+            }
+        },
+        verify_sha256=False,
     )
+    gold_code_logits = gold_code_res["python_code"]["prefill_logits"]
     code_m = eval_logits_metrics(npu_code_logits, gold_code_logits)
     assert code_m["passed"] is True, f"Python prompt prefill logits failed: {code_m}"
 
@@ -953,6 +1238,8 @@ def test_npu_qwen3_8_64l_natural_language_generation_and_profiling(
     _ = runner.generate(long_ids, max_new_tokens=32, eos_token_ids=())
 
     summary = runner.profile_summary()
+    rss_b, hwm_b = _read_proc_mem_status_bytes()
+    assert max(rss_b, hwm_b) < HOST_PEAK_RSS_LIMIT_BYTES
     assert int(summary["resident_weights_bytes"]) == 53_791_996_928
     assert int(summary["registered_callable_count"]) == 31
     assert int(summary["inter_layer_h2d_bytes"]) == 0
@@ -964,9 +1251,12 @@ def test_npu_qwen3_8_64l_natural_language_generation_and_profiling(
     full_report = {
         "samples": samples,
         "python_prompt_logits_parity": code_m,
+        "python_prompt_host_memory": code_mem,
+        "host_vm_rss_bytes": rss_b,
+        "host_vm_hwm_bytes": hwm_b,
         "profile_summary": summary,
     }
     (ev_dir / "p2_1_generation_and_profile_report.json").write_text(
         json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    print(f"[P2.1_PROFILE_SUMMARY] {json.dumps(summary, indent=2)}")
+    print(f"[P2.1_PROFILE_SUMMARY] {json.dumps(summary, indent=2)}", flush=True)

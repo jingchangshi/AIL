@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import ctypes
 from dataclasses import dataclass
+import gc
 import hashlib
 import json
 from pathlib import Path
@@ -181,11 +183,21 @@ def _read_safetensors_tensor(loc: SafetensorsTensorLocation) -> torch.Tensor:
 def _alloc_bf16_weight(backend: PyPTOBackend, tensor: torch.Tensor, *, slot_id: int = 0) -> BufferHandle:
     if tensor.dtype != torch.bfloat16:
         raise ValueError(f"Expected torch.bfloat16 weight tensor, got {tensor.dtype}")
+    host_tensor = tensor if tensor.is_contiguous() else tensor.contiguous()
     return backend.alloc_buffer(
-        BufferSpec(tuple(int(d) for d in tensor.shape), "bf16", "weight"),
+        BufferSpec(tuple(int(d) for d in host_tensor.shape), "bf16", "weight"),
         slot_id=slot_id,
-        init_data=tensor.contiguous(),
+        init_data=host_tensor,
     )
+
+
+def release_host_memory() -> None:
+    """Reclaim Python references and release free glibc heap pages back to the OS."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:
+        pass
 
 
 def free_resident_layer_weights(
@@ -320,7 +332,7 @@ def load_cached_layer0_gdn_weights(
                 f"Manifest totalTensorBytes mismatch: {manifest.get('totalTensorBytes')} != {total_manifest_bytes}"
             )
 
-    loaded = torch.load(pt_file, map_location="cpu", weights_only=True)
+    loaded = torch.load(pt_file, map_location="cpu", mmap=True, weights_only=True)
     if not isinstance(loaded, dict):
         raise ValueError(f"Expected dict in {pt_file}, got {type(loaded).__name__}")
     return validate_gdn_layer_weights(loaded, cfg.gdn_config, strict_bf16=True)
@@ -415,7 +427,7 @@ def _pick_tensor(tensors: Mapping[str, torch.Tensor], *keys: str) -> torch.Tenso
 
 
 def _load_pt_dict(path: Path) -> dict[str, torch.Tensor]:
-    obj = torch.load(path, map_location="cpu", weights_only=True)
+    obj = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
     if not isinstance(obj, dict):
         raise ValueError(f"Expected dict checkpoint in {path}, got {type(obj).__name__}")
     out: dict[str, torch.Tensor] = {}
@@ -1136,6 +1148,7 @@ class StreamingSafetensorsLoader:
         nbytes = int(tensor.numel() * tensor.element_size())
         handle = _alloc_bf16_weight(backend, tensor, slot_id=slot_id)
         del tensor
+        release_host_memory()
         return handle, nbytes
 
     def load_decoder_layer_weights(
@@ -1236,9 +1249,14 @@ class StreamingSafetensorsLoader:
                 s.name.split(".linear_attn.", 1)[-1]: raw[s.name]
                 for s in expected_group_tensor_specs(self._cfg, "linear_attn", layer=layer_idx)
             }
+            raw.clear()
+            del raw
             gdn_w = validate_gdn_layer_weights(gdn_dict, self._cfg.gdn_config, strict_bf16=True)
+            del gdn_dict
             return GdnDecoderLayerWeights(norms=norms, linear_attn=gdn_w, mlp=mlp)
         attn_w = _validate_and_build_full_attn(raw, layer_idx, self._cfg)
+        raw.clear()
+        del raw
         return AttnDecoderLayerWeights(norms=norms, self_attn=attn_w, mlp=mlp)
 
     def stream_decoder_layer_to_device(
@@ -1301,6 +1319,7 @@ class StreamingSafetensorsLoader:
                     out_proj=out_h,
                 )
                 del layer_w
+                release_host_memory()
                 return ResidentGdnLayerWeights(norms=norms, linear_attn=res_gdn, mlp=mlp)
             a = layer_w.self_attn
             qp_h = _alloc_bf16_weight(backend, a.q_proj, slot_id=slot_id)
@@ -1324,6 +1343,7 @@ class StreamingSafetensorsLoader:
                 k_norm=kn_h,
             )
             del layer_w
+            release_host_memory()
             return ResidentAttnLayerWeights(norms=norms, self_attn=res_attn, mlp=mlp)
         except Exception:
             for handle in allocated:
@@ -1529,4 +1549,5 @@ __all__ = [
     "load_model_to_device",
     "load_model_weights_from_dir",
     "load_p2_layer_slice_weights",
+    "release_host_memory",
 ]
