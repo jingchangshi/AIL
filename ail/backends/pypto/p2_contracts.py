@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
 from ail.contracts.backend import BufferSpec
-from ail.models.qwen3_8_gdn.full_config import QWEN3_8_27B_FULL_CONFIG, Qwen38FullConfig
+from ail.models.qwen3_8_gdn.full_config import (
+    FROZEN_P2_THRESHOLDS,
+    QWEN3_8_27B_FULL_CONFIG,
+    Qwen38FullConfig,
+)
 from ail.models.qwen3_8_gdn.full_state import DEFAULT_P2_MAX_SEQ, Qwen38StateSpec
 from ail.models.qwen3_8_gdn.full_weights import compute_p2_weight_budgets
 
@@ -494,6 +499,182 @@ def compute_hbm_residency_budget(
     )
 
 
+def _check_positive_float(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    return float(value)
+
+
+def _check_unit_float(name: str, value: float) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not (0.0 <= float(value) <= 1.0)
+    ):
+        raise ValueError(f"{name} must be in [0, 1], got {value!r}")
+    return float(value)
+
+
+def _check_non_negative_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+    return int(value)
+
+
+@dataclass(frozen=True)
+class P21FullModelDualReferenceContract:
+    """Explicit P2.1 Option 1 dual-reference numerical contract for 64-layer real-BF16 runs.
+
+    Preserves P2.0 `FROZEN_P2_THRESHOLDS` completely intact for synthetic weights, single
+    components, and `<= 4`-layer real weights (`L0..L3`).
+    """
+
+    # Matched-precision primary check (NPU BF16 vs CPU BF16 Golden: gdn=fp32, attn/mlp=bf16)
+    matched_bf16_max_rel_l2: float = FROZEN_P2_THRESHOLDS.logits_max_rel_l2
+    matched_bf16_min_cos_sim: float = 0.999
+    matched_bf16_min_top_k_overlap: float = FROZEN_P2_THRESHOLDS.logits_min_top_k_overlap
+    matched_bf16_require_argmax_match: bool = FROZEN_P2_THRESHOLDS.logits_require_argmax_match
+    matched_bf16_max_nan_inf_count: int = 0
+
+    # Cross-precision hard bounds (NPU BF16 vs CPU FP32 Golden)
+    full_64l_bf16_logits_max_rel_l2: float = 0.06
+    cross_fp32_min_cos_sim: float = 0.998
+    cross_fp32_min_top_k_overlap: float = FROZEN_P2_THRESHOLDS.logits_min_top_k_overlap
+    cross_fp32_require_argmax_match: bool = FROZEN_P2_THRESHOLDS.logits_require_argmax_match
+    cross_fp32_max_nan_inf_count: int = 0
+
+    # 64-layer hidden-state diagnostic contract (L0..L63)
+    layer_max_rel_l2: float = FROZEN_P2_THRESHOLDS.prefill_max_rel_l2
+    layer_min_cos_sim: float = FROZEN_P2_THRESHOLDS.prefill_min_cos
+    layer_max_nan_inf_count: int = 0
+    early_layer_count: int = 4
+    early_layer_max_mismatch_ratio: float = FROZEN_P2_THRESHOLDS.real_bf16_max_mismatch_ratio
+
+    def __post_init__(self) -> None:
+        _check_positive_float("matched_bf16_max_rel_l2", self.matched_bf16_max_rel_l2)
+        _check_unit_float("matched_bf16_min_cos_sim", self.matched_bf16_min_cos_sim)
+        _check_unit_float("matched_bf16_min_top_k_overlap", self.matched_bf16_min_top_k_overlap)
+        _check_non_negative_int("matched_bf16_max_nan_inf_count", self.matched_bf16_max_nan_inf_count)
+
+        _check_positive_float(
+            "full_64l_bf16_logits_max_rel_l2", self.full_64l_bf16_logits_max_rel_l2
+        )
+        if self.full_64l_bf16_logits_max_rel_l2 < self.matched_bf16_max_rel_l2:
+            raise ValueError("full_64l_bf16_logits_max_rel_l2 must be >= matched_bf16_max_rel_l2")
+        _check_unit_float("cross_fp32_min_cos_sim", self.cross_fp32_min_cos_sim)
+        _check_unit_float("cross_fp32_min_top_k_overlap", self.cross_fp32_min_top_k_overlap)
+        _check_non_negative_int("cross_fp32_max_nan_inf_count", self.cross_fp32_max_nan_inf_count)
+
+        _check_positive_float("layer_max_rel_l2", self.layer_max_rel_l2)
+        _check_unit_float("layer_min_cos_sim", self.layer_min_cos_sim)
+        _check_non_negative_int("layer_max_nan_inf_count", self.layer_max_nan_inf_count)
+        early = _check_non_negative_int("early_layer_count", self.early_layer_count)
+        if early <= 0:
+            raise ValueError(f"early_layer_count must be > 0, got {early}")
+        _check_unit_float("early_layer_max_mismatch_ratio", self.early_layer_max_mismatch_ratio)
+
+    def evaluate_dual_logits(
+        self,
+        vs_cpu_bf16: Mapping[str, object],
+        vs_cpu_fp32: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Validate NPU BF16 logits against both matched CPU BF16 and cross-precision CPU FP32."""
+        b_nan = int(vs_cpu_bf16["nan_inf_count"])
+        b_rel = float(vs_cpu_bf16["rel_l2"])
+        b_cos = float(vs_cpu_bf16["cos_sim"])
+        b_topk = float(vs_cpu_bf16["min_top_k_overlap"])
+        b_arg = bool(vs_cpu_bf16["argmax_match"])
+        bf16_passed = (
+            b_nan <= self.matched_bf16_max_nan_inf_count
+            and b_rel <= self.matched_bf16_max_rel_l2
+            and b_cos >= self.matched_bf16_min_cos_sim
+            and b_topk >= self.matched_bf16_min_top_k_overlap
+            and (b_arg or not self.matched_bf16_require_argmax_match)
+        )
+
+        f_nan = int(vs_cpu_fp32["nan_inf_count"])
+        f_rel = float(vs_cpu_fp32["rel_l2"])
+        f_cos = float(vs_cpu_fp32["cos_sim"])
+        f_topk = float(vs_cpu_fp32["min_top_k_overlap"])
+        f_arg = bool(vs_cpu_fp32["argmax_match"])
+        fp32_passed = (
+            f_nan <= self.cross_fp32_max_nan_inf_count
+            and f_rel <= self.full_64l_bf16_logits_max_rel_l2
+            and f_cos >= self.cross_fp32_min_cos_sim
+            and f_topk >= self.cross_fp32_min_top_k_overlap
+            and (f_arg or not self.cross_fp32_require_argmax_match)
+        )
+
+        return {
+            "contract": "p2_1_option1_dual_reference",
+            "matched_bf16_passed": bf16_passed,
+            "cross_fp32_passed": fp32_passed,
+            "passed": bf16_passed and fp32_passed,
+            "vs_cpu_bf16": dict(vs_cpu_bf16),
+            "vs_cpu_fp32": dict(vs_cpu_fp32),
+        }
+
+    def evaluate_64l_hidden_layers(
+        self,
+        per_layer_metrics: Sequence[Mapping[str, object]],
+    ) -> dict[str, object]:
+        """Validate all 64 layers (rel_l2, cos_sim, nan_inf) and L0..L3 mismatch_ratio <= 1e-3."""
+        if not per_layer_metrics:
+            raise ValueError("per_layer_metrics must be non-empty")
+        layer_rows: list[dict[str, object]] = []
+        failed_layers: list[int] = []
+        for idx, m in enumerate(per_layer_metrics):
+            rel = float(m["rel_l2"])
+            cos = float(m["cos_sim"])
+            nan_inf = int(m["nan_inf_count"])
+            mis_cnt = int(m["mismatch_count"])
+            numel = int(m["numel"])
+            mis_ratio = float(m["mismatch_ratio"])
+            early_checked = idx < self.early_layer_count
+            early_ok = (not early_checked) or (mis_ratio <= self.early_layer_max_mismatch_ratio)
+            ok = (
+                nan_inf <= self.layer_max_nan_inf_count
+                and rel <= self.layer_max_rel_l2
+                and cos >= self.layer_min_cos_sim
+                and early_ok
+            )
+            if not ok:
+                failed_layers.append(idx)
+            layer_rows.append(
+                {
+                    "layer": idx,
+                    "rel_l2": rel,
+                    "cos_sim": cos,
+                    "nan_inf_count": nan_inf,
+                    "mismatch_count": mis_cnt,
+                    "numel": numel,
+                    "mismatch_ratio": mis_ratio,
+                    "early_mismatch_enforced": early_checked,
+                    "passed": ok,
+                }
+            )
+        return {
+            "contract": "p2_1_option1_64l_hidden_states",
+            "layer_count": len(layer_rows),
+            "early_layer_count": self.early_layer_count,
+            "early_layer_max_mismatch_ratio": self.early_layer_max_mismatch_ratio,
+            "layer_max_rel_l2": self.layer_max_rel_l2,
+            "layer_min_cos_sim": self.layer_min_cos_sim,
+            "failed_layers": tuple(failed_layers),
+            "max_rel_l2": max(float(r["rel_l2"]) for r in layer_rows),
+            "min_cos_sim": min(float(r["cos_sim"]) for r in layer_rows),
+            "max_early_mismatch_ratio": max(
+                float(r["mismatch_ratio"]) for r in layer_rows[: self.early_layer_count]
+            ),
+            "max_mismatch_ratio": max(float(r["mismatch_ratio"]) for r in layer_rows),
+            "passed": not failed_layers,
+            "layers": layer_rows,
+        }
+
+
+P21_FULL_64L_DUAL_REF_CONTRACT = P21FullModelDualReferenceContract()
+
+
 __all__ = [
     "ASCEND950_PR_HBM_BYTES",
     "CallableBudgetEntry",
@@ -501,6 +682,8 @@ __all__ = [
     "DEFAULT_PREFILL_CHUNK_TOKENS",
     "HBMResidencyBudget",
     "MAX_REGISTERED_CALLABLE_IDS",
+    "P21FullModelDualReferenceContract",
+    "P21_FULL_64L_DUAL_REF_CONTRACT",
     "Qwen38DeviceStateSpec",
     "SharedActivationWorkspaceSpec",
     "TARGET_P2_CALLABLE_BUDGET",

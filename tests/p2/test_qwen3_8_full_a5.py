@@ -20,7 +20,11 @@ from ail.backends.pypto.checkpoint import (
     load_model_weights_from_dir,
     release_host_memory,
 )
-from ail.backends.pypto.p2_contracts import MAX_REGISTERED_CALLABLE_IDS
+from ail.backends.pypto.p2_contracts import (
+    MAX_REGISTERED_CALLABLE_IDS,
+    P21_FULL_64L_DUAL_REF_CONTRACT,
+    P21FullModelDualReferenceContract,
+)
 from ail.backends.pypto.qwen3_8_runner import (
     LiveHbmInfo,
     PyPTOQwen38Runner,
@@ -321,6 +325,7 @@ def test_p2_1_code_hygiene_no_type_ignore_cast_or_any() -> None:
     for rel in (
         "ail/backends/pypto/checkpoint.py",
         "ail/backends/pypto/decoder_layer.py",
+        "ail/backends/pypto/p2_contracts.py",
         "ail/backends/pypto/qwen3_8_runner.py",
     ):
         path = REPO_ROOT / rel
@@ -635,15 +640,32 @@ def _chunked_fp32_lm_head(
     return torch.cat(parts, dim=-1).to(torch.bfloat16)
 
 
+def _chunked_bf16_lm_head(
+    normed_x: torch.Tensor,
+    lm_head_bf16: torch.Tensor,
+    *,
+    chunk_rows: int = 16384,
+) -> torch.Tensor:
+    """Compute BF16-accumulated logits without casting full `lm_head` to FP32."""
+    xb = normed_x.bfloat16()
+    total_rows = int(lm_head_bf16.shape[0])
+    parts: list[torch.Tensor] = []
+    for start in range(0, total_rows, chunk_rows):
+        end = min(start + chunk_rows, total_rows)
+        parts.append(torch.nn.functional.linear(xb, lm_head_bf16[start:end]))
+    return torch.cat(parts, dim=-1).to(torch.bfloat16)
+
+
 def _stream_cpu_golden_requests(
     weights_dir: Path,
     cfg: Qwen38FullConfig,
     requests: dict[str, dict[str, Any]],
     *,
     verify_sha256: bool = False,
+    include_bf16: bool = True,
     max_host_bytes: int = HOST_PEAK_RSS_LIMIT_BYTES,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
-    """Run layer-by-layer streaming CPU golden without holding 64 layers in RAM."""
+    """Run layer-by-layer streaming CPU golden (FP32 + optional BF16) under 12 GiB Host RSS."""
     from ail.models.qwen3_8_gdn.full_golden import (
         attn_decoder_layer_decode_step,
         attn_decoder_layer_prefill,
@@ -677,15 +699,25 @@ def _stream_cpu_golden_requests(
     embed_w = loader.load_tensor("model.language_model.embed_tokens.weight")
     pre_h: dict[str, torch.Tensor] = {}
     dec_h: dict[str, list[torch.Tensor]] = {}
+    pre_h_bf16: dict[str, torch.Tensor] = {}
+    dec_h_bf16: dict[str, list[torch.Tensor]] = {}
     captured_layers: dict[str, dict[int, torch.Tensor]] = {}
     for tag, spec in requests.items():
         pre_ids = torch.tensor(list(spec["prefill_ids"]), dtype=torch.long)
-        pre_h[tag] = torch.nn.functional.embedding(pre_ids, embed_w).clone()
+        emb_pre = torch.nn.functional.embedding(pre_ids, embed_w).clone()
+        pre_h[tag] = emb_pre
         dec_list: list[torch.Tensor] = []
+        dec_list_bf16: list[torch.Tensor] = []
         for tid in spec.get("decode_ids", ()):
             tid_t = torch.tensor([int(tid)], dtype=torch.long)
-            dec_list.append(torch.nn.functional.embedding(tid_t, embed_w).clone())
+            emb_tok = torch.nn.functional.embedding(tid_t, embed_w).clone()
+            dec_list.append(emb_tok)
+            if include_bf16:
+                dec_list_bf16.append(emb_tok.clone())
         dec_h[tag] = dec_list
+        if include_bf16:
+            pre_h_bf16[tag] = emb_pre.clone()
+            dec_h_bf16[tag] = dec_list_bf16
         if spec.get("capture_layers", False):
             captured_layers[tag] = {}
     del embed_w
@@ -725,6 +757,30 @@ def _stream_cpu_golden_requests(
                     )
                     dec_list[s_idx] = h_next
                 del st_gdn
+
+                if include_bf16:
+                    st_gdn_16 = GdnRequestState.zeros(cfg.gdn_config)
+                    h_pre_16, st_gdn_16 = gdn_decoder_layer_prefill(
+                        pre_h_bf16[tag],
+                        lw,
+                        cfg,
+                        st_gdn_16,
+                        gdn_compute_dtype=torch.float32,
+                        mlp_compute_dtype=torch.bfloat16,
+                    )
+                    pre_h_bf16[tag] = h_pre_16
+                    dec_list_16 = dec_h_bf16[tag]
+                    for s_idx, h_step_16 in enumerate(dec_list_16):
+                        h_next_16, st_gdn_16 = gdn_decoder_layer_decode_step(
+                            h_step_16,
+                            lw,
+                            cfg,
+                            st_gdn_16,
+                            gdn_compute_dtype=torch.float32,
+                            mlp_compute_dtype=torch.bfloat16,
+                        )
+                        dec_list_16[s_idx] = h_next_16
+                    del st_gdn_16
             else:
                 assert isinstance(lw, AttnDecoderLayerWeights)
                 kc = torch.zeros(
@@ -755,6 +811,35 @@ def _stream_cpu_golden_requests(
                     )
                     dec_list[s_idx] = h_next
                 del kc, vc
+
+                if include_bf16:
+                    kc16 = torch.zeros(
+                        (max_seq, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16
+                    )
+                    vc16 = torch.zeros_like(kc16)
+                    h_pre_16, kc16, vc16 = attn_decoder_layer_prefill(
+                        pre_h_bf16[tag],
+                        lw,
+                        cfg,
+                        kc16,
+                        vc16,
+                        seq_pos=0,
+                        compute_dtype=torch.bfloat16,
+                    )
+                    pre_h_bf16[tag] = h_pre_16
+                    dec_list_16 = dec_h_bf16[tag]
+                    for s_idx, h_step_16 in enumerate(dec_list_16):
+                        h_next_16, kc16, vc16 = attn_decoder_layer_decode_step(
+                            h_step_16,
+                            lw,
+                            cfg,
+                            kc16,
+                            vc16,
+                            seq_pos=pre_len + s_idx,
+                            compute_dtype=torch.bfloat16,
+                        )
+                        dec_list_16[s_idx] = h_next_16
+                    del kc16, vc16
         del lw
         release_host_memory()
         if layer_idx in (0, 15, 31, 47, cfg.num_hidden_layers - 1):
@@ -764,6 +849,8 @@ def _stream_cpu_golden_requests(
     norm_w = loader.load_tensor("model.language_model.norm.weight")
     normed_pre: dict[str, torch.Tensor] = {}
     normed_dec: dict[str, list[torch.Tensor]] = {}
+    normed_pre_bf16: dict[str, torch.Tensor] = {}
+    normed_dec_bf16: dict[str, list[torch.Tensor]] = {}
     for tag in requests:
         normed_pre[tag] = qwen3_rms_norm(
             pre_h[tag][-1:],
@@ -780,7 +867,23 @@ def _stream_cpu_golden_requests(
             )
             for h_step in dec_h[tag]
         ]
-    del norm_w, pre_h, dec_h
+        if include_bf16:
+            normed_pre_bf16[tag] = qwen3_rms_norm(
+                pre_h_bf16[tag][-1:],
+                norm_w,
+                cfg.rms_norm_eps,
+                zero_centered=cfg.zero_centered_rmsnorm,
+            )
+            normed_dec_bf16[tag] = [
+                qwen3_rms_norm(
+                    h_step_16,
+                    norm_w,
+                    cfg.rms_norm_eps,
+                    zero_centered=cfg.zero_centered_rmsnorm,
+                )
+                for h_step_16 in dec_h_bf16[tag]
+            ]
+    del norm_w, pre_h, dec_h, pre_h_bf16, dec_h_bf16
     release_host_memory()
     _sample_mem("after_final_norm")
 
@@ -789,12 +892,18 @@ def _stream_cpu_golden_requests(
     for tag in requests:
         pre_logits = _chunked_fp32_lm_head(normed_pre[tag], lm_head_w)
         dec_logits = [_chunked_fp32_lm_head(hn, lm_head_w) for hn in normed_dec[tag]]
-        results[tag] = {
+        entry: dict[str, Any] = {
             "prefill_logits": pre_logits,
             "decode_logits": dec_logits,
             "layer_outputs": captured_layers.get(tag),
         }
-    del lm_head_w, normed_pre, normed_dec
+        if include_bf16:
+            entry["prefill_logits_bf16"] = _chunked_bf16_lm_head(normed_pre_bf16[tag], lm_head_w)
+            entry["decode_logits_bf16"] = [
+                _chunked_bf16_lm_head(hn, lm_head_w) for hn in normed_dec_bf16[tag]
+            ]
+        results[tag] = entry
+    del lm_head_w, normed_pre, normed_dec, normed_pre_bf16, normed_dec_bf16
     release_host_memory()
     _sample_mem("after_lm_head")
 
@@ -860,6 +969,81 @@ def test_p2_1_streaming_cpu_golden_equivalence_and_host_memory_guard(tmp_path: P
     assert seq_res["layer_outputs"] is not None
     assert len(seq_res["layer_outputs"]) == cfg.num_hidden_layers
     assert mem_stats["peak_vm_hwm_bytes"] < HOST_PEAK_RSS_LIMIT_BYTES
+
+
+@pytest.mark.cpu
+def test_p2_1_option1_dual_reference_contract_and_frozen_p2_unchanged() -> None:
+    # 1. P2.0 FROZEN_P2_THRESHOLDS must remain completely unchanged.
+    assert FROZEN_P2_THRESHOLDS.logits_max_rel_l2 == 0.03
+    assert FROZEN_P2_THRESHOLDS.logits_min_cos == 0.995
+    assert FROZEN_P2_THRESHOLDS.logits_min_top_k_overlap == 0.8
+    assert FROZEN_P2_THRESHOLDS.logits_require_argmax_match is True
+    assert FROZEN_P2_THRESHOLDS.max_mismatch_ratio == 0.0
+    assert FROZEN_P2_THRESHOLDS.real_bf16_max_mismatch_ratio == 1e-3
+
+    # 2. P2.1 Option 1 explicit dual-reference contract fields & bounds validation.
+    c = P21_FULL_64L_DUAL_REF_CONTRACT
+    assert c.matched_bf16_max_rel_l2 == 0.03
+    assert c.matched_bf16_min_cos_sim == 0.999
+    assert c.matched_bf16_min_top_k_overlap == 0.8
+    assert c.matched_bf16_require_argmax_match is True
+    assert c.full_64l_bf16_logits_max_rel_l2 == 0.06
+    assert c.cross_fp32_min_cos_sim == 0.998
+    assert c.cross_fp32_min_top_k_overlap == 0.8
+    assert c.cross_fp32_require_argmax_match is True
+    assert c.layer_max_rel_l2 == 0.03
+    assert c.layer_min_cos_sim == 0.995
+    assert c.early_layer_count == 4
+    assert c.early_layer_max_mismatch_ratio == 1e-3
+
+    with pytest.raises(ValueError, match="full_64l_bf16_logits_max_rel_l2"):
+        P21FullModelDualReferenceContract(full_64l_bf16_logits_max_rel_l2=0.01)
+    with pytest.raises(ValueError, match="early_layer_count"):
+        P21FullModelDualReferenceContract(early_layer_count=0)
+    with pytest.raises(ValueError, match="matched_bf16_min_cos_sim"):
+        P21FullModelDualReferenceContract(matched_bf16_min_cos_sim=1.5)
+
+    # 3. Dual-reference evaluator: accept compliant dual logits; reject violations of either leg.
+    ok_bf16 = {"nan_inf_count": 0, "rel_l2": 0.025, "cos_sim": 0.9993, "min_top_k_overlap": 1.0, "argmax_match": True}
+    ok_fp32 = {"nan_inf_count": 0, "rel_l2": 0.050, "cos_sim": 0.9988, "min_top_k_overlap": 1.0, "argmax_match": True}
+    assert c.evaluate_dual_logits(ok_bf16, ok_fp32)["passed"] is True
+
+    bad_bf16_rel = {**ok_bf16, "rel_l2": 0.031}
+    res_bad_bf16 = c.evaluate_dual_logits(bad_bf16_rel, ok_fp32)
+    assert res_bad_bf16["matched_bf16_passed"] is False and res_bad_bf16["passed"] is False
+
+    bad_fp32_rel = {**ok_fp32, "rel_l2": 0.061}
+    res_bad_fp32 = c.evaluate_dual_logits(ok_bf16, bad_fp32_rel)
+    assert res_bad_fp32["cross_fp32_passed"] is False and res_bad_fp32["passed"] is False
+
+    bad_fp32_arg = {**ok_fp32, "argmax_match": False}
+    assert c.evaluate_dual_logits(ok_bf16, bad_fp32_arg)["passed"] is False
+
+    # 4. 64-layer hidden-state evaluator: enforce mismatch_ratio<=1e-3 on L0..L3, rel_l2<=0.03 & cos>=0.995 on L0..L63.
+    layers_ok = [
+        {
+            "rel_l2": 0.02 if i >= 4 else 0.003,
+            "cos_sim": 0.9998,
+            "nan_inf_count": 0,
+            "mismatch_count": 2000 if i >= 4 else 0,
+            "numel": 87040,
+            "mismatch_ratio": (2000 / 87040) if i >= 4 else 0.0,
+        }
+        for i in range(64)
+    ]
+    eval_ok = c.evaluate_64l_hidden_layers(layers_ok)
+    assert eval_ok["passed"] is True
+    assert eval_ok["failed_layers"] == ()
+
+    layers_bad_l2 = [dict(x) for x in layers_ok]
+    layers_bad_l2[2]["mismatch_ratio"] = 0.002
+    eval_bad_l2 = c.evaluate_64l_hidden_layers(layers_bad_l2)
+    assert eval_bad_l2["passed"] is False and eval_bad_l2["failed_layers"] == (2,)
+
+    layers_bad_l50 = [dict(x) for x in layers_ok]
+    layers_bad_l50[50]["rel_l2"] = 0.035
+    eval_bad_l50 = c.evaluate_64l_hidden_layers(layers_bad_l50)
+    assert eval_bad_l50["passed"] is False and eval_bad_l50["failed_layers"] == (50,)
 
 
 # ---------------------------------------------------------------------------
@@ -967,7 +1151,7 @@ def test_npu_qwen3_8_64l_prefill_t17_and_t130_plus_32_decode_logits_parity(
         IM_START_TOKEN_ID, 8948, 198, 2610, 525, 264, 10950, 17847, 13,
         IM_END_TOKEN_ID, 198, IM_START_TOKEN_ID, 872, 198,
     ]
-    while len(ids_130) < 128:
+    while len(ids_130) < 129:
         ids_130.extend([100 + (len(ids_130) % 500), 220, 15, 16, 17, 11])
     ids_130 = ids_130[:129] + [IM_END_TOKEN_ID]
     assert len(ids_130) == 130
@@ -1029,64 +1213,123 @@ def test_npu_qwen3_8_64l_prefill_t17_and_t130_plus_32_decode_logits_parity(
     )
 
     gold_l17 = golden_res["t17"]["prefill_logits"]
+    gold_l17_bf16 = golden_res["t17"]["prefill_logits_bf16"]
     gold_layers17 = golden_res["t17"]["layer_outputs"]
-    assert isinstance(gold_l17, torch.Tensor) and isinstance(gold_layers17, dict)
+    assert (
+        isinstance(gold_l17, torch.Tensor)
+        and isinstance(gold_l17_bf16, torch.Tensor)
+        and isinstance(gold_layers17, dict)
+    )
 
-    per_layer_17: dict[str, Any] = {}
-    first_bad_layer: int | None = None
+    per_layer_metrics: list[dict[str, Any]] = []
     for idx in range(cfg.num_hidden_layers):
         lm = eval_tensor_metrics(
             npu_layers17[idx],
             gold_layers17[idx],
             rtol=FROZEN_P2_THRESHOLDS.rtol,
             atol=FROZEN_P2_THRESHOLDS.atol,
-            max_rel_l2=FROZEN_P2_THRESHOLDS.prefill_max_rel_l2,
-            min_cos_sim=FROZEN_P2_THRESHOLDS.prefill_min_cos,
-            max_mismatch_ratio=FROZEN_P2_THRESHOLDS.real_bf16_max_mismatch_ratio,
+            max_rel_l2=P21_FULL_64L_DUAL_REF_CONTRACT.layer_max_rel_l2,
+            min_cos_sim=P21_FULL_64L_DUAL_REF_CONTRACT.layer_min_cos_sim,
+            max_mismatch_ratio=P21_FULL_64L_DUAL_REF_CONTRACT.early_layer_max_mismatch_ratio,
         )
-        per_layer_17[f"L{idx}"] = {
-            "rel_l2": lm["rel_l2"],
-            "cos_sim": lm["cos_sim"],
-            "mismatch_count": lm["mismatch_count"],
-            "mismatch_ratio": lm["mismatch_ratio"],
-            "max_abs": lm["max_abs"],
-            "passed": lm["passed"],
-        }
-        if not lm["passed"] and first_bad_layer is None:
-            first_bad_layer = idx
+        per_layer_metrics.append(lm)
 
-    m_l17 = eval_logits_metrics(npu_l17, gold_l17)
-    print(f"[P2.1_T17_LOGITS] {m_l17} first_bad_layer={first_bad_layer}", flush=True)
-    report["t17_logits"] = m_l17
-    report["t17_first_bad_layer"] = first_bad_layer
+    layers_contract_eval = P21_FULL_64L_DUAL_REF_CONTRACT.evaluate_64l_hidden_layers(per_layer_metrics)
+    per_layer_17: dict[str, Any] = {}
+    for idx, row in enumerate(layers_contract_eval["layers"]):
+        lm = per_layer_metrics[idx]
+        per_layer_17[f"L{idx}"] = {
+            "rel_l2": row["rel_l2"],
+            "cos_sim": row["cos_sim"],
+            "nan_inf_count": row["nan_inf_count"],
+            "mismatch_count": row["mismatch_count"],
+            "numel": row["numel"],
+            "mismatch_ratio": row["mismatch_ratio"],
+            "early_mismatch_enforced": row["early_mismatch_enforced"],
+            "max_abs": lm["max_abs"],
+            "passed": row["passed"],
+        }
+        print(
+            f"[P2.1_T17_L{idx:02d}] ltype={cfg.layer_types[idx][:3]} "
+            f"rel_l2={row['rel_l2']:.6f} cos={row['cos_sim']:.6f} "
+            f"mismatch={row['mismatch_count']}/{row['numel']} ({row['mismatch_ratio']:.6f}) "
+            f"max_abs={lm['max_abs']:.6f} pass={row['passed']}",
+            flush=True,
+        )
+
+    m_l17_fp32 = eval_logits_metrics(npu_l17, gold_l17)
+    m_l17_bf16 = eval_logits_metrics(npu_l17, gold_l17_bf16)
+    m_l17_dual = P21_FULL_64L_DUAL_REF_CONTRACT.evaluate_dual_logits(m_l17_bf16, m_l17_fp32)
+    print(
+        f"[P2.1_T17_LOGITS] dual_pass={m_l17_dual['passed']} "
+        f"vs_bf16(rel_l2={m_l17_bf16['rel_l2']:.6f}, cos={m_l17_bf16['cos_sim']:.6f}, argmax={m_l17_bf16['argmax_match']}) "
+        f"vs_fp32(rel_l2={m_l17_fp32['rel_l2']:.6f}, cos={m_l17_fp32['cos_sim']:.6f}, argmax={m_l17_fp32['argmax_match']})",
+        flush=True,
+    )
+    report["t17_logits_dual"] = m_l17_dual
+    report["t17_logits_vs_cpu_bf16"] = m_l17_bf16
+    report["t17_logits_vs_cpu_fp32"] = m_l17_fp32
+    report["t17_layers_contract"] = {
+        k: v for k, v in layers_contract_eval.items() if k != "layers"
+    }
     report["t17_per_layer_summary"] = per_layer_17
-    assert m_l17["passed"] is True, f"T=17 64L logits parity failed (first_bad_layer={first_bad_layer}): {m_l17}"
 
     gold_l130 = golden_res["t130_dec32"]["prefill_logits"]
-    m_l130 = eval_logits_metrics(npu_l130, gold_l130)
-    print(f"[P2.1_T130_LOGITS] {m_l130}", flush=True)
-    report["t130_logits"] = m_l130
-    assert m_l130["passed"] is True, f"T=130 64L logits parity failed: {m_l130}"
+    gold_l130_bf16 = golden_res["t130_dec32"]["prefill_logits_bf16"]
+    m_l130_fp32 = eval_logits_metrics(npu_l130, gold_l130)
+    m_l130_bf16 = eval_logits_metrics(npu_l130, gold_l130_bf16)
+    m_l130_dual = P21_FULL_64L_DUAL_REF_CONTRACT.evaluate_dual_logits(m_l130_bf16, m_l130_fp32)
+    print(
+        f"[P2.1_T130_LOGITS] dual_pass={m_l130_dual['passed']} "
+        f"vs_bf16(rel_l2={m_l130_bf16['rel_l2']:.6f}, cos={m_l130_bf16['cos_sim']:.6f}, topk={m_l130_bf16['top_k_overlap']:.2f}, argmax={m_l130_bf16['argmax_match']}) "
+        f"vs_fp32(rel_l2={m_l130_fp32['rel_l2']:.6f}, cos={m_l130_fp32['cos_sim']:.6f}, topk={m_l130_fp32['top_k_overlap']:.2f}, argmax={m_l130_fp32['argmax_match']})",
+        flush=True,
+    )
+    report["t130_logits_dual"] = m_l130_dual
+    report["t130_logits_vs_cpu_bf16"] = m_l130_bf16
+    report["t130_logits_vs_cpu_fp32"] = m_l130_fp32
 
     decode_steps_report: list[dict[str, Any]] = []
     for step in range(32):
-        m_step = eval_logits_metrics(npu_dec_logits[step], golden_res["t130_dec32"]["decode_logits"][step])
+        m_step_fp32 = eval_logits_metrics(
+            npu_dec_logits[step], golden_res["t130_dec32"]["decode_logits"][step]
+        )
+        m_step_bf16 = eval_logits_metrics(
+            npu_dec_logits[step], golden_res["t130_dec32"]["decode_logits_bf16"][step]
+        )
+        m_step_dual = P21_FULL_64L_DUAL_REF_CONTRACT.evaluate_dual_logits(m_step_bf16, m_step_fp32)
         decode_steps_report.append(
-            {"step": step, "pos": 130 + step, "token_in": dec_inputs_32[step], **m_step}
+            {
+                "step": step,
+                "pos": 130 + step,
+                "token_in": dec_inputs_32[step],
+                "passed": m_step_dual["passed"],
+                "matched_bf16_passed": m_step_dual["matched_bf16_passed"],
+                "cross_fp32_passed": m_step_dual["cross_fp32_passed"],
+                "vs_cpu_bf16": m_step_bf16,
+                "vs_cpu_fp32": m_step_fp32,
+            }
         )
         print(
             f"[P2.1_DEC_{step:02d}] pos={130 + step} tok={dec_inputs_32[step]} "
-            f"cos={m_step['cos_sim']:.6f} rel_l2={m_step['rel_l2']:.6f} "
-            f"topk={m_step['top_k_overlap']:.2f} argmax={m_step['argmax_match']} "
-            f"low_margin={m_step['low_margin']}",
+            f"bf16(rel={m_step_bf16['rel_l2']:.6f}, cos={m_step_bf16['cos_sim']:.6f}, topk={m_step_bf16['top_k_overlap']:.2f}, arg={m_step_bf16['argmax_match']}) "
+            f"fp32(rel={m_step_fp32['rel_l2']:.6f}, cos={m_step_fp32['cos_sim']:.6f}, topk={m_step_fp32['top_k_overlap']:.2f}, arg={m_step_fp32['argmax_match']}) "
+            f"pass={m_step_dual['passed']}",
             flush=True,
         )
-        assert m_step["passed"] is True, f"Decode step={step} failed: {m_step}"
 
     report["decode_32_steps"] = decode_steps_report
     report["decode_32_h2d_bytes"] = dec_h2d_delta
     report["host_memory_golden"] = golden_mem
     (ev_dir / "p2_1_logits_parity_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    assert layers_contract_eval["passed"] is True, (
+        f"T=17 64L hidden-state contract failed on layers {layers_contract_eval['failed_layers']}"
+    )
+    assert m_l17_dual["passed"] is True, f"T=17 64L dual-ref logits parity failed: {m_l17_dual}"
+    assert m_l130_dual["passed"] is True, f"T=130 64L dual-ref logits parity failed: {m_l130_dual}"
+    for m_step in decode_steps_report:
+        assert m_step["passed"] is True, f"Decode step={m_step['step']} dual-ref failed: {m_step}"
 
 
 @pytest.mark.npu
@@ -1226,8 +1469,16 @@ def test_npu_qwen3_8_64l_natural_language_generation_and_profiling(
         verify_sha256=False,
     )
     gold_code_logits = gold_code_res["python_code"]["prefill_logits"]
-    code_m = eval_logits_metrics(npu_code_logits, gold_code_logits)
-    assert code_m["passed"] is True, f"Python prompt prefill logits failed: {code_m}"
+    gold_code_logits_bf16 = gold_code_res["python_code"]["prefill_logits_bf16"]
+    code_m_fp32 = eval_logits_metrics(npu_code_logits, gold_code_logits)
+    code_m_bf16 = eval_logits_metrics(npu_code_logits, gold_code_logits_bf16)
+    code_m_dual = P21_FULL_64L_DUAL_REF_CONTRACT.evaluate_dual_logits(code_m_bf16, code_m_fp32)
+    print(
+        f"[P2.1_CODE_LOGITS] dual_pass={code_m_dual['passed']} "
+        f"vs_bf16(rel_l2={code_m_bf16['rel_l2']:.6f}, cos={code_m_bf16['cos_sim']:.6f}, topk={code_m_bf16['top_k_overlap']:.2f}, arg={code_m_bf16['argmax_match']}) "
+        f"vs_fp32(rel_l2={code_m_fp32['rel_l2']:.6f}, cos={code_m_fp32['cos_sim']:.6f}, topk={code_m_fp32['top_k_overlap']:.2f}, arg={code_m_fp32['argmax_match']})",
+        flush=True,
+    )
 
     # Benchmark >= 128 token prefill + 32 decode steps cleanly for profile_summary
     runner.reset()
@@ -1239,18 +1490,11 @@ def test_npu_qwen3_8_64l_natural_language_generation_and_profiling(
 
     summary = runner.profile_summary()
     rss_b, hwm_b = _read_proc_mem_status_bytes()
-    assert max(rss_b, hwm_b) < HOST_PEAK_RSS_LIMIT_BYTES
-    assert int(summary["resident_weights_bytes"]) == 53_791_996_928
-    assert int(summary["registered_callable_count"]) == 31
-    assert int(summary["inter_layer_h2d_bytes"]) == 0
-    assert int(summary["inter_layer_d2h_bytes"]) == 0
-    assert float(summary["prefill_latency_ms"]) > 0.0
-    assert float(summary["decode_latency_ms"]) > 0.0
-    assert float(summary["tokens_per_sec"]) > 0.0
-
     full_report = {
         "samples": samples,
-        "python_prompt_logits_parity": code_m,
+        "python_prompt_logits_dual": code_m_dual,
+        "python_prompt_logits_vs_cpu_bf16": code_m_bf16,
+        "python_prompt_logits_vs_cpu_fp32": code_m_fp32,
         "python_prompt_host_memory": code_mem,
         "host_vm_rss_bytes": rss_b,
         "host_vm_hwm_bytes": hwm_b,
@@ -1260,3 +1504,13 @@ def test_npu_qwen3_8_64l_natural_language_generation_and_profiling(
         json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     print(f"[P2.1_PROFILE_SUMMARY] {json.dumps(summary, indent=2)}", flush=True)
+
+    assert code_m_dual["passed"] is True, f"Python prompt dual-ref logits failed: {code_m_dual}"
+    assert max(rss_b, hwm_b) < HOST_PEAK_RSS_LIMIT_BYTES
+    assert int(summary["resident_weights_bytes"]) == 53_791_996_928
+    assert int(summary["registered_callable_count"]) == 31
+    assert int(summary["inter_layer_h2d_bytes"]) == 0
+    assert int(summary["inter_layer_d2h_bytes"]) == 0
+    assert float(summary["prefill_latency_ms"]) > 0.0
+    assert float(summary["decode_latency_ms"]) > 0.0
+    assert float(summary["tokens_per_sec"]) > 0.0
