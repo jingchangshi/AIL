@@ -112,7 +112,23 @@ from .conftest import (
 
 def _seed_bf16(shape: tuple[int, ...], *, seed: int, scale: float = 0.25) -> torch.Tensor:
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    return (torch.randn(shape, generator=gen, dtype=torch.float32) * scale).to(torch.bfloat16)
+    numel = 1
+    for dim in shape:
+        numel *= int(dim)
+    if numel <= 16_000_000 or len(shape) < 2:
+        t = torch.randn(shape, generator=gen, dtype=torch.float32)
+        t.mul_(scale)
+        return t.to(torch.bfloat16)
+    # Chunk large 2D+ matrices along dim 0 so peak Host RSS stays well below 12 GiB.
+    out = torch.empty(shape, dtype=torch.bfloat16)
+    rows = int(shape[0])
+    step = 16384
+    for start in range(0, rows, step):
+        end = min(start + step, rows)
+        chunk = torch.randn((end - start, *shape[1:]), generator=gen, dtype=torch.float32)
+        chunk.mul_(scale)
+        out[start:end].copy_(chunk.to(torch.bfloat16))
+    return out
 
 
 # ===========================================================================
@@ -1113,7 +1129,15 @@ def test_t1_f6_05_p1_gdn_runner_no_regression_on_npu(p2_npu_backend: DeviceBacke
     # Also confirm M3 module exists when running M3 regression gate.
     require_p2_symbol("ail.backends.pypto.decoder_layer", "PyPTODecoderLayerRunner")
 
-    cfg = make_test_gdn_config()
+    cfg = make_test_gdn_config(
+        hidden_size=256,
+        num_value_heads=16,
+        num_key_heads=8,
+        key_head_dim=32,
+        value_head_dim=32,
+        conv_kernel_dim=4,
+        chunk_size=16,
+    )
     weights = make_synthetic_gdn_weights(cfg, seed=640)
     runner = PyPTOGdnRunner(p2_npu_backend, cfg, weights, runtime="tensormap_and_ringbuffer")
     slot = runner.alloc_slot(0)
@@ -1598,20 +1622,28 @@ def test_t1_f11_01_cpu_llla_full_model_prefill_vs_decode_equivalence(
 def test_t1_f11_02_token_io_embed_and_lm_head_npu(p2_npu_backend: DeviceBackend) -> None:
     token_io_cls = require_p2_symbol("ail.backends.pypto.token_io", "PyPTOTokenIO")
     cfg = QWEN3_8_27B_FULL_CONFIG
-    embed_w = _seed_bf16((cfg.vocab_size, cfg.hidden_size), seed=1101, scale=0.02)
-    lm_head_w = _seed_bf16((cfg.vocab_size, cfg.hidden_size), seed=1102, scale=0.02)
     token_io = token_io_cls(p2_npu_backend, cfg)
+    embed_w: torch.Tensor | None = None
+    lm_head_w: torch.Tensor | None = None
     try:
-        for ids_list, mode in (([1, 42, 1024, 248045], "prefill"), ([42], "decode")):
+        cases = (([1, 42, 1024, 248045], "prefill"), ([42], "decode"))
+        embed_w = _seed_bf16((cfg.vocab_size, cfg.hidden_size), seed=1101, scale=0.02)
+        hidden_cases: list[tuple[torch.Tensor, str, int]] = []
+        for ids_list, mode in cases:
             ids = torch.tensor(ids_list, dtype=torch.long)
             g_emb = F.embedding(ids, embed_w)
             a_emb = to_torch_tensor(token_io.embed_tokens(ids, embed_w))
             assert_p2_tensor_close(a_emb, g_emb, mode=mode, label=f"T1-F11-02 embed T={len(ids_list)}")
+            hidden_cases.append((g_emb[-1:].clone(), mode, len(ids_list)))
+        del embed_w
+        embed_w = None
+        release_host_memory()
 
-            hidden = g_emb[-1:]
+        lm_head_w = _seed_bf16((cfg.vocab_size, cfg.hidden_size), seed=1102, scale=0.02)
+        for hidden, _mode, t_len in hidden_cases:
             g_logits = chunked_fp32_lm_head(hidden, lm_head_w)
             a_logits = to_torch_tensor(token_io.lm_head(hidden, lm_head_w))
-            assert_p2_logits_close(a_logits, g_logits, label=f"T1-F11-02 lm_head T={len(ids_list)}")
+            assert_p2_logits_close(a_logits, g_logits, label=f"T1-F11-02 lm_head T={t_len}")
     finally:
         token_io.close()
         del embed_w, lm_head_w
