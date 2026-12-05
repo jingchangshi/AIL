@@ -38,7 +38,7 @@ from ail.backends.pypto.gdn_prefill import PyPTOGdnPrefill
 from ail.backends.pypto.gdn_runner import ResidentGdnWeights
 if TYPE_CHECKING:
     from ail.backends.pypto.layer_composite import PyPTOCompositeLayerExecutor
-from ail.backends.pypto.mlp_norm import PyPTOMlpNormRunner, ResidentMlpWeights
+from ail.backends.pypto.mlp_norm import PyPTOMlpNormRunner, ResidentMlpWeights, _backend_runtime_name
 from ail.contracts.backend import (
     BufferHandle,
     BufferSpec,
@@ -73,6 +73,7 @@ from ail.models.qwen3_8_gdn.state import GdnRequestState, GdnStateSpec
 from ail.models.qwen3_8_gdn.weights import GdnLayerWeights, validate_gdn_layer_weights
 
 DEFAULT_DECODER_CHUNK_TOKENS = ATTN_PREFILL_CHUNK_TOKENS  # 64
+DEFAULT_DECODER_RUNTIME = "percounter"
 
 _GDN_SHARED_PROGRAM_CACHE: WeakKeyDictionary[
     PyPTOBackend, WeakValueDictionary[str, CompiledProgramHandle]
@@ -1242,7 +1243,7 @@ class PyPTODecoderLayerRunner:
         *,
         prefill_chunk_tokens: int = DEFAULT_DECODER_CHUNK_TOKENS,
         max_seq: int = DEFAULT_P2_MAX_SEQ,
-        runtime: str = "tensormap_and_ringbuffer",
+        runtime: str | None = None,
         gdn_core_out_dtype: str = "bf16",
         use_gdn_composite: bool = True,
         gdn_decode_variant: str = "auto_jit",
@@ -1261,7 +1262,13 @@ class PyPTODecoderLayerRunner:
                 f"PyPTODecoderLayerRunner standardizes on prefill_chunk_tokens=64, got {prefill_chunk_tokens}"
             )
         _validate_positive_int("max_seq", max_seq)
-        req_rt = _resolve_runtime_name(runtime)
+        if runtime is None:
+            try:
+                req_rt = _backend_runtime_name(backend)
+            except CompilationError:
+                req_rt = DEFAULT_DECODER_RUNTIME
+        else:
+            req_rt = _resolve_runtime_name(runtime)
         supported_rts = ("tensormap_and_ringbuffer", "percounter", "host_build_graph")
         if req_rt not in supported_rts:
             raise CompilationError(
@@ -1477,12 +1484,8 @@ class PyPTODecoderLayerRunner:
         self._require_open()
         ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
         if self._use_layer_composite:
-            if ms != self._max_seq:
-                raise UnsupportedShapeError(
-                    f"Composite layer runner compiled with max_seq={self._max_seq}, got {ms}"
-                )
             assert self._layer_composite is not None
-            self._layer_composite.prepare_prefill()
+            self._layer_composite.prepare_prefill(max_seq=ms)
             self._mlp_norm.prepare_rmsnorm_only(prefill=True, decode=False)
             self._ensure_activation_buffers(self._chunk_tokens)
             return
@@ -1500,12 +1503,8 @@ class PyPTODecoderLayerRunner:
         self._require_open()
         ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
         if self._use_layer_composite:
-            if ms != self._max_seq:
-                raise UnsupportedShapeError(
-                    f"Composite layer runner compiled with max_seq={self._max_seq}, got {ms}"
-                )
             assert self._layer_composite is not None
-            self._layer_composite.prepare_decode()
+            self._layer_composite.prepare_decode(max_seq=ms)
             self._mlp_norm.prepare_rmsnorm_only(prefill=False, decode=True)
             self._ensure_activation_buffers(1)
             return

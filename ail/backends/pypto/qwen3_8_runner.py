@@ -35,7 +35,7 @@ from ail.backends.pypto.decoder_layer import (
 )
 from ail.backends.pypto.dtypes import normalize_dtype_name
 from ail.backends.pypto.layer_composite import _config_tag as _layer_config_tag
-from ail.backends.pypto.mlp_norm import _validate_resident_mlp_weights
+from ail.backends.pypto.mlp_norm import _backend_runtime_name, _validate_resident_mlp_weights
 from ail.backends.pypto.p2_contracts import (
     MAX_REGISTERED_CALLABLE_IDS,
     SharedActivationWorkspaceSpec,
@@ -728,6 +728,8 @@ class _QwenRunnerLayerObserver:
 class PyPTOQwen38Runner:
     """Device-resident 64-layer single-request runner for Qwen3.8-27B BF16 on Ascend950 PR."""
 
+    DEFAULT_PRODUCTION_RUNTIME = "percounter"
+
     def __init__(
         self,
         backend: PyPTOBackend,
@@ -735,7 +737,7 @@ class PyPTOQwen38Runner:
         *,
         max_seq: int = DEFAULT_P2_MAX_SEQ,
         prefill_chunk_tokens: int = DEFAULT_DECODER_CHUNK_TOKENS,
-        runtime: str = "tensormap_and_ringbuffer",
+        runtime: str | None = None,
         gdn_core_out_dtype: str = "bf16",
         use_gdn_composite: bool = True,
         gdn_decode_variant: str = "auto_jit",
@@ -760,7 +762,13 @@ class PyPTOQwen38Runner:
             raise ValueError(
                 f"max_seq ({max_seq}) exceeds max_position_embeddings ({config.max_position_embeddings})"
             )
-        req_rt = _resolve_runtime_name(runtime)
+        if runtime is None:
+            try:
+                req_rt = _backend_runtime_name(backend)
+            except CompilationError:
+                req_rt = self.DEFAULT_PRODUCTION_RUNTIME
+        else:
+            req_rt = _resolve_runtime_name(runtime)
         supported_rts = ("tensormap_and_ringbuffer", "percounter", "host_build_graph")
         if req_rt not in supported_rts:
             raise CompilationError(
@@ -1281,10 +1289,12 @@ class PyPTOQwen38Runner:
             )
         if self._decoder_runner.use_layer_composite:
             layer_comp = self._decoder_runner.layer_composite_executor
-            already_has_ms = (
-                layer_comp is not None
-                and layer_comp.max_seq == ms
-                and len(layer_comp.registered_programs()) > 0
+            already_has_ms = layer_comp is not None and (
+                (ms in layer_comp._attn_decode_progs and layer_comp._attn_decode_progs[ms].is_registered)
+                or (
+                    ms in layer_comp._attn_prefill_progs
+                    and layer_comp._attn_prefill_progs[ms].is_registered
+                )
             )
         else:
             attn_runner = self._decoder_runner._attn_runner

@@ -3142,8 +3142,8 @@ class PyPTOCompositeLayerExecutor:
         self._gdn_prefill_prog: CompiledProgramHandle | None = None
         self._gdn_prefill_cng_prog: CompiledProgramHandle | None = None
         self._gdn_prefill_df_prog: CompiledProgramHandle | None = None
-        self._attn_decode_prog: CompiledProgramHandle | None = None
-        self._attn_prefill_prog: CompiledProgramHandle | None = None
+        self._attn_decode_progs: dict[int, CompiledProgramHandle] = {}
+        self._attn_prefill_progs: dict[int, CompiledProgramHandle] = {}
 
     @property
     def backend(self) -> PyPTOBackend:
@@ -3484,11 +3484,12 @@ class PyPTOCompositeLayerExecutor:
         self._gdn_prefill_df_prog = h2
         return (h1, h2)
 
-    def _ensure_attn_decode_prog(self) -> CompiledProgramHandle:
-        if self._attn_decode_prog is not None and self._attn_decode_prog.is_registered:
-            return self._attn_decode_prog
+    def _ensure_attn_decode_prog(self, max_seq: int | None = None) -> CompiledProgramHandle:
+        ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
+        cached = self._attn_decode_progs.get(ms)
+        if cached is not None and cached.is_registered:
+            return cached
         c = self._config
-        ms = self._max_seq
         tag = _config_tag(c)
         spec = ProgramSpec(
             program_id=f"comp_attn_layer_dec_{tag}_ms{ms}_rt_{self._runtime}",
@@ -3523,15 +3524,16 @@ class PyPTOCompositeLayerExecutor:
                 torch.empty((1, hs), dtype=torch.bfloat16),
             ),
         )
-        self._attn_decode_prog = handle
+        self._attn_decode_progs[ms] = handle
         return handle
 
-    def _ensure_attn_prefill_prog(self) -> CompiledProgramHandle:
-        if self._attn_prefill_prog is not None and self._attn_prefill_prog.is_registered:
-            return self._attn_prefill_prog
+    def _ensure_attn_prefill_prog(self, max_seq: int | None = None) -> CompiledProgramHandle:
+        ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
+        cached = self._attn_prefill_progs.get(ms)
+        if cached is not None and cached.is_registered:
+            return cached
         c = self._config
         ct = self._chunk_tokens
-        ms = self._max_seq
         tag = _config_tag(c)
         spec = ProgramSpec(
             program_id=f"comp_attn_layer_prefill_{tag}_ct{ct}_ms{ms}_rt_{self._runtime}",
@@ -3567,18 +3569,20 @@ class PyPTOCompositeLayerExecutor:
                 torch.empty((ct, hs), dtype=torch.bfloat16),
             ),
         )
-        self._attn_prefill_prog = handle
+        self._attn_prefill_progs[ms] = handle
         return handle
 
-    def prepare_decode(self) -> None:
+    def prepare_decode(self, *, max_seq: int | None = None) -> None:
         self._require_open()
+        ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
         self._ensure_inv_freq()
         self._ensure_io_buffers(1)
         self._ensure_gdn_decode_prog()
-        self._ensure_attn_decode_prog()
+        self._ensure_attn_decode_prog(ms)
 
-    def prepare_prefill(self) -> None:
+    def prepare_prefill(self, *, max_seq: int | None = None) -> None:
         self._require_open()
+        ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
         self._ensure_inv_freq()
         self._ensure_gdn_constants()
         self._ensure_io_buffers(self._chunk_tokens)
@@ -3587,28 +3591,40 @@ class PyPTOCompositeLayerExecutor:
             self._ensure_gdn_prefill_split_progs()
         else:
             self._ensure_gdn_prefill_prog()
-        self._ensure_attn_prefill_prog()
+        self._ensure_attn_prefill_prog(ms)
 
-    def prepare(self, *, prefill: bool = True, decode: bool = True) -> None:
+    def prepare(
+        self,
+        *,
+        prefill: bool = True,
+        decode: bool = True,
+        max_seq: int | None = None,
+    ) -> None:
         self._require_open()
         if decode:
-            self.prepare_decode()
+            self.prepare_decode(max_seq=max_seq)
         if prefill:
-            self.prepare_prefill()
+            self.prepare_prefill(max_seq=max_seq)
 
     def registered_programs(self) -> dict[str, CompiledProgramHandle]:
-        """Return currently registered composite layer programs (max 5 callables total)."""
+        """Return currently registered composite layer programs."""
         out: dict[str, CompiledProgramHandle] = {}
         for name, prog in (
             ("gdn_layer_decode", self._gdn_decode_prog),
             ("gdn_layer_prefill", self._gdn_prefill_prog),
             ("gdn_layer_prefill_cng", self._gdn_prefill_cng_prog),
             ("gdn_layer_prefill_delta_ffn", self._gdn_prefill_df_prog),
-            ("attn_layer_decode", self._attn_decode_prog),
-            ("attn_layer_prefill", self._attn_prefill_prog),
         ):
             if prog is not None and prog.is_registered:
                 out[name] = prog
+        for ms, prog in sorted(self._attn_decode_progs.items()):
+            if prog.is_registered:
+                key = "attn_layer_decode" if ms == self._max_seq else f"attn_layer_decode_ms{ms}"
+                out[key] = prog
+        for ms, prog in sorted(self._attn_prefill_progs.items()):
+            if prog.is_registered:
+                key = "attn_layer_prefill" if ms == self._max_seq else f"attn_layer_prefill_ms{ms}"
+                out[key] = prog
         return out
 
     def _resolve_gdn_layer_weights(
@@ -4003,9 +4019,13 @@ class PyPTOCompositeLayerExecutor:
     ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
         """Run one T=1 FullAttn Decoder Layer decode step in 1 launch."""
         self._require_open()
-        self.prepare_decode()
         c = self._config
-        ms = self._max_seq
+        if not isinstance(k_cache, BufferHandle) or len(k_cache.shape) != 3 or int(k_cache.shape[0]) <= 0:
+            raise UnsupportedShapeError(
+                f"k_cache must have shape [max_seq>0, {c.num_key_value_heads}, {c.head_dim}]"
+            )
+        ms = int(k_cache.shape[0])
+        self.prepare_decode(max_seq=ms)
         if isinstance(seq_pos, bool) or not isinstance(seq_pos, int) or seq_pos < 0 or seq_pos + 1 > ms:
             raise UnsupportedShapeError(f"seq_pos must be in [0, {ms - 1}], got {seq_pos!r}")
         res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
@@ -4027,7 +4047,7 @@ class PyPTOCompositeLayerExecutor:
             if x_buf is target_out:
                 raise UnsupportedShapeError("out_buf must be distinct from input BufferHandle for 1-launch layer")
             inv_freq_h = self._ensure_inv_freq()
-            prog = self._ensure_attn_decode_prog()
+            prog = self._ensure_attn_decode_prog(ms)
             t0 = time.perf_counter()
             res = self._backend.run(
                 prog,
@@ -4095,10 +4115,14 @@ class PyPTOCompositeLayerExecutor:
     ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
         """Run one FullAttn Decoder Layer prefill chunk (`valid_t <= chunk_tokens`) in 1 launch."""
         self._require_open()
-        self.prepare_prefill()
         c = self._config
         ct = self._chunk_tokens
-        ms = self._max_seq
+        if not isinstance(k_cache, BufferHandle) or len(k_cache.shape) != 3 or int(k_cache.shape[0]) <= 0:
+            raise UnsupportedShapeError(
+                f"k_cache must have shape [max_seq>0, {c.num_key_value_heads}, {c.head_dim}]"
+            )
+        ms = int(k_cache.shape[0])
+        self.prepare_prefill(max_seq=ms)
         if isinstance(seq_pos, bool) or not isinstance(seq_pos, int) or seq_pos < 0:
             raise UnsupportedShapeError(f"seq_pos must be non-negative int, got {seq_pos!r}")
         res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
@@ -4137,7 +4161,7 @@ class PyPTOCompositeLayerExecutor:
             if x_buf is target_out:
                 raise UnsupportedShapeError("out_buf must be distinct from input BufferHandle for 1-launch layer")
             inv_freq_h = self._ensure_inv_freq()
-            prog = self._ensure_attn_prefill_prog()
+            prog = self._ensure_attn_prefill_prog(ms)
             t0 = time.perf_counter()
             res = self._backend.run(
                 prog,
@@ -4275,9 +4299,13 @@ class PyPTOCompositeLayerExecutor:
     ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
         """Run arbitrary-length FullAttn Decoder Layer prefill using 1 launch per chunk."""
         self._require_open()
-        self.prepare_prefill()
         c = self._config
         ct = self._chunk_tokens
+        if not isinstance(k_cache, BufferHandle) or len(k_cache.shape) != 3 or int(k_cache.shape[0]) <= 0:
+            raise UnsupportedShapeError(
+                f"k_cache must have shape [max_seq>0, {c.num_key_value_heads}, {c.head_dim}]"
+            )
+        self.prepare_prefill(max_seq=int(k_cache.shape[0]))
         if isinstance(x, BufferHandle):
             _validate_handle(x, "x", (ct, c.hidden_size), "bf16")
             return self.run_attn_layer_prefill_chunk(
@@ -4352,10 +4380,6 @@ class PyPTOCompositeLayerExecutor:
         c = self._config
         if not state.is_valid:
             raise BackendError(f"HybridDeviceState is invalid: {state.invalid_reason}")
-        if state.max_seq != self._max_seq:
-            raise UnsupportedShapeError(
-                f"state.max_seq ({state.max_seq}) != executor max_seq ({self._max_seq})"
-            )
         if len(layers_weights) != len(state.layer_types):
             raise UnsupportedShapeError(
                 f"layers_weights length ({len(layers_weights)}) != state.layer_types ({len(state.layer_types)})"
@@ -4375,9 +4399,9 @@ class PyPTOCompositeLayerExecutor:
             )
 
         if cap == 1:
-            self.prepare_decode()
+            self.prepare_decode(max_seq=state.max_seq)
         else:
-            self.prepare_prefill()
+            self.prepare_prefill(max_seq=state.max_seq)
         io = self._ensure_io_buffers(cap)
         target_final = None if out_buf is None else _validate_handle(out_buf, "out_buf", (cap, c.hidden_size), "bf16")
 
@@ -4540,8 +4564,8 @@ class PyPTOCompositeLayerExecutor:
             self._gdn_prefill_prog = None
             self._gdn_prefill_cng_prog = None
             self._gdn_prefill_df_prog = None
-            self._attn_decode_prog = None
-            self._attn_prefill_prog = None
+            self._attn_decode_progs.clear()
+            self._attn_prefill_progs.clear()
             self._closed = True
             if self._owns_backend:
                 self._backend.close()

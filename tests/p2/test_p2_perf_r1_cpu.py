@@ -530,8 +530,9 @@ def test_r4_step4_layer_composite_and_multi_runtime_cpu(
                 bk._target.backend_type, bk._target.execution_mode, rt, bk._target.device_id
             ),
         )
-        q = PyPTOQwen38Runner(bk, cfg4, max_seq=160, runtime=rt)
+        q = PyPTOQwen38Runner(bk, cfg4, max_seq=160)
         try:
+            assert q.DEFAULT_PRODUCTION_RUNTIME == "percounter"
             assert q._runtime == rt
             dr = q._decoder_runner
             assert dr.use_layer_composite is True
@@ -562,6 +563,18 @@ def test_r4_step4_layer_composite_and_multi_runtime_cpu(
             assert q.last_execution_result.metadata["host_launch_count"] == 7
             assert q.last_execution_result.metadata["inter_layer_h2d_bytes"] == 0
             assert q.last_execution_result.metadata["inter_layer_d2h_bytes"] == 0
+
+            # Verify multi-max_seq state allocation + execution (+2 Attn layer CIDs)
+            st_192 = q.alloc_state(max_seq=192)
+            try:
+                out_192 = q.prefill([1, 2, 3], state=st_192)
+                assert tuple(out_192.shape) == (1, cfg4.vocab_size)
+                assert q.registered_callable_count() == expected_cids + 1
+                dec_192 = q.decode_step(4, state=st_192)
+                assert tuple(dec_192.shape) == (1, cfg4.vocab_size)
+                assert q.registered_callable_count() == expected_cids + 2
+            finally:
+                q.free_state(st_192)
         finally:
             q.close()
             bk.close()
