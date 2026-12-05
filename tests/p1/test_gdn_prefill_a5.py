@@ -37,11 +37,13 @@ from ail.models.qwen3_8_gdn import (
     short_conv_prefill,
 )
 from runners.config import load_runtime_config
+from tests.p1._path_utils import (
+    resolve_pypto_lib_gdn_dir as _shared_resolve_pypto_lib_gdn_dir,
+    resolve_real_layer0_paths as _shared_resolve_real_layer0_paths,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-REAL_LAYER0_WEIGHT_PATH = (
-    REPO_ROOT.parent / ".ail_weights" / "qwen3_8_27b" / "linear_attn_layer0.pt"
-)
+REAL_LAYER0_WEIGHT_PATH = _shared_resolve_real_layer0_paths(REPO_ROOT)[0]
 
 RTOL_FROZEN = 3e-2
 ATOL_FROZEN = 3e-2
@@ -50,16 +52,7 @@ MAX_REL_L2_FROZEN = 3e-2
 
 
 def _resolve_pypto_lib_gdn_dir() -> Path | None:
-    cfg = load_runtime_config(repo_root=REPO_ROOT)
-    deps_dir = cfg.deps_dir
-    if deps_dir is None:
-        env_deps = os.environ.get("AIL_DEPS_DIR", "").strip()
-        if env_deps:
-            deps_dir = Path(env_deps)
-    if deps_dir is None:
-        return None
-    gdn_dir = deps_dir / "pypto-lib" / "models" / "qwen3_8_27b"
-    return gdn_dir if gdn_dir.is_dir() else None
+    return _shared_resolve_pypto_lib_gdn_dir(REPO_ROOT)
 
 
 def _can_compile_a5() -> tuple[bool, str]:

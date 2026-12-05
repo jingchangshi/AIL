@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 import re
+import statistics
 import subprocess
 import time
 
@@ -34,12 +36,14 @@ from ail.backends.pypto.p2_contracts import (
     MAX_REGISTERED_CALLABLE_IDS,
     SharedActivationWorkspaceSpec,
 )
+from ail.backends.pypto.strace import StraceAggregate
 from ail.backends.pypto.token_io import PyPTOTokenIO, deterministic_argmax
 from ail.contracts.backend import (
     BufferHandle,
     BufferSpec,
     CompiledProgramHandle,
     ExecutionResult,
+    ProfileTrace,
 )
 from ail.contracts.errors import (
     BackendError,
@@ -422,6 +426,160 @@ def _alloc_model_weights_from_host(
         raise
 
 
+def _add_strace_agg(lhs: StraceAggregate, rhs: StraceAggregate) -> StraceAggregate:
+    return StraceAggregate(
+        invocation_count=lhs.invocation_count + rhs.invocation_count,
+        host_wall_us=lhs.host_wall_us + rhs.host_wall_us,
+        device_wall_us=lhs.device_wall_us + rhs.device_wall_us,
+        device_wall_count=lhs.device_wall_count + rhs.device_wall_count,
+        aicore_wall_us=lhs.aicore_wall_us + rhs.aicore_wall_us,
+        aicore_wall_count=lhs.aicore_wall_count + rhs.aicore_wall_count,
+        effective_us=lhs.effective_us + rhs.effective_us,
+        effective_count=lhs.effective_count + rhs.effective_count,
+        bind_us=lhs.bind_us + rhs.bind_us,
+        stage_inputs_us=lhs.stage_inputs_us + rhs.stage_inputs_us,
+        prepare_execution_us=lhs.prepare_execution_us + rhs.prepare_execution_us,
+        runner_run_us=lhs.runner_run_us + rhs.runner_run_us,
+        orch_us=lhs.orch_us + rhs.orch_us,
+        orch_count=lhs.orch_count + rhs.orch_count,
+        sched_us=lhs.sched_us + rhs.sched_us,
+        sched_count=lhs.sched_count + rhs.sched_count,
+        device_init_teardown_us=lhs.device_init_teardown_us + rhs.device_init_teardown_us,
+        validate_us=lhs.validate_us + rhs.validate_us,
+        dispatch_overhead_us=lhs.dispatch_overhead_us + rhs.dispatch_overhead_us,
+        sync_wait_us=lhs.sync_wait_us + rhs.sync_wait_us,
+        task_count=lhs.task_count + rhs.task_count,
+        task_count_samples=lhs.task_count_samples + rhs.task_count_samples,
+        kernel_count=lhs.kernel_count + rhs.kernel_count,
+        kernel_count_samples=lhs.kernel_count_samples + rhs.kernel_count_samples,
+    )
+
+
+def _compute_series_distribution(values: Sequence[float]) -> dict[str, float | int]:
+    ordered = sorted(float(v) for v in values)
+    if not ordered:
+        return {
+            "count": 0,
+            "mean": 0.0,
+            "median": 0.0,
+            "iqr": 0.0,
+            "p95": 0.0,
+            "stdev": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+        }
+
+    def _pct(p: float) -> float:
+        if len(ordered) == 1:
+            return ordered[0]
+        pos = (p / 100.0) * (len(ordered) - 1)
+        lo = math.floor(pos)
+        hi = math.ceil(pos)
+        if lo == hi:
+            return ordered[lo]
+        frac = pos - lo
+        return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
+
+    return {
+        "count": len(ordered),
+        "mean": statistics.fmean(ordered),
+        "median": statistics.median(ordered),
+        "iqr": _pct(75.0) - _pct(25.0),
+        "p95": _pct(95.0),
+        "stdev": statistics.stdev(ordered) if len(ordered) >= 2 else 0.0,
+        "min": ordered[0],
+        "max": ordered[-1],
+    }
+
+
+def _build_strace_decomposition(
+    agg: StraceAggregate,
+    total_host_ms: float,
+    output_selection_ms: float,
+    *,
+    divisor: int = 1,
+) -> dict[str, object]:
+    scale = float(max(1, divisor))
+    tot_ms = total_host_ms / scale
+    sel_ms = output_selection_ms / scale
+    if agg.invocation_count <= 0 or agg.device_wall_count <= 0:
+        return {
+            "strace_available": False,
+            "total_step_host_ms": tot_ms,
+            "python_loop_glue_ms": "NOT_RUN",
+            "output_token_selection_ms": sel_ms,
+            "sync_wait_ms": "NOT_RUN",
+            "host_dispatch_overhead_ms": "NOT_RUN",
+            "bind_ms": "NOT_RUN",
+            "stage_inputs_ms": "NOT_RUN",
+            "prepare_execution_ms": "NOT_RUN",
+            "dispatch_other_ms": "NOT_RUN",
+            "device_wall_ms": "NOT_RUN",
+            "effective_exec_ms": "NOT_RUN",
+            "aicpu_orch_ms": "NOT_RUN",
+            "aicpu_sched_ms": "NOT_RUN",
+            "device_init_teardown_ms": "NOT_RUN",
+            "aicore_wall_ms": "NOT_RUN",
+            "accounting_residual_ms": "NOT_RUN",
+            "accounting_residual_pct": "NOT_RUN",
+        }
+
+    step_no_sel_ms = max(0.0, tot_ms - sel_ms)
+    chip_run_host_ms = agg.host_wall_us / (1000.0 * scale)
+    device_wall_ms = agg.device_wall_us / (1000.0 * scale)
+    host_dispatch_ms = max(0.0, chip_run_host_ms - device_wall_ms)
+    bind_ms = agg.bind_us / (1000.0 * scale)
+    stage_inputs_ms = agg.stage_inputs_us / (1000.0 * scale)
+    prep_ms = agg.prepare_execution_us / (1000.0 * scale)
+    dispatch_other_ms = max(0.0, host_dispatch_ms - bind_ms - stage_inputs_ms - prep_ms)
+    sync_wait_ms: float | str = (
+        agg.sync_wait_us / (1000.0 * scale) if agg.runner_run_us > 0.0 else "NOT_RUN"
+    )
+    python_glue_ms = max(0.0, step_no_sel_ms - chip_run_host_ms)
+
+    effective_ms: float | str = (
+        agg.effective_us / (1000.0 * scale) if agg.effective_count > 0 else "NOT_RUN"
+    )
+    orch_ms: float | str = (
+        agg.orch_us / (1000.0 * scale) if agg.orch_count > 0 else "NOT_RUN"
+    )
+    sched_ms: float | str = (
+        agg.sched_us / (1000.0 * scale) if agg.sched_count > 0 else "NOT_RUN"
+    )
+    aicore_ms: float | str = (
+        agg.aicore_wall_us / (1000.0 * scale) if agg.aicore_wall_count > 0 else "NOT_RUN"
+    )
+    init_td_ms: float | str = (
+        agg.device_init_teardown_us / (1000.0 * scale)
+        if (agg.effective_count > 0 or agg.aicore_wall_count > 0)
+        else "NOT_RUN"
+    )
+
+    accounted = python_glue_ms + sel_ms + host_dispatch_ms + device_wall_ms
+    residual_ms = tot_ms - accounted
+    residual_pct = (100.0 * abs(residual_ms) / tot_ms) if tot_ms > 0.0 else 0.0
+    return {
+        "strace_available": True,
+        "total_step_host_ms": tot_ms,
+        "python_loop_glue_ms": python_glue_ms,
+        "output_token_selection_ms": sel_ms,
+        "sync_wait_ms": sync_wait_ms,
+        "host_dispatch_overhead_ms": host_dispatch_ms,
+        "bind_ms": bind_ms,
+        "stage_inputs_ms": stage_inputs_ms,
+        "prepare_execution_ms": prep_ms,
+        "dispatch_other_ms": dispatch_other_ms,
+        "device_wall_ms": device_wall_ms,
+        "effective_exec_ms": effective_ms,
+        "aicpu_orch_ms": orch_ms,
+        "aicpu_sched_ms": sched_ms,
+        "device_init_teardown_ms": init_td_ms,
+        "aicore_wall_ms": aicore_ms,
+        "accounting_residual_ms": residual_ms,
+        "accounting_residual_pct": residual_pct,
+    }
+
+
 @dataclass
 class _DecodeBreakdownAccumulator:
     steps: int = 0
@@ -434,6 +592,20 @@ class _DecodeBreakdownAccumulator:
     ffn_ms: float = 0.0
     norm_residual_ms: float = 0.0
     lm_head_embed_argmax_ms: float = 0.0
+    output_token_selection_ms: float = 0.0
+    step_host_ms_series: list[float] = field(default_factory=list)
+    step_device_ms_series: list[float] = field(default_factory=list)
+    strace_total: StraceAggregate = field(default_factory=StraceAggregate)
+    strace_gdn: StraceAggregate = field(default_factory=StraceAggregate)
+    strace_attn: StraceAggregate = field(default_factory=StraceAggregate)
+    strace_ffn: StraceAggregate = field(default_factory=StraceAggregate)
+    strace_norm_res: StraceAggregate = field(default_factory=StraceAggregate)
+    strace_lm_emb: StraceAggregate = field(default_factory=StraceAggregate)
+    launch_gdn: int = 0
+    launch_attn: int = 0
+    launch_ffn: int = 0
+    launch_norm_res: int = 0
+    launch_lm_emb: int = 0
 
     def record_step(
         self,
@@ -444,6 +616,17 @@ class _DecodeBreakdownAccumulator:
         ffn_ms: float,
         norm_residual_ms: float,
         lm_head_embed_argmax_ms: float,
+        step_strace: StraceAggregate | None = None,
+        gdn_strace: StraceAggregate | None = None,
+        attn_strace: StraceAggregate | None = None,
+        ffn_strace: StraceAggregate | None = None,
+        norm_res_strace: StraceAggregate | None = None,
+        lm_emb_strace: StraceAggregate | None = None,
+        gdn_launches: int = 0,
+        attn_launches: int = 0,
+        ffn_launches: int = 0,
+        norm_res_launches: int = 0,
+        lm_emb_launches: int = 0,
     ) -> None:
         self.steps += 1
         self.total_step_ms += step_ms
@@ -455,6 +638,34 @@ class _DecodeBreakdownAccumulator:
         self.ffn_ms += ffn_ms
         self.norm_residual_ms += norm_residual_ms
         self.lm_head_embed_argmax_ms += lm_head_embed_argmax_ms
+        self.step_host_ms_series.append(step_ms)
+        if step_strace is not None and step_strace.device_wall_count > 0:
+            self.step_device_ms_series.append(step_strace.device_wall_us / 1000.0)
+            self.strace_total = _add_strace_agg(self.strace_total, step_strace)
+        if gdn_strace is not None:
+            self.strace_gdn = _add_strace_agg(self.strace_gdn, gdn_strace)
+        if attn_strace is not None:
+            self.strace_attn = _add_strace_agg(self.strace_attn, attn_strace)
+        if ffn_strace is not None:
+            self.strace_ffn = _add_strace_agg(self.strace_ffn, ffn_strace)
+        if norm_res_strace is not None:
+            self.strace_norm_res = _add_strace_agg(self.strace_norm_res, norm_res_strace)
+        if lm_emb_strace is not None:
+            self.strace_lm_emb = _add_strace_agg(self.strace_lm_emb, lm_emb_strace)
+        self.launch_gdn += gdn_launches
+        self.launch_attn += attn_launches
+        self.launch_ffn += ffn_launches
+        self.launch_norm_res += norm_res_launches
+        self.launch_lm_emb += lm_emb_launches
+
+    def record_selection_ms(self, selection_ms: float) -> None:
+        self.output_token_selection_ms += selection_ms
+        self.total_step_ms += selection_ms
+        if self.step_host_ms_series:
+            self.step_host_ms_series[-1] += selection_ms
+            self.last_step_ms = self.step_host_ms_series[-1]
+            self.min_step_ms = min(self.min_step_ms, self.last_step_ms)
+            self.max_step_ms = max(self.max_step_ms, self.last_step_ms)
 
 
 class PyPTOQwen38Runner:
@@ -553,6 +764,12 @@ class PyPTOQwen38Runner:
         self._last_prefill_h2d_bytes = 0
         self._last_prefill_d2h_bytes = 0
         self._last_prefill_host_launches = 0
+        self._last_prefill_strace = StraceAggregate()
+        self._last_prefill_comp_timings: dict[str, float] = {}
+        self._last_prefill_comp_strace: dict[str, StraceAggregate] = {}
+        self._last_prefill_comp_launches: dict[str, int] = {}
+        self._warmup_decode_steps = 0
+        self._warmup_prefill_calls = 0
 
         self._last_decode_h2d_bytes = 0
         self._last_decode_d2h_bytes = 0
@@ -563,6 +780,33 @@ class PyPTOQwen38Runner:
 
         self._last_execution_result: ExecutionResult | None = None
         self._last_layer_outputs: dict[int, torch.Tensor] | None = None
+
+    def reset_profiling_stats(
+        self,
+        *,
+        warmup_decode_steps: int = 0,
+        warmup_prefill_calls: int = 0,
+    ) -> None:
+        """Clear steady-state timing accumulators after warmup while retaining cold load/compile metrics."""
+        self._require_open()
+        self._warmup_decode_steps = int(warmup_decode_steps)
+        self._warmup_prefill_calls = int(warmup_prefill_calls)
+        self._initial_run_count = self._backend.run_count
+        self._last_prefill_ms = 0.0
+        self._last_prefill_tokens = 0
+        self._last_prefill_h2d_bytes = 0
+        self._last_prefill_d2h_bytes = 0
+        self._last_prefill_host_launches = 0
+        self._last_prefill_strace = StraceAggregate()
+        self._last_prefill_comp_timings = {}
+        self._last_prefill_comp_strace = {}
+        self._last_prefill_comp_launches = {}
+        self._last_decode_h2d_bytes = 0
+        self._last_decode_d2h_bytes = 0
+        self._last_decode_host_launches = 0
+        self._inter_layer_h2d_bytes = 0
+        self._inter_layer_d2h_bytes = 0
+        self._decode_acc = _DecodeBreakdownAccumulator()
 
     @property
     def backend(self) -> PyPTOBackend:
@@ -1062,6 +1306,9 @@ class PyPTOQwen38Runner:
         int,
         int,
         int,
+        int,
+        dict[str, StraceAggregate],
+        dict[str, int],
     ]:
         chunk_t = int(chunk_ids.shape[0])
         if chunk_t not in (1, self._chunk_tokens):
@@ -1082,11 +1329,25 @@ class PyPTOQwen38Runner:
         inter_h2d = 0
         inter_d2h = 0
 
+        s_gdn = StraceAggregate()
+        s_attn = StraceAggregate()
+        s_ffn = StraceAggregate()
+        s_norm_res = StraceAggregate()
+        s_lm_emb = StraceAggregate()
+        l_gdn = 0
+        l_attn = 0
+        l_ffn = 0
+        l_norm_res = 0
+        l_lm_emb = 0
+
         pre_stats = self._backend.stats()
         pre_runs = self._backend.run_count
+        strace_on = self._backend.strace_active
 
         # 1. Embed token chunk directly into ws.hidden on device.
         t_stage = time.perf_counter()
+        s0 = self._backend.strace_snapshot() if strace_on else None
+        r0 = self._backend.run_count
         ids_i32 = chunk_ids.to(dtype=torch.int32).contiguous()
         self._backend.copy_h2d(ids_buf, ids_i32)
         self._token_io.embed_tokens(
@@ -1096,6 +1357,9 @@ class PyPTOQwen38Runner:
             return_device_buffer=True,
         )
         t_lm_emb += (time.perf_counter() - t_stage) * 1000.0
+        l_lm_emb += self._backend.run_count - r0
+        if s0 is not None:
+            s_lm_emb = _add_strace_agg(s_lm_emb, self._backend.strace_snapshot().diff(s0))
 
         # 2. All 64 Decoder Layers strictly resident on device (`inter_layer h2d/d2h == 0`).
         cur_buf = ws.hidden
@@ -1104,6 +1368,8 @@ class PyPTOQwen38Runner:
 
         for idx, (ltype, lw) in enumerate(zip(state.layer_types, weights.layers)):
             t_s = time.perf_counter()
+            s0 = self._backend.strace_snapshot() if strace_on else None
+            r0 = self._backend.run_count
             _, r_n1 = mlp_norm.rmsnorm_zero_centered(
                 cur_buf,
                 lw.norms.input_layernorm,
@@ -1113,10 +1379,15 @@ class PyPTOQwen38Runner:
                 return_device_buffer=True,
             )
             t_norm_res += (time.perf_counter() - t_s) * 1000.0
+            l_norm_res += self._backend.run_count - r0
+            if s0 is not None:
+                s_norm_res = _add_strace_agg(s_norm_res, self._backend.strace_snapshot().diff(s0))
             inter_h2d += int(r_n1.copy_bytes_h2d)
             inter_d2h += int(r_n1.copy_bytes_d2h)
 
             t_s = time.perf_counter()
+            s0 = self._backend.strace_snapshot() if strace_on else None
+            r0 = self._backend.run_count
             if ltype == "linear_attention":
                 if not isinstance(lw, ResidentGdnLayerWeights):
                     raise TypeError(f"Layer {idx} expects ResidentGdnLayerWeights, got {type(lw).__name__}")
@@ -1139,6 +1410,9 @@ class PyPTOQwen38Runner:
                         return_device_buffer=True,
                     )
                 t_gdn += (time.perf_counter() - t_s) * 1000.0
+                l_gdn += self._backend.run_count - r0
+                if s0 is not None:
+                    s_gdn = _add_strace_agg(s_gdn, self._backend.strace_snapshot().diff(s0))
             else:
                 if not isinstance(lw, ResidentAttnLayerWeights):
                     raise TypeError(f"Layer {idx} expects ResidentAttnLayerWeights, got {type(lw).__name__}")
@@ -1163,10 +1437,15 @@ class PyPTOQwen38Runner:
                         return_device_buffer=True,
                     )
                 t_attn += (time.perf_counter() - t_s) * 1000.0
+                l_attn += self._backend.run_count - r0
+                if s0 is not None:
+                    s_attn = _add_strace_agg(s_attn, self._backend.strace_snapshot().diff(s0))
             inter_h2d += int(r_mix.copy_bytes_h2d)
             inter_d2h += int(r_mix.copy_bytes_d2h)
 
             t_s = time.perf_counter()
+            s0 = self._backend.strace_snapshot() if strace_on else None
+            r0 = self._backend.run_count
             _, r_res1 = mlp_norm.residual_add(
                 cur_buf, ws.mixer_out, out=ws.residual, return_device_buffer=True
             )
@@ -1179,10 +1458,15 @@ class PyPTOQwen38Runner:
                 return_device_buffer=True,
             )
             t_norm_res += (time.perf_counter() - t_s) * 1000.0
+            l_norm_res += self._backend.run_count - r0
+            if s0 is not None:
+                s_norm_res = _add_strace_agg(s_norm_res, self._backend.strace_snapshot().diff(s0))
             inter_h2d += int(r_res1.copy_bytes_h2d) + int(r_n2.copy_bytes_h2d)
             inter_d2h += int(r_res1.copy_bytes_d2h) + int(r_n2.copy_bytes_d2h)
 
             t_s = time.perf_counter()
+            s0 = self._backend.strace_snapshot() if strace_on else None
+            r0 = self._backend.run_count
             _, r_ffn = mlp_norm.swiglu_mlp(
                 ws.normed,
                 lw.mlp,
@@ -1192,14 +1476,22 @@ class PyPTOQwen38Runner:
                 return_device_buffer=True,
             )
             t_ffn += (time.perf_counter() - t_s) * 1000.0
+            l_ffn += self._backend.run_count - r0
+            if s0 is not None:
+                s_ffn = _add_strace_agg(s_ffn, self._backend.strace_snapshot().diff(s0))
             inter_h2d += int(r_ffn.copy_bytes_h2d)
             inter_d2h += int(r_ffn.copy_bytes_d2h)
 
             t_s = time.perf_counter()
+            s0 = self._backend.strace_snapshot() if strace_on else None
+            r0 = self._backend.run_count
             _, r_res2 = mlp_norm.residual_add(
                 ws.residual, ws.mixer_out, out=cur_buf, return_device_buffer=True
             )
             t_norm_res += (time.perf_counter() - t_s) * 1000.0
+            l_norm_res += self._backend.run_count - r0
+            if s0 is not None:
+                s_norm_res = _add_strace_agg(s_norm_res, self._backend.strace_snapshot().diff(s0))
             inter_h2d += int(r_res2.copy_bytes_h2d)
             inter_d2h += int(r_res2.copy_bytes_d2h)
 
@@ -1215,6 +1507,8 @@ class PyPTOQwen38Runner:
         logits_out: torch.Tensor | None = None
         if compute_logits:
             t_s = time.perf_counter()
+            s0 = self._backend.strace_snapshot() if strace_on else None
+            r0 = self._backend.run_count
             mlp_norm.rmsnorm_zero_centered(
                 cur_buf,
                 weights.final_norm,
@@ -1224,8 +1518,13 @@ class PyPTOQwen38Runner:
                 return_device_buffer=True,
             )
             t_norm_res += (time.perf_counter() - t_s) * 1000.0
+            l_norm_res += self._backend.run_count - r0
+            if s0 is not None:
+                s_norm_res = _add_strace_agg(s_norm_res, self._backend.strace_snapshot().diff(s0))
 
             t_s = time.perf_counter()
+            s0 = self._backend.strace_snapshot() if strace_on else None
+            r0 = self._backend.run_count
             use_all = bool(all_logits_in_chunk and chunk_t > 1)
             raw_logits, _ = self._token_io.lm_head(
                 ws.normed,
@@ -1238,6 +1537,9 @@ class PyPTOQwen38Runner:
                 raw_logits = torch.as_tensor(raw_logits)
             logits_out = raw_logits.detach().cpu()
             t_lm_emb += (time.perf_counter() - t_s) * 1000.0
+            l_lm_emb += self._backend.run_count - r0
+            if s0 is not None:
+                s_lm_emb = _add_strace_agg(s_lm_emb, self._backend.strace_snapshot().diff(s0))
 
         post_stats = self._backend.stats()
         post_runs = self._backend.run_count
@@ -1252,7 +1554,32 @@ class PyPTOQwen38Runner:
             "norm_residual_ms": t_norm_res,
             "lm_head_embed_argmax_ms": t_lm_emb,
         }
-        return logits_out, captured, timings, h2d_delta, d2h_delta, inter_h2d, inter_d2h, launches
+        comp_strace = {
+            "gdn": s_gdn,
+            "full_attn": s_attn,
+            "ffn": s_ffn,
+            "norm_residual": s_norm_res,
+            "lm_head_embed": s_lm_emb,
+        }
+        comp_launches = {
+            "gdn": l_gdn,
+            "full_attn": l_attn,
+            "ffn": l_ffn,
+            "norm_residual": l_norm_res,
+            "lm_head_embed": l_lm_emb,
+        }
+        return (
+            logits_out,
+            captured,
+            timings,
+            h2d_delta,
+            d2h_delta,
+            inter_h2d,
+            inter_d2h,
+            launches,
+            comp_strace,
+            comp_launches,
+        )
 
     def prefill(
         self,
@@ -1315,27 +1642,66 @@ class PyPTOQwen38Runner:
         total_inter_h2d = 0
         total_inter_d2h = 0
         total_launches = 0
+        pref_comp_t: dict[str, float] = {
+            "gdn_ms": 0.0,
+            "full_attn_ms": 0.0,
+            "ffn_ms": 0.0,
+            "norm_residual_ms": 0.0,
+            "lm_head_embed_argmax_ms": 0.0,
+        }
+        pref_comp_s: dict[str, StraceAggregate] = {
+            "gdn": StraceAggregate(),
+            "full_attn": StraceAggregate(),
+            "ffn": StraceAggregate(),
+            "norm_residual": StraceAggregate(),
+            "lm_head_embed": StraceAggregate(),
+        }
+        pref_comp_l: dict[str, int] = {
+            "gdn": 0,
+            "full_attn": 0,
+            "ffn": 0,
+            "norm_residual": 0,
+            "lm_head_embed": 0,
+        }
+        pref_strace_start = (
+            self._backend.strace_snapshot() if self._backend.strace_active else None
+        )
 
         try:
             last_idx = len(chunk_slices) - 1
             for c_idx, chunk in enumerate(chunk_slices):
                 is_last = c_idx == last_idx
                 need_logits = return_all_logits or is_last
-                c_logits, c_layers, _timings, h2d_b, d2h_b, ih2d, id2h, launches = (
-                    self._run_chunk_device(
-                        chunk,
-                        weights,
-                        target_state,
-                        compute_logits=need_logits,
-                        all_logits_in_chunk=return_all_logits,
-                        capture_layer_outputs=capture_layer_outputs,
-                    )
+                (
+                    c_logits,
+                    c_layers,
+                    c_timings,
+                    h2d_b,
+                    d2h_b,
+                    ih2d,
+                    id2h,
+                    launches,
+                    c_strace,
+                    c_launches,
+                ) = self._run_chunk_device(
+                    chunk,
+                    weights,
+                    target_state,
+                    compute_logits=need_logits,
+                    all_logits_in_chunk=return_all_logits,
+                    capture_layer_outputs=capture_layer_outputs,
                 )
                 total_h2d += h2d_b
                 total_d2h += d2h_b
                 total_inter_h2d += ih2d
                 total_inter_d2h += id2h
                 total_launches += launches
+                for k, v in c_timings.items():
+                    pref_comp_t[k] = pref_comp_t.get(k, 0.0) + v
+                for k, s_val in c_strace.items():
+                    pref_comp_s[k] = _add_strace_agg(pref_comp_s[k], s_val)
+                for k, l_val in c_launches.items():
+                    pref_comp_l[k] = pref_comp_l.get(k, 0) + l_val
                 if need_logits and c_logits is not None:
                     logits_parts.append(c_logits)
                 if layer_chunks is not None and c_layers is not None:
@@ -1348,11 +1714,20 @@ class PyPTOQwen38Runner:
                 else logits_parts[-1]
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            pref_strace_delta = (
+                self._backend.strace_snapshot().diff(pref_strace_start)
+                if pref_strace_start is not None
+                else StraceAggregate()
+            )
             self._last_prefill_ms = elapsed_ms
             self._last_prefill_tokens = seq_len
             self._last_prefill_h2d_bytes = total_h2d
             self._last_prefill_d2h_bytes = total_d2h
             self._last_prefill_host_launches = total_launches
+            self._last_prefill_strace = pref_strace_delta
+            self._last_prefill_comp_timings = pref_comp_t
+            self._last_prefill_comp_strace = pref_comp_s
+            self._last_prefill_comp_launches = pref_comp_l
             self._inter_layer_h2d_bytes += total_inter_h2d
             self._inter_layer_d2h_bytes += total_inter_d2h
 
@@ -1365,10 +1740,75 @@ class PyPTOQwen38Runner:
             self._last_layer_outputs = layer_outputs
 
             stats = self._backend.stats()
+            pref_dev_ms = (
+                pref_strace_delta.device_wall_us / 1000.0
+                if pref_strace_delta.device_wall_count > 0
+                else None
+            )
+            pref_profile = (
+                ProfileTrace(
+                    steady_state_ms=pref_dev_ms,
+                    host_wall_ms=pref_strace_delta.host_wall_us / 1000.0,
+                    device_wall_ms=pref_dev_ms,
+                    aicore_wall_ms=(
+                        pref_strace_delta.aicore_wall_us / 1000.0
+                        if pref_strace_delta.aicore_wall_count > 0
+                        else None
+                    ),
+                    effective_ms=(
+                        pref_strace_delta.effective_us / 1000.0
+                        if pref_strace_delta.effective_count > 0
+                        else None
+                    ),
+                    bind_ms=pref_strace_delta.bind_us / 1000.0,
+                    stage_inputs_ms=pref_strace_delta.stage_inputs_us / 1000.0,
+                    prepare_execution_ms=pref_strace_delta.prepare_execution_us / 1000.0,
+                    runner_run_ms=pref_strace_delta.runner_run_us / 1000.0,
+                    orch_ms=(
+                        pref_strace_delta.orch_us / 1000.0
+                        if pref_strace_delta.orch_count > 0
+                        else None
+                    ),
+                    sched_ms=(
+                        pref_strace_delta.sched_us / 1000.0
+                        if pref_strace_delta.sched_count > 0
+                        else None
+                    ),
+                    device_init_teardown_ms=(
+                        pref_strace_delta.device_init_teardown_us / 1000.0
+                        if (pref_strace_delta.effective_count > 0 or pref_strace_delta.aicore_wall_count > 0)
+                        else None
+                    ),
+                    dispatch_overhead_ms=pref_strace_delta.dispatch_overhead_us / 1000.0,
+                    sync_wait_ms=(
+                        pref_strace_delta.sync_wait_us / 1000.0
+                        if pref_strace_delta.runner_run_us > 0.0
+                        else None
+                    ),
+                    invocation_count=pref_strace_delta.invocation_count,
+                    task_count=(
+                        pref_strace_delta.task_count
+                        if pref_strace_delta.task_count_samples > 0
+                        else None
+                    ),
+                    kernel_count=(
+                        pref_strace_delta.kernel_count
+                        if pref_strace_delta.kernel_count_samples > 0
+                        else None
+                    ),
+                    raw_trace_path=(
+                        str(self._backend.strace_log_path)
+                        if self._backend.strace_log_path is not None
+                        else None
+                    ),
+                )
+                if pref_strace_delta.invocation_count > 0
+                else None
+            )
             self._last_execution_result = ExecutionResult(
                 outputs={"logits": final_logits},
                 host_time_ms=elapsed_ms,
-                device_time_ms=None,
+                device_time_ms=pref_dev_ms,
                 copy_bytes_h2d=total_h2d,
                 copy_bytes_d2h=total_d2h,
                 metadata={
@@ -1381,6 +1821,7 @@ class PyPTOQwen38Runner:
                     "registered_callable_count": self.registered_callable_count(),
                     "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
                 },
+                profile=pref_profile,
             )
             if capture_layer_outputs:
                 assert layer_outputs is not None
@@ -1423,20 +1864,37 @@ class PyPTOQwen38Runner:
         self._assert_callable_budget_after_prepare()
 
         t0 = time.perf_counter()
+        step_strace_start = (
+            self._backend.strace_snapshot() if self._backend.strace_active else None
+        )
         try:
             chunk = torch.tensor([tid], dtype=torch.int32)
-            logits, layer_outputs, timings, h2d_b, d2h_b, ih2d, id2h, launches = (
-                self._run_chunk_device(
-                    chunk,
-                    weights,
-                    target_state,
-                    compute_logits=True,
-                    all_logits_in_chunk=False,
-                    capture_layer_outputs=capture_layer_outputs,
-                )
+            (
+                logits,
+                layer_outputs,
+                timings,
+                h2d_b,
+                d2h_b,
+                ih2d,
+                id2h,
+                launches,
+                comp_strace,
+                comp_launches,
+            ) = self._run_chunk_device(
+                chunk,
+                weights,
+                target_state,
+                compute_logits=True,
+                all_logits_in_chunk=False,
+                capture_layer_outputs=capture_layer_outputs,
             )
             assert logits is not None
             step_ms = (time.perf_counter() - t0) * 1000.0
+            step_strace_delta = (
+                self._backend.strace_snapshot().diff(step_strace_start)
+                if step_strace_start is not None
+                else None
+            )
             self._decode_acc.record_step(
                 step_ms=step_ms,
                 gdn_ms=timings["gdn_ms"],
@@ -1444,6 +1902,17 @@ class PyPTOQwen38Runner:
                 ffn_ms=timings["ffn_ms"],
                 norm_residual_ms=timings["norm_residual_ms"],
                 lm_head_embed_argmax_ms=timings["lm_head_embed_argmax_ms"],
+                step_strace=step_strace_delta,
+                gdn_strace=comp_strace["gdn"],
+                attn_strace=comp_strace["full_attn"],
+                ffn_strace=comp_strace["ffn"],
+                norm_res_strace=comp_strace["norm_residual"],
+                lm_emb_strace=comp_strace["lm_head_embed"],
+                gdn_launches=comp_launches["gdn"],
+                attn_launches=comp_launches["full_attn"],
+                ffn_launches=comp_launches["ffn"],
+                norm_res_launches=comp_launches["norm_residual"],
+                lm_emb_launches=comp_launches["lm_head_embed"],
             )
             self._last_decode_h2d_bytes = h2d_b
             self._last_decode_d2h_bytes = d2h_b
@@ -1453,10 +1922,75 @@ class PyPTOQwen38Runner:
             self._last_layer_outputs = layer_outputs
 
             stats = self._backend.stats()
+            dec_dev_ms = (
+                step_strace_delta.device_wall_us / 1000.0
+                if step_strace_delta is not None and step_strace_delta.device_wall_count > 0
+                else None
+            )
+            dec_profile = (
+                ProfileTrace(
+                    steady_state_ms=dec_dev_ms,
+                    host_wall_ms=step_strace_delta.host_wall_us / 1000.0,
+                    device_wall_ms=dec_dev_ms,
+                    aicore_wall_ms=(
+                        step_strace_delta.aicore_wall_us / 1000.0
+                        if step_strace_delta.aicore_wall_count > 0
+                        else None
+                    ),
+                    effective_ms=(
+                        step_strace_delta.effective_us / 1000.0
+                        if step_strace_delta.effective_count > 0
+                        else None
+                    ),
+                    bind_ms=step_strace_delta.bind_us / 1000.0,
+                    stage_inputs_ms=step_strace_delta.stage_inputs_us / 1000.0,
+                    prepare_execution_ms=step_strace_delta.prepare_execution_us / 1000.0,
+                    runner_run_ms=step_strace_delta.runner_run_us / 1000.0,
+                    orch_ms=(
+                        step_strace_delta.orch_us / 1000.0
+                        if step_strace_delta.orch_count > 0
+                        else None
+                    ),
+                    sched_ms=(
+                        step_strace_delta.sched_us / 1000.0
+                        if step_strace_delta.sched_count > 0
+                        else None
+                    ),
+                    device_init_teardown_ms=(
+                        step_strace_delta.device_init_teardown_us / 1000.0
+                        if (step_strace_delta.effective_count > 0 or step_strace_delta.aicore_wall_count > 0)
+                        else None
+                    ),
+                    dispatch_overhead_ms=step_strace_delta.dispatch_overhead_us / 1000.0,
+                    sync_wait_ms=(
+                        step_strace_delta.sync_wait_us / 1000.0
+                        if step_strace_delta.runner_run_us > 0.0
+                        else None
+                    ),
+                    invocation_count=step_strace_delta.invocation_count,
+                    task_count=(
+                        step_strace_delta.task_count
+                        if step_strace_delta.task_count_samples > 0
+                        else None
+                    ),
+                    kernel_count=(
+                        step_strace_delta.kernel_count
+                        if step_strace_delta.kernel_count_samples > 0
+                        else None
+                    ),
+                    raw_trace_path=(
+                        str(self._backend.strace_log_path)
+                        if self._backend.strace_log_path is not None
+                        else None
+                    ),
+                )
+                if step_strace_delta is not None and step_strace_delta.invocation_count > 0
+                else None
+            )
             self._last_execution_result = ExecutionResult(
                 outputs={"logits": logits},
                 host_time_ms=step_ms,
-                device_time_ms=None,
+                device_time_ms=dec_dev_ms,
                 copy_bytes_h2d=h2d_b,
                 copy_bytes_d2h=d2h_b,
                 metadata={
@@ -1469,6 +2003,7 @@ class PyPTOQwen38Runner:
                     "registered_callable_count": self.registered_callable_count(),
                     "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
                 },
+                profile=dec_profile,
             )
             if capture_layer_outputs:
                 assert layer_outputs is not None
@@ -1523,8 +2058,7 @@ class PyPTOQwen38Runner:
             t_sel = time.perf_counter()
             next_tok = deterministic_argmax(step_logits)
             argmax_ms = (time.perf_counter() - t_sel) * 1000.0
-            self._decode_acc.lm_head_embed_argmax_ms += argmax_ms
-            self._decode_acc.total_step_ms += argmax_ms
+            self._decode_acc.record_selection_ms(argmax_ms)
             generated.append(next_tok)
             if next_tok in eos_set:
                 break
@@ -1582,12 +2116,22 @@ class PyPTOQwen38Runner:
             else 0.0
         )
 
+        has_strace_decode = steps > 0 and acc.strace_total.device_wall_count > 0
         if steps > 0:
-            gdn_step = acc.gdn_ms / steps
-            attn_step = acc.full_attn_ms / steps
-            ffn_step = acc.ffn_ms / steps
-            norm_res_step = acc.norm_residual_ms / steps
-            lm_emb_step = acc.lm_head_embed_argmax_ms / steps
+            if has_strace_decode:
+                gdn_step = acc.strace_gdn.device_wall_us / (1000.0 * steps)
+                attn_step = acc.strace_attn.device_wall_us / (1000.0 * steps)
+                ffn_step = acc.strace_ffn.device_wall_us / (1000.0 * steps)
+                norm_res_step = acc.strace_norm_res.device_wall_us / (1000.0 * steps)
+                lm_emb_step = (acc.strace_lm_emb.device_wall_us / (1000.0 * steps)) + (
+                    acc.output_token_selection_ms / steps
+                )
+            else:
+                gdn_step = acc.gdn_ms / steps
+                attn_step = acc.full_attn_ms / steps
+                ffn_step = acc.ffn_ms / steps
+                norm_res_step = acc.norm_residual_ms / steps
+                lm_emb_step = (acc.lm_head_embed_argmax_ms + acc.output_token_selection_ms) / steps
             components_sum = gdn_step + attn_step + ffn_step + norm_res_step + lm_emb_step
             overhead_step = max(0.0, mean_dec_ms - components_sum)
             denom = mean_dec_ms if mean_dec_ms > 0.0 else 1.0
@@ -1627,8 +2171,133 @@ class PyPTOQwen38Runner:
                 "host_runtime_dispatch_overhead_pct": 0.0,
             }
 
+        decode_decomp = _build_strace_decomposition(
+            acc.strace_total,
+            acc.total_step_ms,
+            acc.output_token_selection_ms,
+            divisor=max(1, steps),
+        )
+        prefill_decomp = _build_strace_decomposition(
+            self._last_prefill_strace,
+            self._last_prefill_ms,
+            0.0,
+            divisor=1,
+        )
+        decode_host_dist = _compute_series_distribution(acc.step_host_ms_series)
+        decode_dev_dist: dict[str, object] | str = (
+            _compute_series_distribution(acc.step_device_ms_series)
+            if acc.step_device_ms_series
+            else "NOT_RUN"
+        )
+        comp_host_ms: dict[str, float] = {
+            "gdn_48_layers_ms": (acc.gdn_ms / steps) if steps > 0 else 0.0,
+            "full_attention_16_layers_ms": (acc.full_attn_ms / steps) if steps > 0 else 0.0,
+            "ffn_64_layers_ms": (acc.ffn_ms / steps) if steps > 0 else 0.0,
+            "norm_residual_129n_128r_ms": (acc.norm_residual_ms / steps) if steps > 0 else 0.0,
+            "lm_head_embed_ms": (acc.lm_head_embed_argmax_ms / steps) if steps > 0 else 0.0,
+            "output_token_selection_ms": (acc.output_token_selection_ms / steps) if steps > 0 else 0.0,
+        }
+        comp_device_ms: dict[str, object] = (
+            {
+                "gdn_48_layers_ms": acc.strace_gdn.device_wall_us / (1000.0 * steps),
+                "full_attention_16_layers_ms": acc.strace_attn.device_wall_us / (1000.0 * steps),
+                "ffn_64_layers_ms": acc.strace_ffn.device_wall_us / (1000.0 * steps),
+                "norm_residual_129n_128r_ms": acc.strace_norm_res.device_wall_us / (1000.0 * steps),
+                "lm_head_embed_ms": acc.strace_lm_emb.device_wall_us / (1000.0 * steps),
+            }
+            if has_strace_decode
+            else {
+                "gdn_48_layers_ms": "NOT_RUN",
+                "full_attention_16_layers_ms": "NOT_RUN",
+                "ffn_64_layers_ms": "NOT_RUN",
+                "norm_residual_129n_128r_ms": "NOT_RUN",
+                "lm_head_embed_ms": "NOT_RUN",
+            }
+        )
+        comp_launches: dict[str, float | int] = {
+            "gdn_48_layers": (acc.launch_gdn // steps) if steps > 0 else 0,
+            "full_attention_16_layers": (acc.launch_attn // steps) if steps > 0 else 0,
+            "ffn_64_layers": (acc.launch_ffn // steps) if steps > 0 else 0,
+            "norm_residual_129n_128r": (acc.launch_norm_res // steps) if steps > 0 else 0,
+            "lm_head_embed": (acc.launch_lm_emb // steps) if steps > 0 else 0,
+        }
+
         progs = self.registered_programs()
         stats = self._backend.stats()
+        total_backend_runs = self._backend.run_count - self._initial_run_count
+        total_invocations = self._last_prefill_strace.invocation_count + acc.strace_total.invocation_count
+        total_task_samples = (
+            self._last_prefill_strace.task_count_samples + acc.strace_total.task_count_samples
+        )
+        total_kernel_samples = (
+            self._last_prefill_strace.kernel_count_samples + acc.strace_total.kernel_count_samples
+        )
+        execution_counts: dict[str, object] = {
+            "backend_run_count": total_backend_runs,
+            "host_dispatch_count": total_backend_runs,
+            "runtime_invocation_count": total_invocations if total_invocations > 0 else "NOT_RUN",
+            "task_count": (
+                self._last_prefill_strace.task_count + acc.strace_total.task_count
+                if total_task_samples > 0
+                else "NOT_RUN"
+            ),
+            "kernel_count": (
+                self._last_prefill_strace.kernel_count + acc.strace_total.kernel_count
+                if total_kernel_samples > 0
+                else "NOT_RUN"
+            ),
+            "last_prefill": {
+                "backend_run_count": self._last_prefill_host_launches,
+                "host_dispatch_count": self._last_prefill_host_launches,
+                "runtime_invocation_count": (
+                    self._last_prefill_strace.invocation_count
+                    if self._last_prefill_strace.invocation_count > 0
+                    else "NOT_RUN"
+                ),
+                "task_count": (
+                    self._last_prefill_strace.task_count
+                    if self._last_prefill_strace.task_count_samples > 0
+                    else "NOT_RUN"
+                ),
+                "kernel_count": (
+                    self._last_prefill_strace.kernel_count
+                    if self._last_prefill_strace.kernel_count_samples > 0
+                    else "NOT_RUN"
+                ),
+            },
+            "decode_per_step": {
+                "backend_run_count": self._last_decode_host_launches,
+                "host_dispatch_count": self._last_decode_host_launches,
+                "runtime_invocation_count": (
+                    acc.strace_total.invocation_count // steps
+                    if has_strace_decode
+                    else "NOT_RUN"
+                ),
+                "task_count": (
+                    acc.strace_total.task_count // steps
+                    if steps > 0 and acc.strace_total.task_count_samples > 0
+                    else "NOT_RUN"
+                ),
+                "kernel_count": (
+                    acc.strace_total.kernel_count // steps
+                    if steps > 0 and acc.strace_total.kernel_count_samples > 0
+                    else "NOT_RUN"
+                ),
+            },
+        }
+        traffic_summary: dict[str, object] = {
+            "logical": {
+                "total_h2d_bytes": int(stats.get("h2d_bytes", 0)),
+                "total_d2h_bytes": int(stats.get("d2h_bytes", 0)),
+                "last_prefill_h2d_bytes": self._last_prefill_h2d_bytes,
+                "last_prefill_d2h_bytes": self._last_prefill_d2h_bytes,
+                "last_decode_h2d_bytes": self._last_decode_h2d_bytes,
+                "last_decode_d2h_bytes": self._last_decode_d2h_bytes,
+                "inter_layer_h2d_bytes": self._inter_layer_h2d_bytes,
+                "inter_layer_d2h_bytes": self._inter_layer_d2h_bytes,
+            },
+            "measured_hardware_pmu": "NOT_RUN",
+        }
         hbm_before_b = None if self._hbm_before_load is None else self._hbm_before_load.used_bytes
         hbm_after_b = None if self._hbm_after_load is None else self._hbm_after_load.used_bytes
         hbm_delta_b = (
@@ -1685,17 +2354,40 @@ class PyPTOQwen38Runner:
             "last_decode_d2h_bytes": self._last_decode_d2h_bytes,
             "inter_layer_h2d_bytes": self._inter_layer_h2d_bytes,
             "inter_layer_d2h_bytes": self._inter_layer_d2h_bytes,
-            "host_launch_count": self._backend.run_count - self._initial_run_count,
+            "host_launch_count": total_backend_runs,
             "last_prefill_host_launches": self._last_prefill_host_launches,
             "last_decode_host_launches": self._last_decode_host_launches,
             "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+            "host_dlopen_count": int(stats.get("host_dlopen_count", 0)),
             "registered_program_ids": tuple(sorted(progs)),
             "decode_latency_breakdown_ms": breakdown_ms,
             "decode_latency_breakdown_pct": breakdown_pct,
+            "strace_active": self._backend.strace_active,
+            "cold_vs_steady_state": {
+                "compile_and_register_time_ms": self._compile_and_register_time_ms,
+                "weight_load_time_ms": self._weight_load_time_ms,
+                "warmup_prefill_calls": self._warmup_prefill_calls,
+                "warmup_decode_steps": self._warmup_decode_steps,
+                "steady_decode_steps": steps,
+            },
+            "decode_step_distribution_host_ms": decode_host_dist,
+            "decode_step_distribution_device_ms": decode_dev_dist,
+            "decode_step_decomposition_ms": decode_decomp,
+            "prefill_decomposition_ms": prefill_decomp,
+            "decode_component_breakdown_host_ms": comp_host_ms,
+            "decode_component_breakdown_device_ms": comp_device_ms,
+            "component_launch_counts": comp_launches,
+            "execution_counts": execution_counts,
+            "traffic_summary": traffic_summary,
             "measurement_basis": {
                 "memory_capacity": "theoretical_from_config_plus_npu_smi_hbm_delta",
                 "logical_traffic": "backend_h2d_d2h_counters_and_inter_layer_delta",
-                "timing": "host_wall_clock_around_synchronous_simpler_dispatch",
+                "measured_hardware_pmu": "NOT_RUN",
+                "timing": (
+                    "strace_host_and_device_wall_decomposition"
+                    if has_strace_decode
+                    else "host_wall_clock_around_synchronous_simpler_dispatch"
+                ),
                 "occupancy": self._device_occupancy,
             },
         }

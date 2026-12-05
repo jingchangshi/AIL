@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 import ctypes
 import math
 import os
@@ -31,6 +31,10 @@ from ail.backends.pypto.handles import (
     _BufferRecord,
     _ProgramRecord,
 )
+from ail.backends.pypto.strace import (
+    StraceAggregate,
+    StraceSession,
+)
 from ail.contracts.backend import (
     BackendStats,
     BackendTarget,
@@ -40,6 +44,7 @@ from ail.contracts.backend import (
     ExecutionResult,
     HostArray,
     MetadataValue,
+    ProfileTrace,
     ProgramSpec,
 )
 from ail.contracts.errors import (
@@ -201,6 +206,8 @@ class PyPTOBackend:
         compile_root: str | Path | None = None,
         worker_factory: Callable[[BackendTarget, str], Any] | None = None,
         save_kernels: bool = True,
+        enable_strace_profiling: bool = False,
+        strace_log_path: str | Path | None = None,
     ) -> None:
         self._target = target or BackendTarget(
             backend_type="ascend950",
@@ -239,6 +246,8 @@ class PyPTOBackend:
         self._run_count = 0
         self._last_aicpu_dlopen_count = 0
         self._last_host_dlopen_count = 0
+        self._strace_session: StraceSession | None = None
+        self._strace_totals = StraceAggregate()
 
         if worker_factory is not None:
             try:
@@ -251,10 +260,66 @@ class PyPTOBackend:
             self._worker = self._init_chip_worker()
 
         self._refresh_dlopen_counts()
+        if enable_strace_profiling:
+            self.begin_strace_session(strace_log_path)
 
     def _cleanup_owned_compile_root(self) -> None:
         if self._owns_compile_root and self._compile_root.exists():
             shutil.rmtree(self._compile_root, ignore_errors=True)
+
+    @property
+    def strace_active(self) -> bool:
+        """Return True when opt-in `[STRACE]` capture is active."""
+        return self._strace_session is not None and self._strace_session.is_active
+
+    @property
+    def strace_log_path(self) -> Path | None:
+        """Return the active `[STRACE]` log path, if any."""
+        return None if self._strace_session is None else self._strace_session.log_path
+
+    def begin_strace_session(self, log_path: str | Path | None = None) -> Path:
+        """Enable opt-in fd-2 `[STRACE]` capture and timing log level."""
+        self._require_operational()
+        if self._strace_session is not None and self._strace_session.is_active:
+            return self._strace_session.log_path
+        resolved = (
+            Path(log_path)
+            if log_path is not None
+            else (self._compile_root / f"strace_{self._backend_id}.log")
+        )
+        session = StraceSession(resolved)
+        session.start()
+        self._strace_session = session
+        self._strace_totals = StraceAggregate()
+        return resolved
+
+    def end_strace_session(self) -> Path | None:
+        """Disable `[STRACE]` capture, restoring stderr fd 2 and prior log level."""
+        if self._strace_session is None:
+            return None
+        try:
+            for tail_inv in self._strace_session.consume_invocations(flush_eof=True):
+                self._strace_totals = self._strace_totals.add_invocation(tail_inv)
+        except Exception:
+            pass
+        path = self._strace_session.stop()
+        self._strace_session = None
+        return path
+
+    @contextmanager
+    def strace_session(self, log_path: str | Path | None = None) -> Iterator[Path]:
+        """Context manager wrapping `begin_strace_session` / `end_strace_session`."""
+        already_active = self.strace_active
+        path = self.begin_strace_session(log_path)
+        try:
+            yield path
+        finally:
+            if not already_active:
+                self.end_strace_session()
+
+    def strace_snapshot(self) -> StraceAggregate:
+        """Return cumulative `[STRACE]` totals recorded in the active session."""
+        return self._strace_totals
 
     def _make_run_config(self, *, save_kernels_dir: str | None = None) -> Any:
         from pypto.backend import BackendType
@@ -943,6 +1008,11 @@ class PyPTOBackend:
                         pending_writebacks.append((arg, host_t))
                 dispatched_args.append(host_t)
 
+        strace_sess = self._strace_session
+        if strace_sess is not None and strace_sess.is_active:
+            for pre_inv in strace_sess.consume_invocations():
+                self._strace_totals = self._strace_totals.add_invocation(pre_inv)
+
         t0 = time.perf_counter()
         try:
             if rec.registration_handle is not None and not getattr(
@@ -957,6 +1027,68 @@ class PyPTOBackend:
                 f"Device execution failed for {rec.handle.program_id!r}; worker poisoned: {exc}"
             ) from exc
         host_time_ms = (time.perf_counter() - t0) * 1000.0
+
+        device_time_ms: float | None = None
+        profile_trace: ProfileTrace | None = None
+        if strace_sess is not None and strace_sess.is_active:
+            invs = strace_sess.consume_invocations()
+            if invs:
+                delta_agg = StraceAggregate()
+                for inv in invs:
+                    self._strace_totals = self._strace_totals.add_invocation(inv)
+                    delta_agg = delta_agg.add_invocation(inv)
+                host_wall_ms = delta_agg.host_wall_us / 1000.0
+                dev_wall_ms = (
+                    delta_agg.device_wall_us / 1000.0 if delta_agg.device_wall_count > 0 else None
+                )
+                device_time_ms = dev_wall_ms
+                aicore_ms = (
+                    delta_agg.aicore_wall_us / 1000.0 if delta_agg.aicore_wall_count > 0 else None
+                )
+                eff_ms = (
+                    delta_agg.effective_us / 1000.0 if delta_agg.effective_count > 0 else None
+                )
+                orch_ms = delta_agg.orch_us / 1000.0 if delta_agg.orch_count > 0 else None
+                sched_ms = delta_agg.sched_us / 1000.0 if delta_agg.sched_count > 0 else None
+                init_td_ms = (
+                    delta_agg.device_init_teardown_us / 1000.0
+                    if (delta_agg.effective_count > 0 or delta_agg.aicore_wall_count > 0)
+                    else None
+                )
+                disp_ov_ms = (
+                    delta_agg.dispatch_overhead_us / 1000.0
+                    if delta_agg.device_wall_count > 0
+                    else None
+                )
+                sync_ms = (
+                    delta_agg.sync_wait_us / 1000.0
+                    if delta_agg.device_wall_count > 0 and delta_agg.runner_run_us > 0.0
+                    else None
+                )
+                profile_trace = ProfileTrace(
+                    steady_state_ms=dev_wall_ms if dev_wall_ms is not None else host_wall_ms,
+                    task_count=(
+                        delta_agg.task_count if delta_agg.task_count_samples > 0 else None
+                    ),
+                    raw_trace_path=str(strace_sess.log_path),
+                    host_wall_ms=host_wall_ms,
+                    device_wall_ms=dev_wall_ms,
+                    aicore_wall_ms=aicore_ms,
+                    effective_ms=eff_ms,
+                    bind_ms=delta_agg.bind_us / 1000.0,
+                    stage_inputs_ms=delta_agg.stage_inputs_us / 1000.0,
+                    prepare_execution_ms=delta_agg.prepare_execution_us / 1000.0,
+                    runner_run_ms=delta_agg.runner_run_us / 1000.0,
+                    orch_ms=orch_ms,
+                    sched_ms=sched_ms,
+                    device_init_teardown_ms=init_td_ms,
+                    dispatch_overhead_ms=disp_ov_ms,
+                    sync_wait_ms=sync_ms,
+                    invocation_count=delta_agg.invocation_count,
+                    kernel_count=(
+                        delta_agg.kernel_count if delta_agg.kernel_count_samples > 0 else None
+                    ),
+                )
 
         for orig_buf, staged_t in pending_writebacks:
             if isinstance(orig_buf, torch.Tensor):
@@ -1009,11 +1141,11 @@ class PyPTOBackend:
         return ExecutionResult(
             outputs=host_outputs,
             host_time_ms=host_time_ms,
-            device_time_ms=None,
+            device_time_ms=device_time_ms,
             copy_bytes_h2d=run_h2d_bytes,
             copy_bytes_d2h=run_d2h_bytes,
             metadata=metadata,
-            profile=None,
+            profile=profile_trace,
         )
 
     @property
@@ -1040,11 +1172,16 @@ class PyPTOBackend:
             "d2h_bytes": self._d2h_bytes,
             "active_buffers": len(self._live_buffers),
             "poisoned": self._poisoned,
+            "strace_active": self.strace_active,
         }
 
     def close(self) -> None:
         if self._closed:
             return
+        try:
+            self.end_strace_session()
+        except Exception:
+            pass
         self._refresh_dlopen_counts()
         self._invalidate_all_buffers()
         for rec in self._programs.values():

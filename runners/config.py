@@ -30,6 +30,7 @@ class RuntimeConfig:
     ptoas_root: Path | None
     visible_devices: str | None
     upstream_lock_path: Path
+    weights_dir: Path | None = None
 
     def to_sanitized_dict(self) -> dict[str, object]:
         """Return a JSON-serializable summary suitable for evidence logs."""
@@ -46,6 +47,7 @@ class RuntimeConfig:
             "python_bin_configured": bool(self.python_bin),
             "evidence_dir_configured": self.evidence_dir is not None,
             "deps_dir_configured": self.deps_dir is not None,
+            "weights_dir_configured": self.weights_dir is not None,
             "ptoas_root_configured": self.ptoas_root is not None,
             "visible_devices": self.visible_devices,
             "upstream_lock_exists": self.upstream_lock_path.exists(),
@@ -192,6 +194,7 @@ def load_runtime_config(
     )
     evidence_str = resolve_env("evidence_dir", "evidence_dir")
     deps_str = resolve_env("deps_dir", "deps_dir")
+    weights_str = resolve_env("weights_dir", "weights_dir")
     ptoas_str = resolve_env("ptoas_root", "ptoas_root")
     upstream_lock_rel = str(paths_tbl.get("upstream_lock", "upstream.lock"))
     upstream_lock_path = root / upstream_lock_rel
@@ -213,6 +216,7 @@ def load_runtime_config(
         ptoas_root=Path(ptoas_str) if ptoas_str is not None else None,
         visible_devices=resolve_env("visible_devices", "visible_devices"),
         upstream_lock_path=upstream_lock_path,
+        weights_dir=Path(weights_str) if weights_str is not None else None,
     )
 
 

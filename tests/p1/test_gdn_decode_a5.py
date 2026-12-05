@@ -39,12 +39,16 @@ from ail.models.qwen3_8_gdn import (
     short_conv_decode_step,
 )
 from runners.config import load_runtime_config
+from tests.p1._path_utils import (
+    resolve_pypto_lib_gdn_dir as _shared_resolve_pypto_lib_gdn_dir,
+    resolve_real_layer0_paths as _shared_resolve_real_layer0_paths,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-PYPTO_LIB_QWEN_DIR = REPO_ROOT.parent / ".ail_deps" / "pypto-lib" / "models" / "qwen3_8_27b"
-REAL_LAYER0_WEIGHT_PATH = (
-    REPO_ROOT.parent / ".ail_weights" / "qwen3_8_27b" / "linear_attn_layer0.pt"
+PYPTO_LIB_QWEN_DIR = _shared_resolve_pypto_lib_gdn_dir(REPO_ROOT) or (
+    REPO_ROOT.parent / ".ail_deps" / "pypto-lib" / "models" / "qwen3_8_27b"
 )
+REAL_LAYER0_WEIGHT_PATH = _shared_resolve_real_layer0_paths(REPO_ROOT)[0]
 
 # Frozen R1 numerical thresholds (frozen prior to NPU execution).
 SINGLE_STEP_RTOL = 3e-2

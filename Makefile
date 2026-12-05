@@ -80,10 +80,12 @@ test-cpu:
 	TEST_DIRS="tests/unit"
 	if [ -d "tests/foundation" ]; then TEST_DIRS="$$TEST_DIRS tests/foundation"; fi
 	if [ -d "tests/p1" ]; then TEST_DIRS="$$TEST_DIRS tests/p1"; fi
+	if [ -d "tests/p2" ]; then TEST_DIRS="$$TEST_DIRS tests/p2"; fi
+	if [ -d "tests/e2e/p2" ]; then TEST_DIRS="$$TEST_DIRS tests/e2e/p2"; fi
 	PATH="$$PY_BIN:$$PATH" \
 		PYTHONPATH="$(CURDIR)$${PYTHONPATH:+:$$PYTHONPATH}" \
 		ASCEND_RT_VISIBLE_DEVICES="" \
-		"$(AIL_PYTHON)" -m pytest $$TEST_DIRS -m "not npu and not e2e"
+		"$(AIL_PYTHON)" -m pytest $$TEST_DIRS -m "not npu"
 
 gate-cpu:
 	$(call RUN_AGENT_GATES_HOST_GATE,ail-npu-cpu)

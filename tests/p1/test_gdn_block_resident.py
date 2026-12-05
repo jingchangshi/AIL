@@ -63,14 +63,13 @@ from ail.models.qwen3_8_gdn.golden import (
     short_conv_prefill,
 )
 from runners.config import load_runtime_config
+from tests.p1._path_utils import resolve_real_layer0_paths as _shared_resolve_real_layer0_paths
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _resolve_real_layer0_paths() -> tuple[Path, Path]:
-    env_dir = os.environ.get("AIL_GDN_WEIGHTS_DIR", "").strip()
-    base = Path(env_dir) if env_dir else (REPO_ROOT.parent / ".ail_weights" / "qwen3_8_27b")
-    return base / "linear_attn_layer0.pt", base / "linear_attn_layer0.manifest.json"
+    return _shared_resolve_real_layer0_paths(REPO_ROOT)
 
 
 def _resolve_evidence_dir(tmp_path: Path | None = None) -> Path:

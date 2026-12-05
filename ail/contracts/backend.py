@@ -129,6 +129,21 @@ class ProfileTrace:
     steady_state_ms: float | None = None
     task_count: int | None = None
     raw_trace_path: str | None = None
+    host_wall_ms: float | None = None
+    device_wall_ms: float | None = None
+    aicore_wall_ms: float | None = None
+    effective_ms: float | None = None
+    bind_ms: float | None = None
+    stage_inputs_ms: float | None = None
+    prepare_execution_ms: float | None = None
+    runner_run_ms: float | None = None
+    orch_ms: float | None = None
+    sched_ms: float | None = None
+    device_init_teardown_ms: float | None = None
+    dispatch_overhead_ms: float | None = None
+    sync_wait_ms: float | None = None
+    invocation_count: int | None = None
+    kernel_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +170,7 @@ class BackendStats(TypedDict, total=False):
     d2h_bytes: int
     active_buffers: int
     poisoned: bool
+    strace_active: bool
 
 
 @runtime_checkable
