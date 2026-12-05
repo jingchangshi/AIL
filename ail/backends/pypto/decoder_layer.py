@@ -582,13 +582,22 @@ class PyPTOGdnSharedExecutor:
         self._workspaces[key] = ws
         return ws
 
-    def prepare_prefill(self) -> None:
+    def prepare_prefill(self, *, dynamic_valid_t: bool = True) -> None:
         """Compile and register shared 64-token GDN prefill programs and workspace."""
         self._require_open()
         self._ensure_stage_programs(self._chunk_tokens)
         self._ensure_workspace(self._chunk_tokens)
-        self._prefill_core.prepare(self._chunk_tokens, out_dtype=self._core_out_dtype)
-        for prog in self._prefill_core._conv_programs.values():
+        self._prefill_core.prepare(
+            self._chunk_tokens,
+            out_dtype=self._core_out_dtype,
+            dynamic_valid_t=dynamic_valid_t,
+        )
+        conv_map = (
+            self._prefill_core._conv_dyn_programs
+            if dynamic_valid_t
+            else self._prefill_core._conv_programs
+        )
+        for prog in conv_map.values():
             self._registered_handles[prog.program_id] = prog
         for prog in self._prefill_core._delta_programs.values():
             self._registered_handles[prog.program_id] = prog
@@ -755,16 +764,22 @@ class PyPTOGdnSharedExecutor:
         *,
         conv_state: BufferHandle,
         recurrent_state: BufferHandle,
+        valid_t: int | None = None,
         out_buf: BufferHandle | None = None,
         return_device_buffer: bool = False,
     ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
-        """Run one exact 64-token GDN prefill chunk on device without padding corruption."""
+        """Run one 64-token-capacity GDN prefill chunk on device with runtime ``valid_t``."""
         self._require_open()
         ct = self._chunk_tokens
         cfg = self._config
+        eff_valid_t = ct if valid_t is None else _validate_positive_int("valid_t", valid_t)
+        if eff_valid_t > ct:
+            raise UnsupportedShapeError(
+                f"valid_t ({eff_valid_t}) exceeds physical_capacity ({ct})"
+            )
         _validate_handle(conv_state, "conv_state", self._state_spec.conv_shape, "fp32")
         _validate_handle(recurrent_state, "recurrent_state", self._state_spec.recurrent_shape, "fp32")
-        self.prepare_prefill()
+        self.prepare_prefill(dynamic_valid_t=True)
         progs = self._ensure_stage_programs(ct)
         ws = self._ensure_workspace(ct)
         res_w, owns_w = self._resolve_weights(weights)
@@ -798,6 +813,7 @@ class PyPTOGdnSharedExecutor:
                 recurrent_state=recurrent_state,
                 out_o=ws.o,
                 seq_len=ct,
+                valid_t=eff_valid_t,
             )
             r_norm = self._backend.run(
                 progs.gated_rmsnorm, [ws.o, ws.z, res_w.norm_weight], [ws.y]
@@ -824,12 +840,13 @@ class PyPTOGdnSharedExecutor:
             if return_device_buffer:
                 result_out: torch.Tensor | BufferHandle = target_out
             else:
-                result_out = to_host_torch_tensor(
+                host_full = to_host_torch_tensor(
                     self._backend.copy_d2h(target_out),
                     expected_shape=(ct, cfg.hidden_size),
                     expected_dtype="bf16",
                 )
-                d2h_bytes += int(result_out.numel() * result_out.element_size())
+                d2h_bytes += int(host_full.numel() * host_full.element_size())
+                result_out = host_full[:eff_valid_t].clone() if valid_t is not None else host_full
             stats = self._backend.stats()
             return result_out, ExecutionResult(
                 outputs={"out": result_out},
@@ -840,6 +857,7 @@ class PyPTOGdnSharedExecutor:
                 metadata={
                     "mode": "prefill_chunk",
                     "seq_len": ct,
+                    "valid_t": eff_valid_t,
                     "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
                 },
             )
@@ -1720,6 +1738,7 @@ class PyPTODecoderLayerRunner:
                     weights.linear_attn,
                     conv_state=conv_state,
                     recurrent_state=recurrent_state,
+                    valid_t=valid_tokens,
                     out_buf=ws.mixer_out,
                     return_device_buffer=True,
                 )
@@ -1730,8 +1749,8 @@ class PyPTODecoderLayerRunner:
                 )
             if k_cache is None or v_cache is None:
                 raise ValueError("FullAttn layer execution requires k_cache and v_cache")
-            attn = self._ensure_attn_runner()
             if physical_capacity == 1:
+                attn = self._ensure_attn_runner(need_prefill=False, need_decode=True)
                 _, r2 = attn.forward_decode_step(
                     ws.normed,
                     weights=weights.self_attn,
@@ -1742,14 +1761,27 @@ class PyPTODecoderLayerRunner:
                     return_device_buffer=True,
                 )
             else:
-                _, r2 = attn.forward_prefill(
-                    ws.normed,
-                    weights=weights.self_attn,
+                attn = self._ensure_attn_runner(need_prefill=True, need_decode=False)
+                attn._require_open()
+                attn_ws = attn._ensure_prefill_workspace(physical_capacity)
+                r2 = attn.block.run_prefill_chunk(
+                    x=ws.normed,
+                    q_proj_w=weights.self_attn.q_proj,
+                    k_proj_w=weights.self_attn.k_proj,
+                    v_proj_w=weights.self_attn.v_proj,
+                    o_proj_w=weights.self_attn.o_proj,
+                    q_norm_w=weights.self_attn.q_norm,
+                    k_norm_w=weights.self_attn.k_norm,
                     k_cache=k_cache,
                     v_cache=v_cache,
-                    seq_pos=seq_pos,
+                    q_gate_buf=attn_ws.q_gate,
+                    k_buf=attn_ws.k,
+                    v_buf=attn_ws.v,
+                    q_rot_buf=attn_ws.q_rot,
+                    attn_o_buf=attn_ws.attn_o,
                     out_buf=ws.mixer_out,
-                    return_device_buffer=True,
+                    seq_pos=seq_pos,
+                    valid_t=valid_tokens,
                 )
         s_h2d, s_d2h = int(r2.copy_bytes_h2d), int(r2.copy_bytes_d2h)
         h2d += s_h2d
@@ -2464,11 +2496,6 @@ class PyPTODecoderLayerRunner:
             raise UnsupportedShapeError(
                 f"valid_tokens ({valid_tokens}) exceeds physical_capacity ({physical_capacity})"
             )
-        if valid_tokens != physical_capacity:
-            raise UnsupportedShapeError(
-                f"PERF-R1 requires valid_tokens == physical_capacity ({physical_capacity}), "
-                f"got valid_tokens={valid_tokens}"
-            )
         cfg = self._config
         _validate_handle(x_buf, "x_buf", (physical_capacity, cfg.hidden_size), "bf16")
         if out_buf is not None:
@@ -2552,6 +2579,7 @@ class PyPTODecoderLayerRunner:
                     "mode": "forward_layers_resident",
                     "valid_tokens": valid_tokens,
                     "physical_capacity": physical_capacity,
+                    "tail_decode_steps": 0,
                     "seq_pos": state.seq_pos,
                     "layer_count": len(layers_weights),
                     "host_launch_count": total_launches,
@@ -2676,71 +2704,48 @@ class PyPTODecoderLayerRunner:
                     raise UnsupportedShapeError("return_device_buffer=True requires BufferHandle x")
                 host_x = x
 
-            full_end = (seq_len // ct) * ct
-            if full_end > 0:
-                self.prepare_prefill(max_seq=state.max_seq)
-            if full_end < seq_len:
-                self.prepare_decode(max_seq=state.max_seq)
+            self.prepare_prefill(max_seq=state.max_seq)
+            ws_c = self._ensure_activation_buffers(ct)
+            chunk_staged = torch.zeros((ct, cfg.hidden_size), dtype=torch.bfloat16)
 
             chunks_out: list[torch.Tensor] = []
             boundary_h2d = 0
             boundary_d2h = 0
             inter_h2d_total = 0
             inter_d2h_total = 0
+            total_launches = 0
+            num_chunks = (seq_len + ct - 1) // ct
 
-            if full_end > 0:
-                ws_c = self._ensure_activation_buffers(ct)
-                for off in range(0, full_end, ct):
-                    chunk_host = host_x[off : off + ct].contiguous()
-                    self._backend.copy_h2d(ws_c.hidden, chunk_host)
-                    boundary_h2d += int(chunk_host.numel() * chunk_host.element_size())
-                    out_b, _, step_res = self.forward_layers_resident(
-                        ws_c.hidden,
-                        layers_weights,
-                        state,
-                        valid_tokens=ct,
-                        physical_capacity=ct,
-                        out_buf=ws_c.hidden,
-                        capture_layer_outputs=False,
-                        fuse_mlp_residual=False,
-                    )
-                    inter_h2d_total += int(step_res.metadata["inter_layer_h2d_bytes"])
-                    inter_d2h_total += int(step_res.metadata["inter_layer_d2h_bytes"])
-                    out_t = to_host_torch_tensor(
-                        self._backend.copy_d2h(out_b),
-                        expected_shape=(ct, cfg.hidden_size),
-                        expected_dtype="bf16",
-                    )
-                    boundary_d2h += int(out_t.numel() * out_t.element_size())
-                    chunks_out.append(out_t)
+            for chunk_idx in range(num_chunks):
+                off = chunk_idx * ct
+                valid_t = min(ct, seq_len - off)
+                if valid_t < ct:
+                    chunk_staged.zero_()
+                chunk_staged[:valid_t].copy_(host_x[off : off + valid_t])
+                self._backend.copy_h2d(ws_c.hidden, chunk_staged)
+                boundary_h2d += int(chunk_staged.numel() * chunk_staged.element_size())
+                out_b, _, step_res = self.forward_layers_resident(
+                    ws_c.hidden,
+                    layers_weights,
+                    state,
+                    valid_tokens=valid_t,
+                    physical_capacity=ct,
+                    out_buf=ws_c.hidden,
+                    capture_layer_outputs=False,
+                    fuse_mlp_residual=False,
+                )
+                inter_h2d_total += int(step_res.metadata["inter_layer_h2d_bytes"])
+                inter_d2h_total += int(step_res.metadata["inter_layer_d2h_bytes"])
+                total_launches += int(step_res.metadata["host_launch_count"])
+                out_t = to_host_torch_tensor(
+                    self._backend.copy_d2h(out_b),
+                    expected_shape=(ct, cfg.hidden_size),
+                    expected_dtype="bf16",
+                )
+                boundary_d2h += int(out_t.numel() * out_t.element_size())
+                chunks_out.append(out_t[:valid_t].clone())
 
-            if full_end < seq_len:
-                ws_1 = self._ensure_activation_buffers(1)
-                for pos in range(full_end, seq_len):
-                    tok_host = host_x[pos : pos + 1].contiguous()
-                    self._backend.copy_h2d(ws_1.hidden, tok_host)
-                    boundary_h2d += int(tok_host.numel() * tok_host.element_size())
-                    out_b, _, step_res = self.forward_layers_resident(
-                        ws_1.hidden,
-                        layers_weights,
-                        state,
-                        valid_tokens=1,
-                        physical_capacity=1,
-                        out_buf=ws_1.hidden,
-                        capture_layer_outputs=False,
-                        fuse_mlp_residual=False,
-                    )
-                    inter_h2d_total += int(step_res.metadata["inter_layer_h2d_bytes"])
-                    inter_d2h_total += int(step_res.metadata["inter_layer_d2h_bytes"])
-                    out_t = to_host_torch_tensor(
-                        self._backend.copy_d2h(out_b),
-                        expected_shape=(1, cfg.hidden_size),
-                        expected_dtype="bf16",
-                    )
-                    boundary_d2h += int(out_t.numel() * out_t.element_size())
-                    chunks_out.append(out_t)
-
-            out_full = torch.cat(chunks_out, dim=0)
+            out_full = torch.cat(chunks_out, dim=0) if len(chunks_out) > 1 else chunks_out[0]
             stats = self._backend.stats()
             return out_full, ExecutionResult(
                 outputs={"out": out_full},
@@ -2752,8 +2757,11 @@ class PyPTODecoderLayerRunner:
                     "mode": "layers_prefill",
                     "seq_len": seq_len,
                     "seq_pos": state.seq_pos,
-                    "full_chunks": full_end // ct,
-                    "tail_decode_steps": seq_len - full_end,
+                    "physical_capacity": ct,
+                    "num_chunks": num_chunks,
+                    "full_chunks": seq_len // ct,
+                    "tail_decode_steps": 0,
+                    "host_launch_count": total_launches,
                     "inter_layer_h2d_bytes": inter_h2d_total,
                     "inter_layer_d2h_bytes": inter_d2h_total,
                     "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),

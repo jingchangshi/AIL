@@ -241,7 +241,14 @@ def _make_cpu_fake_backend(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> P
                 dtype_str = str(arg.dtype).replace("torch.", "")
                 shp = tuple(arg.shape)
                 if spec.program_id.startswith(
-                    ("p2_residual_add", "p2_ffn_swiglu", "p2_embed_tokens", "p2_lm_head_t1", "p2_lm_head_batch")
+                    (
+                        "p2_residual_add",
+                        "p2_ffn_swiglu",
+                        "p2_embed_tokens",
+                        "p2_vt_embed_tokens",
+                        "p2_lm_head_t1",
+                        "p2_lm_head_batch",
+                    )
                 ):
                     shp = (-1, *shp[1:])
                 infos.append(_CpuFakeParamInfo(f"arg_{idx}", direction, shp, dtype_str))
@@ -695,7 +702,7 @@ def test_t5_07_runner_return_all_logits_and_multiturn_prefill_cpu(
     runner = runner_cls(backend, cfg, max_seq=160)
     try:
         runner.prepare()
-        assert runner.registered_callable_count() == 31
+        assert runner.registered_callable_count() == 32
         runner.load_weights(model_w)
 
         for t in (1, 17, 64, 65):
@@ -703,7 +710,7 @@ def test_t5_07_runner_return_all_logits_and_multiturn_prefill_cpu(
             logits = runner.prefill([i % cfg.vocab_size for i in range(t)], return_all_logits=True)
             assert isinstance(logits, torch.Tensor)
             assert tuple(logits.shape) == (t, cfg.vocab_size)
-            expected_cids = 31 if t < 64 else 32
+            expected_cids = 32 if t < 16 else 33
             assert runner.registered_callable_count() == expected_cids
             assert runner.registered_callable_count() < MAX_REGISTERED_CALLABLE_IDS
 

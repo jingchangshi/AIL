@@ -140,19 +140,37 @@ def test_r1_forward_layers_resident_contract_observer_and_guards(
             # 3 GDN * 15 launches + 1 Attn * 14 launches = 59 launches
             assert dec_res.metadata["host_launch_count"] == 3 * 15 + 14
 
-            # 3. PERF-R1 rejects valid_tokens != physical_capacity cleanly without poisoning valid state
-            with pytest.raises(UnsupportedShapeError, match="PERF-R1 requires valid_tokens == physical_capacity"):
+            # 3. PERF-R3 integrated: valid_tokens < physical_capacity succeeds on capacity=64,
+            # while valid_tokens > physical_capacity is rejected cleanly without poisoning state.
+            tail_out, tail_cap, tail_res = runner.forward_layers_resident(
+                x_chunk,
+                res_layers,
+                state,
+                valid_tokens=17,
+                physical_capacity=64,
+                out_buf=out_chunk,
+                capture_layer_outputs=True,
+            )
+            assert tail_out is out_chunk
+            assert state.seq_pos == 82
+            assert tail_res.metadata["tail_decode_steps"] == 0
+            assert tail_res.metadata["inter_layer_h2d_bytes"] == 0
+            assert tail_res.metadata["inter_layer_d2h_bytes"] == 0
+            assert tail_cap is not None and len(tail_cap) == 4
+            assert all(tuple(t.shape) == (17, cfg.hidden_size) for t in tail_cap.values())
+
+            with pytest.raises(UnsupportedShapeError, match="exceeds physical_capacity"):
                 runner.forward_layers_resident(
                     x_chunk,
                     res_layers,
                     state,
-                    valid_tokens=17,
+                    valid_tokens=65,
                     physical_capacity=64,
                 )
             assert state.is_valid is True
-            assert state.seq_pos == 65
+            assert state.seq_pos == 82
 
-            # 4. Run another 64-token chunk (65 -> 129), then capacity overflow (129 + 64 > 160)
+            # 4. Run another 64-token chunk (82 -> 146), then capacity overflow (146 + 64 > 160)
             # marks state invalid BEFORE executing any layer
             runner.forward_layers_resident(
                 x_chunk,
@@ -161,7 +179,7 @@ def test_r1_forward_layers_resident_contract_observer_and_guards(
                 valid_tokens=64,
                 physical_capacity=64,
             )
-            assert state.seq_pos == 129
+            assert state.seq_pos == 146
             runs_before = backend.run_count
             with pytest.raises(UnsupportedShapeError, match="capacity overflow"):
                 runner.forward_layers_resident(
@@ -173,7 +191,7 @@ def test_r1_forward_layers_resident_contract_observer_and_guards(
                 )
             assert backend.run_count == runs_before
             assert state.is_valid is False
-            assert state.seq_pos == 129
+            assert state.seq_pos == 146
 
             # 5. Execution error mid-stack marks state invalid and leaves seq_pos unadvanced
             runner.reset_model_state(state)
@@ -243,14 +261,14 @@ def test_r1_qwen38_64l_decode_step_executes_exact_947_launches_via_unified_path(
             "norm_residual_129n_128r": 257,
             "lm_head_embed": 2,
         }
-        assert summary["active_registered_handles"] == 31
-        assert summary["worker_occupied_cids"] == len(cid_cache) == 31
-        assert summary["remaining_cid_headroom"] == MAX_REGISTERED_CALLABLE_IDS - 31
+        assert summary["active_registered_handles"] == 32
+        assert summary["worker_occupied_cids"] == len(cid_cache) == 32
+        assert summary["remaining_cid_headroom"] == MAX_REGISTERED_CALLABLE_IDS - 32
         assert summary["callable_resource_status"] == {
-            "active_registered_handles": 31,
-            "worker_occupied_cids": 31,
+            "active_registered_handles": 32,
+            "worker_occupied_cids": 32,
             "max_registered_callable_ids": 64,
-            "remaining_cid_headroom": 33,
+            "remaining_cid_headroom": 32,
         }
     finally:
         runner.close()
@@ -297,22 +315,22 @@ def test_r1_backend_cid_observability_and_close_prepare_zero_extra_cids(
         runner1.prepare()
         cids_initial = len(cid_cache)
         compile_initial = compile_calls
-        assert cids_initial == 31
+        assert cids_initial == 32
         assert backend.callable_resource_status() == {
-            "active_registered_handles": 31,
-            "worker_occupied_cids": 31,
+            "active_registered_handles": 32,
+            "worker_occupied_cids": 32,
             "max_registered_callable_ids": 64,
-            "remaining_cid_headroom": 33,
+            "remaining_cid_headroom": 32,
         }
         assert backend.get_registered_handle(
             f"p2_embed_tokens_v{cfg.vocab_size}_h{cfg.hidden_size}"
         ) is not None
 
         runner1.close()
-        # Attention runner close unregisters its 8 non-external handles, while worker CIDs remain 31.
+        # Attention runner close unregisters its 8 non-external handles, while worker CIDs remain 32.
         st_after_close = backend.callable_resource_status()
-        assert st_after_close["active_registered_handles"] == 23
-        assert st_after_close["worker_occupied_cids"] == 31
+        assert st_after_close["active_registered_handles"] == 24
+        assert st_after_close["worker_occupied_cids"] == 32
 
         # Repeated close/prepare cycles with owns_backend=False consume 0 extra CIDs and 0 recompiles!
         for _ in range(3):
@@ -320,7 +338,7 @@ def test_r1_backend_cid_observability_and_close_prepare_zero_extra_cids(
             r_next.prepare()
             assert len(cid_cache) == cids_initial
             assert compile_calls == compile_initial
-            assert backend.callable_resource_status()["active_registered_handles"] == 31
+            assert backend.callable_resource_status()["active_registered_handles"] == 32
             r_next.load_weights(model_w)
             out = r_next.prefill([1, 2, 3])
             assert tuple(out.shape) == (1, cfg.vocab_size)

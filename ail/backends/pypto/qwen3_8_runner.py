@@ -38,6 +38,7 @@ from ail.backends.pypto.p2_contracts import (
     SharedActivationWorkspaceSpec,
 )
 from ail.backends.pypto.strace import StraceAggregate
+from ail.backends.pypto.tail_prefill import plan_tail_prefill_chunks
 from ail.backends.pypto.token_io import PyPTOTokenIO, deterministic_argmax
 from ail.contracts.backend import (
     BufferHandle,
@@ -814,6 +815,8 @@ class PyPTOQwen38Runner:
 
         self._last_prefill_ms = 0.0
         self._last_prefill_tokens = 0
+        self._last_prefill_num_chunks = 0
+        self._last_prefill_tail_decode_steps = 0
         self._last_prefill_h2d_bytes = 0
         self._last_prefill_d2h_bytes = 0
         self._last_prefill_host_launches = 0
@@ -847,6 +850,8 @@ class PyPTOQwen38Runner:
         self._initial_run_count = self._backend.run_count
         self._last_prefill_ms = 0.0
         self._last_prefill_tokens = 0
+        self._last_prefill_num_chunks = 0
+        self._last_prefill_tail_decode_steps = 0
         self._last_prefill_h2d_bytes = 0
         self._last_prefill_d2h_bytes = 0
         self._last_prefill_host_launches = 0
@@ -976,6 +981,7 @@ class PyPTOQwen38Runner:
         need_prefill: bool,
         need_decode: bool,
         include_batched_lm_head: bool = False,
+        include_embed_valid_t: bool = False,
     ) -> tuple[int, int]:
         """Return `(additional_registrations, additional_new_cids)` needed for requested mode."""
         backend_programs = getattr(self._backend, "_programs", {})
@@ -988,13 +994,22 @@ class PyPTOQwen38Runner:
             is_reg = reg is not None and not bool(getattr(reg, "closed", False))
             return (0 if is_reg else 1), 0
 
-        def _check_spec(kernel_name: str, shape_prefix: tuple[int, ...]) -> tuple[int, int]:
+        def _check_spec(
+            kernel_name: str,
+            shape_prefix: tuple[int, ...],
+            *,
+            extra_contains: str | None = None,
+        ) -> tuple[int, int]:
             for rec in backend_programs.values():
                 spec = getattr(rec, "spec", None)
                 if (
                     spec is not None
                     and getattr(spec, "kernel_name", None) == kernel_name
                     and tuple(getattr(spec, "shape_bucket", ()))[: len(shape_prefix)] == shape_prefix
+                    and (
+                        extra_contains is None
+                        or extra_contains in tuple(getattr(spec, "extra_key", ()))
+                    )
                 ):
                     reg = getattr(rec, "registration_handle", None)
                     is_reg = reg is not None and not bool(getattr(reg, "closed", False))
@@ -1026,6 +1041,8 @@ class PyPTOQwen38Runner:
             f"p2_embed_tokens_v{cfg.vocab_size}_h{hidden}",
             f"p2_lm_head_t1_v{cfg.vocab_size}_h{hidden}_{self._token_io.out_dtype}",
         ]
+        if include_embed_valid_t or need_prefill:
+            required_pids.append(f"p2_vt_embed_tokens_v{cfg.vocab_size}_h{hidden}")
         if include_batched_lm_head:
             required_pids.append(
                 f"p2_lm_head_batch_m{self._token_io._lm_head_batch_tokens}"
@@ -1057,13 +1074,13 @@ class PyPTOQwen38Runner:
                 required_pids.append(f"p2_linear_t{tok}_k{cfg.q_width}_n{hidden}_{rt}")
 
             if mode_name == "prefill":
-                for kname, prefix in (
-                    ("gdn_prefill_conv_norm_gate", (ct,)),
-                    ("gdn_delta_rule_prefill", (ct,)),
-                    ("attn_qk_norm_rope_kv_prefill", (ct, max_seq)),
-                    ("attn_causal_gqa_gate_prefill", (ct, max_seq)),
+                for kname, prefix, extra in (
+                    ("gdn_prefill_conv_norm_gate", (ct,), "dynamic_valid_t=1"),
+                    ("gdn_delta_rule_prefill", (ct,), None),
+                    ("attn_qk_norm_rope_kv_prefill", (ct, max_seq), None),
+                    ("attn_causal_gqa_gate_prefill", (ct, max_seq), None),
                 ):
-                    dr, dc = _check_spec(kname, prefix)
+                    dr, dc = _check_spec(kname, prefix, extra_contains=extra)
                     add_reg += dr
                     add_cids += dc
             else:
@@ -1089,12 +1106,14 @@ class PyPTOQwen38Runner:
         need_prefill: bool,
         need_decode: bool,
         include_batched_lm_head: bool = False,
+        include_embed_valid_t: bool = False,
     ) -> int:
         add_reg, _ = self._estimate_callable_delta(
             max_seq=max_seq,
             need_prefill=need_prefill,
             need_decode=need_decode,
             include_batched_lm_head=include_batched_lm_head,
+            include_embed_valid_t=include_embed_valid_t,
         )
         return add_reg
 
@@ -1105,6 +1124,7 @@ class PyPTOQwen38Runner:
         need_prefill: bool,
         need_decode: bool,
         include_batched_lm_head: bool = False,
+        include_embed_valid_t: bool = False,
     ) -> None:
         status = self._backend.callable_resource_status()
         active = int(status["active_registered_handles"] or 0)
@@ -1114,6 +1134,7 @@ class PyPTOQwen38Runner:
             need_prefill=need_prefill,
             need_decode=need_decode,
             include_batched_lm_head=include_batched_lm_head,
+            include_embed_valid_t=include_embed_valid_t,
         )
         if active >= MAX_REGISTERED_CALLABLE_IDS or (active + add_reg) >= MAX_REGISTERED_CALLABLE_IDS:
             raise CompilationError(
@@ -1192,17 +1213,22 @@ class PyPTOQwen38Runner:
         decode: bool = True,
         include_batched_lm_head: bool = False,
     ) -> None:
-        """Compile & register all shared callables (`<= 31` core) and allocate resident state."""
+        """Compile & register all shared callables (`<= 33` core) and allocate resident state."""
         self._require_open()
+        include_embed_vt = bool(prefill)
         self._enforce_callable_budget(
             max_seq=self._max_seq,
             need_prefill=prefill,
             need_decode=decode,
             include_batched_lm_head=include_batched_lm_head,
+            include_embed_valid_t=include_embed_vt,
         )
         t0 = time.perf_counter()
         self._decoder_runner.prepare(prefill=prefill, decode=decode, max_seq=self._max_seq)
-        self._token_io.prepare(include_batched_lm_head=include_batched_lm_head)
+        self._token_io.prepare(
+            include_batched_lm_head=include_batched_lm_head,
+            include_embed_valid_t=include_embed_vt,
+        )
         if decode:
             self._ensure_token_ids_buf(1)
         if prefill:
@@ -1430,6 +1456,7 @@ class PyPTOQwen38Runner:
         weights: ResidentModelWeights,
         state: HybridDeviceState,
         *,
+        valid_t: int | None = None,
         compute_logits: bool,
         all_logits_in_chunk: bool,
         capture_layer_outputs: bool,
@@ -1448,6 +1475,11 @@ class PyPTOQwen38Runner:
         chunk_t = int(chunk_ids.shape[0])
         if chunk_t not in (1, self._chunk_tokens):
             raise ValueError(f"Internal chunk size must be 1 or {self._chunk_tokens}, got {chunk_t}")
+        eff_valid_t = chunk_t if valid_t is None else valid_t
+        if isinstance(eff_valid_t, bool) or not isinstance(eff_valid_t, int) or not (1 <= eff_valid_t <= chunk_t):
+            raise UnsupportedShapeError(
+                f"valid_t must be in [1, {chunk_t}], got {eff_valid_t!r}"
+            )
 
         cfg = self._config
         mlp_norm = self._decoder_runner.mlp_norm_runner
@@ -1471,6 +1503,7 @@ class PyPTOQwen38Runner:
         self._token_io.embed_tokens(
             ids_buf,
             weights.embed_tokens,
+            valid_t=eff_valid_t if (chunk_t > 1 or valid_t is not None) else None,
             out=ws.hidden,
             return_device_buffer=True,
         )
@@ -1485,7 +1518,7 @@ class PyPTOQwen38Runner:
             ws.hidden,
             weights.layers,
             state,
-            valid_tokens=chunk_t,
+            valid_tokens=eff_valid_t,
             physical_capacity=chunk_t,
             out_buf=ws.hidden,
             capture_layer_outputs=capture_layer_outputs,
@@ -1517,7 +1550,7 @@ class PyPTOQwen38Runner:
                 cur_buf,
                 weights.final_norm,
                 out=ws.normed,
-                valid_t=chunk_t,
+                valid_t=eff_valid_t,
                 zero_centered=cfg.zero_centered_rmsnorm,
                 return_device_buffer=True,
             )
@@ -1529,12 +1562,13 @@ class PyPTOQwen38Runner:
             t_s = time.perf_counter()
             s0 = self._backend.strace_snapshot() if strace_on else None
             r0 = self._backend.run_count
-            use_all = bool(all_logits_in_chunk and chunk_t > 1)
+            use_all = bool(all_logits_in_chunk and eff_valid_t > 1)
             raw_logits, _ = self._token_io.lm_head(
                 ws.normed,
                 weights.lm_head,
-                row_idx=None if use_all else (chunk_t - 1),
+                row_idx=None if use_all else (eff_valid_t - 1),
                 all_tokens=use_all,
+                valid_t=eff_valid_t if (chunk_t > 1 or valid_t is not None) else None,
                 return_device_buffer=False,
             )
             if not isinstance(raw_logits, torch.Tensor):
@@ -1609,30 +1643,29 @@ class PyPTOQwen38Runner:
         self._validate_and_check_state_capacity(target_state, seq_len)
 
         ct = self._chunk_tokens
-        full_end = (seq_len // ct) * ct
-        need_prefill = full_end > 0
-        need_decode = full_end < seq_len
-        need_batched_lm_head = return_all_logits and full_end > 0
+        plan = plan_tail_prefill_chunks(seq_len, physical_capacity=ct)
+        need_batched_lm_head = bool(
+            return_all_logits
+            and any(c.valid_t >= self._token_io._lm_head_batch_tokens for c in plan.chunks)
+        )
         self._enforce_callable_budget(
             max_seq=target_state.max_seq,
-            need_prefill=need_prefill,
-            need_decode=need_decode,
+            need_prefill=True,
+            need_decode=False,
             include_batched_lm_head=need_batched_lm_head,
+            include_embed_valid_t=True,
         )
-        if need_prefill:
-            self._decoder_runner.prepare_prefill(max_seq=target_state.max_seq)
-        if need_decode:
-            self._decoder_runner.prepare_decode(max_seq=target_state.max_seq)
-        self._token_io.prepare(include_batched_lm_head=need_batched_lm_head)
+        self._decoder_runner.prepare_prefill(max_seq=target_state.max_seq)
+        self._token_io.prepare(
+            include_batched_lm_head=need_batched_lm_head,
+            include_embed_valid_t=True,
+        )
+        self._ensure_token_ids_buf(ct)
         self._prepared = True
         self._assert_callable_budget_after_prepare()
 
         ids_t = torch.tensor(ids_list, dtype=torch.int32)
-        chunk_slices: list[torch.Tensor] = []
-        for off in range(0, full_end, ct):
-            chunk_slices.append(ids_t[off : off + ct])
-        for pos in range(full_end, seq_len):
-            chunk_slices.append(ids_t[pos : pos + 1])
+        ids_padded = torch.zeros((ct,), dtype=torch.int32)
 
         t0 = time.perf_counter()
         logits_parts: list[torch.Tensor] = []
@@ -1672,10 +1705,13 @@ class PyPTOQwen38Runner:
         )
 
         try:
-            last_idx = len(chunk_slices) - 1
-            for c_idx, chunk in enumerate(chunk_slices):
-                is_last = c_idx == last_idx
-                need_logits = return_all_logits or is_last
+            for chunk in plan.chunks:
+                if chunk.valid_t < ct:
+                    ids_padded.zero_()
+                ids_padded[: chunk.valid_t].copy_(
+                    ids_t[chunk.offset : chunk.offset + chunk.valid_t]
+                )
+                need_logits = return_all_logits or chunk.is_last
                 (
                     c_logits,
                     c_layers,
@@ -1688,9 +1724,10 @@ class PyPTOQwen38Runner:
                     c_strace,
                     c_launches,
                 ) = self._run_chunk_device(
-                    chunk,
+                    ids_padded,
                     weights,
                     target_state,
+                    valid_t=chunk.valid_t,
                     compute_logits=need_logits,
                     all_logits_in_chunk=return_all_logits,
                     capture_layer_outputs=capture_layer_outputs,
@@ -1725,6 +1762,8 @@ class PyPTOQwen38Runner:
             )
             self._last_prefill_ms = elapsed_ms
             self._last_prefill_tokens = seq_len
+            self._last_prefill_num_chunks = plan.num_chunks
+            self._last_prefill_tail_decode_steps = plan.tail_decode_steps
             self._last_prefill_h2d_bytes = total_h2d
             self._last_prefill_d2h_bytes = total_d2h
             self._last_prefill_host_launches = total_launches
@@ -1819,6 +1858,9 @@ class PyPTOQwen38Runner:
                     "mode": "qwen3_8_prefill",
                     "seq_len": seq_len,
                     "seq_pos": target_state.seq_pos,
+                    "physical_capacity": ct,
+                    "num_chunks": plan.num_chunks,
+                    "tail_decode_steps": plan.tail_decode_steps,
                     "inter_layer_h2d_bytes": total_inter_h2d,
                     "inter_layer_d2h_bytes": total_inter_d2h,
                     "host_launch_count": total_launches,
@@ -2351,6 +2393,8 @@ class PyPTOQwen38Runner:
             "weight_load_time_ms": self._weight_load_time_ms,
             "prefill_tokens": self._last_prefill_tokens,
             "prefill_tokens_per_sec": prefill_tps,
+            "last_prefill_num_chunks": self._last_prefill_num_chunks,
+            "tail_decode_steps": self._last_prefill_tail_decode_steps,
             "decode_steps": steps,
             "decode_last_step_ms": acc.last_step_ms,
             "decode_min_step_ms": (0.0 if steps == 0 else acc.min_step_ms),

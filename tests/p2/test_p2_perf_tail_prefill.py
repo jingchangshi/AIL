@@ -72,7 +72,7 @@ from ail.models.qwen3_8_gdn.state import GdnRequestState
 from ail.models.qwen3_8_gdn.weights import QWEN3_8_27B_BF16_REVISION
 from runners.config import load_runtime_config
 from tests.p1._path_utils import resolve_weights_dir
-from ail.backends.pypto.qwen3_8_runner import _alloc_model_weights_from_host
+from ail.backends.pypto.qwen3_8_runner import PyPTOQwen38Runner, _alloc_model_weights_from_host
 from tests.p2.test_p2_perf_r1_cpu import _attach_cid_cache_worker
 from tests.p2.test_qwen3_8_full_a5 import (
     _make_a5_test_cfg,
@@ -491,6 +491,82 @@ def test_r3_valid_t_guards_and_zero_cid_growth_cpu(
                 backend.free_buffer(h)
         tok_io.close()
         dec_runner.close()
+        backend.close()
+
+
+@pytest.mark.cpu
+def test_r4_qwen38_runner_and_decoder_layers_tail_prefill_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg = _make_a5_test_cfg(layers=4)
+    model_w = make_synthetic_model_weights(cfg, seed=20261231)
+    backend = _make_cpu_tail_contract_backend(monkeypatch, tmp_path / "bk_r4_cpu")
+    cid_cache = _attach_cid_cache_worker(backend)
+    runner = PyPTOQwen38Runner(backend, cfg, max_seq=320)
+    try:
+        runner.prepare()
+        cids_prepare = len(cid_cache)
+        dlopen_prepare = int(backend.stats()["aicpu_dlopen_count"])
+        assert cids_prepare == 32
+        assert cids_prepare < MAX_REGISTERED_CALLABLE_IDS
+        assert runner.registered_callable_count() == 32
+        runner.load_weights(model_w)
+
+        # Verify PyPTOQwen38Runner.prefill() across all 14 mandatory lengths with tail_decode_steps == 0
+        for seq_len in MANDATORY_TAIL_LENGTHS:
+            runner.reset()
+            prompt = [i % cfg.vocab_size for i in range(seq_len)]
+            logits = runner.prefill(prompt)
+            assert isinstance(logits, torch.Tensor)
+            assert tuple(logits.shape) == (1, cfg.vocab_size)
+            assert runner.default_state is not None
+            assert runner.default_state.seq_pos == seq_len
+            res = runner.last_execution_result
+            assert res is not None
+            assert res.metadata["tail_decode_steps"] == 0
+            assert res.metadata["num_chunks"] == (seq_len + 63) // 64
+            assert res.metadata["inter_layer_h2d_bytes"] == 0
+            assert res.metadata["inter_layer_d2h_bytes"] == 0
+            assert len(cid_cache) == cids_prepare
+            assert int(backend.stats()["aicpu_dlopen_count"]) == dlopen_prepare
+            summary = runner.profile_summary()
+            assert summary["tail_decode_steps"] == 0
+            assert summary["last_prefill_num_chunks"] == (seq_len + 63) // 64
+
+        # Verify return_all_logits=True & capture_layer_outputs=True across non-aligned T=17 and T=134
+        for seq_len in (17, 134):
+            runner.reset()
+            prompt = [i % cfg.vocab_size for i in range(seq_len)]
+            all_logits, captured = runner.prefill(
+                prompt, return_all_logits=True, capture_layer_outputs=True
+            )
+            assert tuple(all_logits.shape) == (seq_len, cfg.vocab_size)
+            assert len(captured) == 4
+            assert all(tuple(t.shape) == (seq_len, cfg.hidden_size) for t in captured.values())
+            assert runner.last_execution_result is not None
+            assert runner.last_execution_result.metadata["tail_decode_steps"] == 0
+            assert len(cid_cache) == 33  # +1 for lm_head_batch
+            assert int(backend.stats()["aicpu_dlopen_count"]) == dlopen_prepare + 1
+
+        # Verify PyPTODecoderLayerRunner.prefill_layers() directly uses tail prefill (tail_decode_steps == 0)
+        dr = runner._decoder_runner
+        assert runner.weights is not None
+        st = dr.alloc_model_state(cfg.layer_types, max_seq=320)
+        try:
+            for t_len in (17, 134):
+                dr.reset_model_state(st)
+                x_host = torch.zeros((t_len, cfg.hidden_size), dtype=torch.bfloat16)
+                out_h, res_l = dr.prefill_layers(x_host, runner.weights.layers, st)
+                assert tuple(out_h.shape) == (t_len, cfg.hidden_size)
+                assert st.seq_pos == t_len
+                assert res_l.metadata["tail_decode_steps"] == 0
+                assert res_l.metadata["num_chunks"] == (t_len + 63) // 64
+                assert res_l.metadata["inter_layer_h2d_bytes"] == 0
+                assert res_l.metadata["inter_layer_d2h_bytes"] == 0
+        finally:
+            dr.free_model_state(st)
+    finally:
+        runner.close()
         backend.close()
 
 

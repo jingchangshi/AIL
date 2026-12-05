@@ -87,6 +87,10 @@ def _make_cpu_full_contract_backend(monkeypatch: pytest.MonkeyPatch, tmp_path: P
             for i in (0, 2):
                 p = rec.param_infos[i]
                 p.shape = (-1, *p.shape[1:])
+        elif spec.program_id.startswith("p2_vt_embed_tokens"):
+            for i in (0, 3):
+                p = rec.param_infos[i]
+                p.shape = (-1, *p.shape[1:])
         elif spec.program_id.startswith("p2_lm_head_t1"):
             p0 = rec.param_infos[0]
             p0.shape = (-1, *p0.shape[1:])
@@ -547,9 +551,9 @@ def test_p2_1_runner_synthetic_64l_lifecycle_callables_capture_and_profile(
     try:
         runner.prepare()
         cids_after_prepare = runner.registered_callable_count()
-        assert cids_after_prepare == 31
+        assert cids_after_prepare == 32
         assert cids_after_prepare < MAX_REGISTERED_CALLABLE_IDS
-        assert int(backend.stats()["aicpu_dlopen_count"]) == 31
+        assert int(backend.stats()["aicpu_dlopen_count"]) == 32
 
         res_w = runner.load_weights(model_w)
         assert res_w.tensor_count == FULL_MODEL_TEXT_TENSOR_COUNT
@@ -580,8 +584,8 @@ def test_p2_1_runner_synthetic_64l_lifecycle_callables_capture_and_profile(
             assert runner.last_execution_result.metadata["inter_layer_h2d_bytes"] == 0
             assert runner.last_execution_result.metadata["inter_layer_d2h_bytes"] == 0
 
-        assert runner.registered_callable_count() == 31
-        assert int(backend.stats()["aicpu_dlopen_count"]) == 31
+        assert runner.registered_callable_count() == 32
+        assert int(backend.stats()["aicpu_dlopen_count"]) == 32
 
         # Overflow at seq_pos=160 -> ValueError & state invalidated -> RuntimeError -> reset recovers.
         with pytest.raises(ValueError, match="capacity overflow"):
@@ -620,7 +624,7 @@ def test_p2_1_runner_synthetic_64l_lifecycle_callables_capture_and_profile(
             "device_occupancy",
         }
         assert not (required_keys - set(summary))
-        assert int(summary["registered_callable_count"]) == 31
+        assert int(summary["registered_callable_count"]) == 32
         assert int(summary["inter_layer_h2d_bytes"]) == 0
         assert int(summary["inter_layer_d2h_bytes"]) == 0
         assert int(summary["host_launch_count"]) > 0
@@ -1198,9 +1202,9 @@ def full_64l_npu_session() -> Any:
         _t0 = _time.perf_counter()
         print("[P2.1_SESSION] calling runner.prepare()...", flush=True)
         runner.prepare()
-        assert runner.registered_callable_count() == 31
+        assert runner.registered_callable_count() == 32
         print(
-            f"[P2.1_SESSION] prepare() done in {_time.perf_counter() - _t0:.2f}s (callables=31)",
+            f"[P2.1_SESSION] prepare() done in {_time.perf_counter() - _t0:.2f}s (callables=32)",
             flush=True,
         )
 
@@ -1301,7 +1305,7 @@ def test_npu_qwen3_8_64l_prefill_t17_and_t130_plus_32_decode_logits_parity(
     stats_after_dec = dict(backend.stats())
     dec_h2d_delta = int(stats_after_dec["h2d_bytes"]) - int(stats_before_dec["h2d_bytes"])
     assert dec_h2d_delta == 32 * 4, f"Expected 32*4=128B H2D during 32 decode steps, got {dec_h2d_delta}"
-    assert runner.registered_callable_count() == 31
+    assert runner.registered_callable_count() == 32
     assert int(stats_after_dec["aicpu_dlopen_count"]) == int(stats_before_pre["aicpu_dlopen_count"])
 
     # 3. Single streaming layer-by-layer CPU golden pass for T=17 and T=130 + 32 decode steps
@@ -1629,7 +1633,7 @@ def test_npu_qwen3_8_64l_natural_language_generation_and_profiling(
     assert code_m_dual["passed"] is True, f"Python prompt dual-ref logits failed: {code_m_dual}"
     assert max(rss_b, hwm_b) < HOST_PEAK_RSS_LIMIT_BYTES
     assert int(summary["resident_weights_bytes"]) == 53_791_996_928
-    assert int(full_64l_npu_session["callable_count_prepare"]) == 31
+    assert int(full_64l_npu_session["callable_count_prepare"]) == 32
     assert 31 <= int(summary["registered_callable_count"]) <= 35
     assert int(summary["inter_layer_h2d_bytes"]) == 0
     assert int(summary["inter_layer_d2h_bytes"]) == 0
