@@ -117,10 +117,10 @@ def _summarize_strace(
             task_counts = [int(x.task_count) for x in chunk if x.task_count is not None]
             kernel_counts = [int(x.kernel_count) for x in chunk if x.kernel_count is not None]
 
-    host_vals = [v * scale_per_unit for v in series.host_wall_us]
-    dev_vals = [v * scale_per_unit for v in series.device_wall_us]
-    ai_vals = [v * scale_per_unit for v in series.aicore_wall_us]
-    eff_vals = [v * scale_per_unit for v in series.effective_us]
+    host_vals = [v * scale_per_unit for v in (series.host_wall_us or ())]
+    dev_vals = [v * scale_per_unit for v in (series.device_wall_us or ())]
+    ai_vals = [v * scale_per_unit for v in (series.aicore_wall_us or ())]
+    eff_vals = [v * scale_per_unit for v in (series.effective_us or ())]
 
     return {
         "strace_log_path": str(log_path),

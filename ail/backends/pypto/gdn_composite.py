@@ -2391,7 +2391,7 @@ class PyPTOGdnCompositeExecutor:
         prefill_chunk_tokens: int = DEFAULT_GDN_PREFILL_CHUNK_TOKENS,
         runtime: str = "tensormap_and_ringbuffer",
         core_out_dtype: str = "bf16",
-        decode_variant: str = "fine_manual_dag",
+        decode_variant: str = "auto_jit",
         out_proj_prefill_program: CompiledProgramHandle | None = None,
         out_proj_decode_program: CompiledProgramHandle | None = None,
         owns_backend: bool = False,

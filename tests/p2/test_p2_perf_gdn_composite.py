@@ -290,7 +290,8 @@ def test_gdn_composite_executor_interface_parity_and_cid_reuse(tmp_path: Path) -
     assert pref_sig.parameters["valid_t"].default is None
 
     backend, worker = _make_mock_backend(tmp_path)
-    ex1 = PyPTOGdnCompositeExecutor(backend, QWEN3_8_27B_FULL_CONFIG, decode_variant="fine_manual_dag")
+    ex1 = PyPTOGdnCompositeExecutor(backend, QWEN3_8_27B_FULL_CONFIG)
+    assert ex1.decode_variant == "auto_jit"
     assert ex1.prefill_launch_count == 1
     assert ex1.decode_launch_count == 1
     ex1.prepare()
@@ -299,7 +300,7 @@ def test_gdn_composite_executor_interface_parity_and_cid_reuse(tmp_path: Path) -
     loads_after_ex1 = worker.load_calls
     ex1.close()
 
-    ex2 = PyPTOGdnCompositeExecutor(backend, QWEN3_8_27B_FULL_CONFIG, decode_variant="fine_manual_dag")
+    ex2 = PyPTOGdnCompositeExecutor(backend, QWEN3_8_27B_FULL_CONFIG)
     ex2.prepare()
     regs2 = ex2.registered_programs()
     assert set(regs1) == set(regs2)
@@ -412,6 +413,7 @@ def test_npu_gdn_decode_variants_1step_and_32step_real_layer0(
     res_w = alloc_resident_gdn_weights(backend, w_host, cfg)
     try:
         ex.prepare_decode()
+        dlopen_after_prepare = int(backend.stats().get("aicpu_dlopen_count", 0))
         conv_b, rec_b = ex.alloc_layer_state(0, initial_state=init_state)
 
         # 1-step decode verification
@@ -422,7 +424,7 @@ def test_npu_gdn_decode_variants_1step_and_32step_real_layer0(
         assert res1.metadata["host_launch_count"] == (7 if variant == "baseline_7launch" else 1)
         assert res1.metadata["inter_layer_h2d_bytes"] == 0
         assert res1.metadata["inter_layer_d2h_bytes"] == 0
-        assert res1.metadata["aicpu_dlopen_count"] == 0
+        assert res1.metadata["aicpu_dlopen_count"] == dlopen_after_prepare
 
         m1 = eval_tensor_metrics(
             out1,
@@ -459,7 +461,7 @@ def test_npu_gdn_decode_variants_1step_and_32step_real_layer0(
                 xs[t : t + 1], res_w, conv_state=conv_b, recurrent_state=rec_b, return_device_buffer=False
             )
             assert isinstance(yt, torch.Tensor)
-            assert rt_res.metadata["aicpu_dlopen_count"] == 0
+            assert rt_res.metadata["aicpu_dlopen_count"] == dlopen_after_prepare
             step_outs.append(yt)
         out32 = torch.cat(step_outs, dim=0)
 
@@ -511,6 +513,7 @@ def test_npu_gdn_prefill_chunk_64_valid_t_contract_real_layer0(
     res_w = alloc_resident_gdn_weights(backend, w_host, cfg)
     try:
         ex.prepare_prefill()
+        dlopen_after_prepare = int(backend.stats().get("aicpu_dlopen_count", 0))
         conv_b, rec_b = ex.alloc_layer_state(0, initial_state=init_state)
 
         # Feed padded [64, HS] device buffer with non-zero sentinel tokens in [valid_t:64)
@@ -530,7 +533,7 @@ def test_npu_gdn_prefill_chunk_64_valid_t_contract_real_layer0(
         )
         assert res.metadata["host_launch_count"] == 1
         assert res.metadata["valid_t"] == valid_t
-        assert res.metadata["aicpu_dlopen_count"] == 0
+        assert res.metadata["aicpu_dlopen_count"] == dlopen_after_prepare
         out_full = backend.copy_d2h(out_dev)
         out_actual = out_full[:valid_t].contiguous()
         backend.free_buffer(x_dev)
