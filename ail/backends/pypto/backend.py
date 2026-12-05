@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 import ctypes
 import math
@@ -54,6 +54,8 @@ from ail.contracts.errors import (
     InvalidBufferHandleError,
     UnsupportedShapeError,
 )
+
+_SIMPLER_MAX_REGISTERED_CALLABLE_IDS = 64
 
 _RUNTIME_ALIASES: dict[str, str] = {
     "simpler": "tensormap_and_ringbuffer",
@@ -576,6 +578,39 @@ class PyPTOBackend:
             if callable(unregister_fn):
                 unregister_fn()
             rec.registration_handle = None
+
+    def get_registered_handle(self, program_id: str) -> CompiledProgramHandle | None:
+        """Return the active registered handle for `program_id`, if present and registered."""
+        self._require_operational()
+        rec = self._programs.get(program_id)
+        if rec is not None and rec.handle.is_registered:
+            return rec.handle
+        return None
+
+    def get_program_handle(self, program_id: str) -> CompiledProgramHandle | None:
+        """Return any compiled handle cached for `program_id`, registered or unregistered."""
+        self._require_operational()
+        rec = self._programs.get(program_id)
+        return None if rec is None else rec.handle
+
+    def callable_resource_status(self) -> dict[str, int | None]:
+        """Return active registered handles and Simpler worker CID occupancy status."""
+        active_handles = sum(
+            1
+            for rec in self._programs.values()
+            if rec.registration_handle is not None
+            and not getattr(rec.registration_handle, "closed", False)
+        )
+        cid_cache = getattr(self._worker, "_cid_cache", None) if self._worker is not None else None
+        worker_cids = len(cid_cache) if isinstance(cid_cache, Mapping) else None
+        max_cids = _SIMPLER_MAX_REGISTERED_CALLABLE_IDS
+        remaining = None if worker_cids is None else (max_cids - worker_cids)
+        return {
+            "active_registered_handles": active_handles,
+            "worker_occupied_cids": worker_cids,
+            "max_registered_callable_ids": max_cids,
+            "remaining_cid_headroom": remaining,
+        }
 
     def alloc_buffer(
         self,
@@ -1163,6 +1198,7 @@ class PyPTOBackend:
 
     def stats(self) -> BackendStats:
         self._refresh_dlopen_counts()
+        cid_status = self.callable_resource_status()
         return {
             "aicpu_dlopen_count": self._last_aicpu_dlopen_count,
             "host_dlopen_count": self._last_host_dlopen_count,
@@ -1171,6 +1207,8 @@ class PyPTOBackend:
             "h2d_bytes": self._h2d_bytes,
             "d2h_bytes": self._d2h_bytes,
             "active_buffers": len(self._live_buffers),
+            "active_registered_handles": int(cid_status["active_registered_handles"] or 0),
+            "worker_occupied_cids": cid_status["worker_occupied_cids"],
             "poisoned": self._poisoned,
             "strace_active": self.strace_active,
         }

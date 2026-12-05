@@ -417,6 +417,14 @@ class PyPTOGdnSharedExecutor:
             except CompilationError as exc:
                 if "Unknown compiled program" not in str(exc):
                     raise
+        existing = self._backend.get_program_handle(spec.program_id)
+        if existing is not None:
+            rec = getattr(self._backend, "_programs", {}).get(spec.program_id)
+            if rec is not None and getattr(rec, "spec", None) == spec:
+                reg = existing if existing.is_registered else self._backend.register(existing)
+                backend_cache[spec.program_id] = reg
+                self._registered_handles[spec.program_id] = reg
+                return reg
         prog = self._backend.compile(spec, build_fn(), build_samples())
         handle = self._backend.register(prog)
         backend_cache[spec.program_id] = handle

@@ -962,14 +962,125 @@ class PyPTOQwen38Runner:
         return len(self.registered_programs())
 
     def _backend_registered_callable_count(self) -> int:
+        status = self._backend.callable_resource_status()
+        active = int(status["active_registered_handles"] or 0)
+        occupied = status["worker_occupied_cids"]
+        if occupied is not None:
+            return max(self.registered_callable_count(), active, int(occupied))
+        return max(self.registered_callable_count(), active)
+
+    def _estimate_callable_delta(
+        self,
+        *,
+        max_seq: int,
+        need_prefill: bool,
+        need_decode: bool,
+        include_batched_lm_head: bool = False,
+    ) -> tuple[int, int]:
+        """Return `(additional_registrations, additional_new_cids)` needed for requested mode."""
         backend_programs = getattr(self._backend, "_programs", {})
-        backend_count = sum(
-            1
-            for rec in backend_programs.values()
-            if rec.registration_handle is not None
-            and not getattr(rec.registration_handle, "closed", False)
-        )
-        return max(self.registered_callable_count(), backend_count)
+
+        def _check_pid(pid: str) -> tuple[int, int]:
+            rec = backend_programs.get(pid)
+            if rec is None:
+                return 1, 1
+            reg = getattr(rec, "registration_handle", None)
+            is_reg = reg is not None and not bool(getattr(reg, "closed", False))
+            return (0 if is_reg else 1), 0
+
+        def _check_spec(kernel_name: str, shape_prefix: tuple[int, ...]) -> tuple[int, int]:
+            for rec in backend_programs.values():
+                spec = getattr(rec, "spec", None)
+                if (
+                    spec is not None
+                    and getattr(spec, "kernel_name", None) == kernel_name
+                    and tuple(getattr(spec, "shape_bucket", ()))[: len(shape_prefix)] == shape_prefix
+                ):
+                    reg = getattr(rec, "registration_handle", None)
+                    is_reg = reg is not None and not bool(getattr(reg, "closed", False))
+                    return (0 if is_reg else 1), 0
+            return 1, 1
+
+        add_reg = 0
+        add_cids = 0
+        ct = self._chunk_tokens
+        cfg = self._config
+        gdn_cfg = cfg.gdn_config
+        mlp_norm = self._decoder_runner.mlp_norm_runner
+        gdn_exec = self._decoder_runner.gdn_executor
+        share_o_proj = gdn_cfg.value_width == cfg.q_width
+
+        tag = mlp_norm._cfg_tag()
+        eps_id = f"{float(gdn_cfg.rms_norm_eps):.17g}".replace("-", "m").replace("+", "p").replace(".", "d")
+        rt = self._runtime
+        o_dt = gdn_exec._core_out_dtype
+        h_gdn = gdn_cfg.linear_num_value_heads
+        dv = gdn_cfg.linear_value_head_dim
+        hidden = cfg.hidden_size
+        qkv_w = gdn_cfg.qkv_width
+        val_w = gdn_cfg.value_width
+
+        required_pids: list[str] = [
+            f"p2_residual_add_{tag}",
+            f"p2_ffn_swiglu_{tag}",
+            f"p2_embed_tokens_v{cfg.vocab_size}_h{hidden}",
+            f"p2_lm_head_t1_v{cfg.vocab_size}_h{hidden}_{self._token_io.out_dtype}",
+        ]
+        if include_batched_lm_head:
+            required_pids.append(
+                f"p2_lm_head_batch_m{self._token_io._lm_head_batch_tokens}"
+                f"_v{cfg.vocab_size}_h{hidden}_{self._token_io.out_dtype}"
+            )
+
+        modes: list[tuple[str, int]] = []
+        if need_prefill:
+            modes.append(("prefill", ct))
+        if need_decode:
+            modes.append(("decode", 1))
+
+        for mode_name, tok in modes:
+            required_pids.extend(
+                [
+                    f"p2_rmsnorm_zc_{tag}_t{tok}",
+                    f"p2_ffn_gate_up_linear_{tag}_t{tok}",
+                    f"p2_ffn_down_linear_{tag}_t{tok}",
+                    f"p2_linear_t{tok}_k{hidden}_n{qkv_w}_{rt}",
+                    f"p2_linear_t{tok}_k{hidden}_n{val_w}_{rt}",
+                    f"p2_linear_t{tok}_k{hidden}_n{h_gdn}_{rt}",
+                    f"p2_gdn_gated_rmsnorm_t{tok}_h{h_gdn}_d{dv}_eps{eps_id}_{o_dt}_{rt}",
+                    f"p2_linear_t{tok}_k{val_w}_n{hidden}_{rt}",
+                    f"p2_linear_t{tok}_k{hidden}_n{cfg.q_gate_width}_{rt}",
+                    f"p2_linear_t{tok}_k{hidden}_n{cfg.kv_width}_{rt}",
+                ]
+            )
+            if not share_o_proj:
+                required_pids.append(f"p2_linear_t{tok}_k{cfg.q_width}_n{hidden}_{rt}")
+
+            if mode_name == "prefill":
+                for kname, prefix in (
+                    ("gdn_prefill_conv_norm_gate", (ct,)),
+                    ("gdn_delta_rule_prefill", (ct,)),
+                    ("attn_qk_norm_rope_kv_prefill", (ct, max_seq)),
+                    ("attn_causal_gqa_gate_prefill", (ct, max_seq)),
+                ):
+                    dr, dc = _check_spec(kname, prefix)
+                    add_reg += dr
+                    add_cids += dc
+            else:
+                for kname, prefix in (
+                    ("gdn_decode_step_kernel", (1,)),
+                    ("attn_qk_norm_rope_kv_decode", (1, max_seq)),
+                    ("attn_causal_gqa_gate_decode", (1, max_seq)),
+                ):
+                    dr, dc = _check_spec(kname, prefix)
+                    add_reg += dr
+                    add_cids += dc
+
+        for pid in dict.fromkeys(required_pids):
+            dr, dc = _check_pid(pid)
+            add_reg += dr
+            add_cids += dc
+        return add_reg, add_cids
 
     def _estimate_additional_callables(
         self,
@@ -979,60 +1090,13 @@ class PyPTOQwen38Runner:
         need_decode: bool,
         include_batched_lm_head: bool = False,
     ) -> int:
-        est = 0
-        ct = self._chunk_tokens
-        mlp_norm = self._decoder_runner.mlp_norm_runner
-        gdn_exec = self._decoder_runner.gdn_executor
-        attn_runner = self._decoder_runner._attn_runner
-        share_o_proj = self._config.gdn_config.value_width == self._config.q_width
-
-        if mlp_norm._residual_program is None or not mlp_norm._residual_program.is_registered:
-            est += 1
-        if mlp_norm._swiglu_program is None or not mlp_norm._swiglu_program.is_registered:
-            est += 1
-        if need_prefill:
-            mp = mlp_norm._mode_programs.get(ct)
-            if mp is None or not all(
-                p.is_registered for p in (mp.rmsnorm_zc, mp.gate_up_linear, mp.down_linear)
-            ):
-                est += 3
-            gs = gdn_exec._stage_programs.get((ct, gdn_exec._core_out_dtype))
-            if gs is None or not all(p.is_registered for p in gs.all_programs()):
-                est += 7
-            if attn_runner is None:
-                est += 4 if share_o_proj else 5
-            elif not attn_runner.block.has_prefill_programs(chunk_tokens=ct, max_seq=max_seq):
-                if attn_runner.block.has_any_prefill_programs(chunk_tokens=ct):
-                    est += 2
-                else:
-                    est += 4 if share_o_proj else 5
-        if need_decode:
-            mp_d = mlp_norm._mode_programs.get(1)
-            if mp_d is None or not all(
-                p.is_registered for p in (mp_d.rmsnorm_zc, mp_d.gate_up_linear, mp_d.down_linear)
-            ):
-                est += 3
-            gs_d = gdn_exec._stage_programs.get((1, gdn_exec._core_out_dtype))
-            if gs_d is None or not all(p.is_registered for p in gs_d.all_programs()):
-                est += 7
-            if attn_runner is None:
-                est += 4 if share_o_proj else 5
-            elif not attn_runner.block.has_decode_programs(max_seq=max_seq):
-                if attn_runner.block.has_any_decode_programs():
-                    est += 2
-                else:
-                    est += 4 if share_o_proj else 5
-
-        if self._token_io._embed_program is None or not self._token_io._embed_program.is_registered:
-            est += 1
-        if self._token_io._lm_head_t1_program is None or not self._token_io._lm_head_t1_program.is_registered:
-            est += 1
-        if include_batched_lm_head and (
-            self._token_io._lm_head_batch_program is None
-            or not self._token_io._lm_head_batch_program.is_registered
-        ):
-            est += 1
-        return est
+        add_reg, _ = self._estimate_callable_delta(
+            max_seq=max_seq,
+            need_prefill=need_prefill,
+            need_decode=need_decode,
+            include_batched_lm_head=include_batched_lm_head,
+        )
+        return add_reg
 
     def _enforce_callable_budget(
         self,
@@ -1042,24 +1106,42 @@ class PyPTOQwen38Runner:
         need_decode: bool,
         include_batched_lm_head: bool = False,
     ) -> None:
-        current = self._backend_registered_callable_count()
-        needed = self._estimate_additional_callables(
+        status = self._backend.callable_resource_status()
+        active = int(status["active_registered_handles"] or 0)
+        occupied = status["worker_occupied_cids"]
+        add_reg, add_new_cids = self._estimate_callable_delta(
             max_seq=max_seq,
             need_prefill=need_prefill,
             need_decode=need_decode,
             include_batched_lm_head=include_batched_lm_head,
         )
-        if current >= MAX_REGISTERED_CALLABLE_IDS or (current + needed) >= MAX_REGISTERED_CALLABLE_IDS:
+        if active >= MAX_REGISTERED_CALLABLE_IDS or (active + add_reg) >= MAX_REGISTERED_CALLABLE_IDS:
             raise CompilationError(
-                f"Callable budget exceeded: current={current} + additional={needed} "
-                f">= MAX_REGISTERED_CALLABLE_IDS={MAX_REGISTERED_CALLABLE_IDS} (max_seq={max_seq})"
+                f"Callable budget exceeded: active_registered_handles={active} "
+                f"+ additional={add_reg} >= MAX_REGISTERED_CALLABLE_IDS="
+                f"{MAX_REGISTERED_CALLABLE_IDS} (max_seq={max_seq})"
+            )
+        if occupied is not None and (
+            occupied >= MAX_REGISTERED_CALLABLE_IDS
+            or (occupied + add_new_cids) >= MAX_REGISTERED_CALLABLE_IDS
+        ):
+            raise CompilationError(
+                f"Worker CID budget exceeded: worker_occupied_cids={occupied} "
+                f"+ additional_new_cids={add_new_cids} >= MAX_REGISTERED_CALLABLE_IDS="
+                f"{MAX_REGISTERED_CALLABLE_IDS} (max_seq={max_seq})"
             )
 
     def _assert_callable_budget_after_prepare(self) -> None:
-        cid_count = self._backend_registered_callable_count()
-        if cid_count >= MAX_REGISTERED_CALLABLE_IDS:
+        status = self._backend.callable_resource_status()
+        active = int(status["active_registered_handles"] or 0)
+        occupied = status["worker_occupied_cids"]
+        if active >= MAX_REGISTERED_CALLABLE_IDS:
             raise CompilationError(
-                f"Registered callable count {cid_count} violates MAX_REGISTERED_CALLABLE_IDS={MAX_REGISTERED_CALLABLE_IDS}"
+                f"Registered callable count {active} violates MAX_REGISTERED_CALLABLE_IDS={MAX_REGISTERED_CALLABLE_IDS}"
+            )
+        if occupied is not None and occupied >= MAX_REGISTERED_CALLABLE_IDS:
+            raise CompilationError(
+                f"Worker occupied CID count {occupied} violates MAX_REGISTERED_CALLABLE_IDS={MAX_REGISTERED_CALLABLE_IDS}"
             )
 
     def alloc_state(self, *, max_seq: int | None = None) -> HybridDeviceState:
@@ -2145,6 +2227,7 @@ class PyPTOQwen38Runner:
         }
 
         progs = self.registered_programs()
+        cid_status = self._backend.callable_resource_status()
         stats = self._backend.stats()
         total_backend_runs = self._backend.run_count - self._initial_run_count
         total_invocations = self._last_prefill_strace.invocation_count + acc.strace_total.invocation_count
@@ -2234,6 +2317,10 @@ class PyPTOQwen38Runner:
             "resident_kv_cache_bytes": kv_b,
             "shared_workspace_bytes": ws_spec_bytes,
             "registered_callable_count": len(progs),
+            "active_registered_handles": cid_status["active_registered_handles"],
+            "worker_occupied_cids": cid_status["worker_occupied_cids"],
+            "remaining_cid_headroom": cid_status["remaining_cid_headroom"],
+            "callable_resource_status": cid_status,
             "prefill_latency_ms": self._last_prefill_ms,
             "decode_latency_ms": mean_dec_ms,
             "tokens_per_sec": tokens_per_sec,

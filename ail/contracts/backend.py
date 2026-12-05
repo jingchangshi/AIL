@@ -169,6 +169,8 @@ class BackendStats(TypedDict, total=False):
     h2d_bytes: int
     d2h_bytes: int
     active_buffers: int
+    active_registered_handles: int
+    worker_occupied_cids: int | None
     poisoned: bool
     strace_active: bool
 

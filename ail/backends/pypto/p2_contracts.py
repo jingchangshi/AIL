@@ -19,7 +19,9 @@ from ail.models.qwen3_8_gdn.full_weights import compute_p2_weight_budgets
 # Note: `pypto.runtime.worker.RegistrationHandle.unregister()` does NOT free Simpler cids.
 MAX_REGISTERED_CALLABLE_IDS = 64
 TARGET_P2_CALLABLE_BUDGET = 25
+TARGET_P2_PERF_CALLABLE_BUDGET = 16
 DEFAULT_PREFILL_CHUNK_TOKENS = 128
+DEFAULT_P2_BASELINE_CHUNK_TOKENS = 64
 ASCEND950_PR_HBM_BYTES = 128 * (1024 ** 3)
 
 
@@ -120,7 +122,7 @@ def build_default_p2_callable_ledger(
     *,
     prefill_chunk_tokens: int = DEFAULT_PREFILL_CHUNK_TOKENS,
 ) -> CallableBudgetLedger:
-    """Build the frozen P2 shared-program callable ledger (`23` callables <= `25` target, << `64` cap)."""
+    """Build the P2.0 design-target callable ledger (`23` @ `T=128`, <= `25` target, << `64` cap)."""
     n_layers = cfg.num_hidden_layers
     n_gdn = cfg.num_linear_layers
     n_attn = cfg.num_full_attention_layers
@@ -305,6 +307,145 @@ def build_default_p2_callable_ledger(
             "Untied LM Head [1, 5120] @ [248320, 5120]^T (shared for Decode & Prefill last-token)",
             1,
             ("prefill_last_token", "decode"),
+        ),
+    )
+    for entry in planned:
+        ledger.register_callable(entry)
+    ledger.assert_within_budget(enforce_target=True)
+    return ledger
+
+
+def build_p2_baseline_callable_ledger(
+    cfg: Qwen38FullConfig = QWEN3_8_27B_FULL_CONFIG,
+    *,
+    prefill_chunk_tokens: int = DEFAULT_P2_BASELINE_CHUNK_TOKENS,
+) -> CallableBudgetLedger:
+    """Build the verified P2 baseline callable ledger (`31` core callables @ `chunk=64`, << `64` cap)."""
+    n_layers = cfg.num_hidden_layers
+    n_gdn = cfg.num_linear_layers
+    n_attn = cfg.num_full_attention_layers
+
+    ledger = CallableBudgetLedger(
+        prefill_chunk_tokens=prefill_chunk_tokens,
+        target_budget=31,
+        hard_cap=MAX_REGISTERED_CALLABLE_IDS,
+    )
+    planned = (
+        # Token IO (2)
+        CallableBudgetEntry("embed_tokens_lookup", "shared", "embed", "Dynamic-T BF16 embedding gather", 1, ("prefill", "decode")),
+        CallableBudgetEntry("lm_head_t1", "shared", "lm_head", "Single-row LM head [1, 5120] @ [vocab, 5120]^T", 1, ("prefill_last_token", "decode")),
+        # MLP & Norm (8)
+        CallableBudgetEntry("rmsnorm_zc_prefill", "prefill", "norm", "Chunked zero-centered RMSNorm", n_layers * 2 + 1),
+        CallableBudgetEntry("rmsnorm_zc_decode", "decode", "norm", "T=1 zero-centered RMSNorm", n_layers * 2 + 1),
+        CallableBudgetEntry("residual_add_dyn", "shared", "norm", "Dynamic-T BF16 residual add", n_layers * 2),
+        CallableBudgetEntry("ffn_gate_up_linear_prefill", "prefill", "ffn", "Chunked gate/up linear projection", n_layers, ("mlp.gate_proj", "mlp.up_proj")),
+        CallableBudgetEntry("ffn_gate_up_linear_decode", "decode", "ffn", "T=1 gate/up linear projection", n_layers, ("mlp.gate_proj", "mlp.up_proj")),
+        CallableBudgetEntry("ffn_swiglu_dyn", "shared", "ffn", "Dynamic-T SwiGLU activation", n_layers),
+        CallableBudgetEntry("ffn_down_linear_prefill", "prefill", "ffn", "Chunked down_proj linear", n_layers),
+        CallableBudgetEntry("ffn_down_linear_decode", "decode", "ffn", "T=1 down_proj linear", n_layers),
+        # GDN (13, sharing out_proj with FullAttn o_proj)
+        CallableBudgetEntry("gdn_in_proj_qkv_prefill", "prefill", "gdn", "Chunked GDN in_proj_qkv", n_gdn),
+        CallableBudgetEntry("gdn_in_proj_z_prefill", "prefill", "gdn", "Chunked GDN in_proj_z", n_gdn),
+        CallableBudgetEntry("gdn_in_proj_ab_prefill", "prefill", "gdn", "Chunked GDN shared in_proj_a/b", n_gdn, ("in_proj_a", "in_proj_b")),
+        CallableBudgetEntry("gdn_conv_norm_gate_prefill", "prefill", "gdn", "Chunked GDN conv + L2 norm + gate", n_gdn),
+        CallableBudgetEntry("gdn_delta_rule_prefill", "prefill", "gdn", "Chunked GDN WY delta_rule", n_gdn),
+        CallableBudgetEntry("gdn_gated_rmsnorm_prefill", "prefill", "gdn", "Chunked GDN gated RMSNorm", n_gdn),
+        CallableBudgetEntry("proj_6144_to_5120_prefill", "prefill", "gdn", "Chunked shared out_proj / o_proj", n_layers, ("gdn.out_proj", "self_attn.o_proj")),
+        CallableBudgetEntry("gdn_in_proj_qkv_decode", "decode", "gdn", "T=1 GDN in_proj_qkv", n_gdn),
+        CallableBudgetEntry("gdn_in_proj_z_decode", "decode", "gdn", "T=1 GDN in_proj_z", n_gdn),
+        CallableBudgetEntry("gdn_in_proj_ab_decode", "decode", "gdn", "T=1 GDN shared in_proj_a/b", n_gdn, ("in_proj_a", "in_proj_b")),
+        CallableBudgetEntry("gdn_decode_step_t1", "decode", "gdn", "T=1 GDN vector recurrence", n_gdn),
+        CallableBudgetEntry("gdn_gated_rmsnorm_decode", "decode", "gdn", "T=1 GDN gated RMSNorm", n_gdn),
+        CallableBudgetEntry("proj_6144_to_5120_decode", "decode", "gdn", "T=1 shared out_proj / o_proj", n_layers, ("gdn.out_proj", "self_attn.o_proj")),
+        # Full Attention (8, reusing proj_6144_to_5120)
+        CallableBudgetEntry("attn_q_proj_prefill", "prefill", "attn", "Chunked FullAttn Q+Gate projection", n_attn),
+        CallableBudgetEntry("attn_kv_proj_prefill", "prefill", "attn", "Chunked FullAttn shared K/V projection", n_attn, ("k_proj", "v_proj")),
+        CallableBudgetEntry("attn_qk_norm_rope_kv_prefill", "prefill", "attn", "Chunked Q/K norm + partial RoPE + KV write", n_attn),
+        CallableBudgetEntry("attn_causal_gqa_gate_prefill", "prefill", "attn", "Chunked 24:4 causal GQA + sigmoid gate", n_attn),
+        CallableBudgetEntry("attn_q_proj_decode", "decode", "attn", "T=1 FullAttn Q+Gate projection", n_attn),
+        CallableBudgetEntry("attn_kv_proj_decode", "decode", "attn", "T=1 FullAttn shared K/V projection", n_attn, ("k_proj", "v_proj")),
+        CallableBudgetEntry("attn_qk_norm_rope_kv_decode", "decode", "attn", "T=1 Q/K norm + partial RoPE + KV append", n_attn),
+        CallableBudgetEntry("attn_causal_gqa_gate_decode", "decode", "attn", "T=1 24:4 causal GQA + sigmoid gate", n_attn),
+    )
+    for entry in planned:
+        ledger.register_callable(entry)
+    ledger.assert_within_budget(enforce_target=True)
+    return ledger
+
+
+def build_p2_perf_callable_ledger(
+    cfg: Qwen38FullConfig = QWEN3_8_27B_FULL_CONFIG,
+    *,
+    prefill_chunk_tokens: int = DEFAULT_P2_BASELINE_CHUNK_TOKENS,
+) -> CallableBudgetLedger:
+    """Build the P2-PERF composite target callable ledger (`<= 16` callables, << `64` cap)."""
+    n_layers = cfg.num_hidden_layers
+    n_gdn = cfg.num_linear_layers
+    n_attn = cfg.num_full_attention_layers
+
+    ledger = CallableBudgetLedger(
+        prefill_chunk_tokens=prefill_chunk_tokens,
+        target_budget=TARGET_P2_PERF_CALLABLE_BUDGET,
+        hard_cap=MAX_REGISTERED_CALLABLE_IDS,
+    )
+    planned = (
+        CallableBudgetEntry(
+            "embed_tokens_lookup",
+            "shared",
+            "embed",
+            "Dynamic-T BF16 embedding gather supporting valid_t <= 64 and T=1",
+            1,
+            ("prefill", "decode"),
+        ),
+        CallableBudgetEntry(
+            "rmsnorm_zc_shared",
+            "shared",
+            "norm",
+            "Zero-centered RMSNorm for final_norm and standalone norm fallback",
+            n_layers * 2 + 1,
+        ),
+        CallableBudgetEntry(
+            "gdn_decoder_layer_prefill",
+            "prefill",
+            "gdn",
+            "Composite GDN decoder layer prefill (valid_t <= 64)",
+            n_gdn,
+        ),
+        CallableBudgetEntry(
+            "gdn_decoder_layer_decode",
+            "decode",
+            "gdn",
+            "Composite GDN decoder layer decode (T=1)",
+            n_gdn,
+        ),
+        CallableBudgetEntry(
+            "attn_decoder_layer_prefill",
+            "prefill",
+            "attn",
+            "Composite FullAttn decoder layer prefill (valid_t <= 64, seq_pos)",
+            n_attn,
+        ),
+        CallableBudgetEntry(
+            "attn_decoder_layer_decode",
+            "decode",
+            "attn",
+            "Composite FullAttn decoder layer decode (T=1, seq_pos)",
+            n_attn,
+        ),
+        CallableBudgetEntry(
+            "lm_head_t1",
+            "shared",
+            "lm_head",
+            "Single-row LM head (valid_t - 1 for prefill, row 0 for decode)",
+            1,
+            ("prefill_last_token", "decode"),
+        ),
+        CallableBudgetEntry(
+            "lm_head_batch",
+            "prefill",
+            "lm_head",
+            "Optional batched LM head for return_all_logits=True",
+            1,
         ),
     )
     for entry in planned:
@@ -713,6 +854,7 @@ __all__ = [
     "ASCEND950_PR_HBM_BYTES",
     "CallableBudgetEntry",
     "CallableBudgetLedger",
+    "DEFAULT_P2_BASELINE_CHUNK_TOKENS",
     "DEFAULT_PREFILL_CHUNK_TOKENS",
     "HBMResidencyBudget",
     "MAX_REGISTERED_CALLABLE_IDS",
@@ -721,6 +863,9 @@ __all__ = [
     "Qwen38DeviceStateSpec",
     "SharedActivationWorkspaceSpec",
     "TARGET_P2_CALLABLE_BUDGET",
+    "TARGET_P2_PERF_CALLABLE_BUDGET",
     "build_default_p2_callable_ledger",
+    "build_p2_baseline_callable_ledger",
+    "build_p2_perf_callable_ledger",
     "compute_hbm_residency_budget",
 ]
