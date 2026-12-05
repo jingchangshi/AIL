@@ -203,15 +203,20 @@ def _make_cpu_fake_backend(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> P
         is_conv = spec.kernel_name == "gdn_prefill_conv_norm_gate"
         is_delta = spec.kernel_name == "gdn_delta_rule_prefill"
         is_gdn_dec = spec.kernel_name == "gdn_decode_step_kernel"
+        is_gdn_comp = spec.kernel_name == "gdn_prefill_chunk_composite" or spec.kernel_name in (
+            "gdn_decode_auto_jit",
+            "gdn_decode_coarse_dag",
+            "gdn_decode_fine_manual_dag",
+        )
         tensor_indices = [
             i for i, a in enumerate(sample_args) if hasattr(a, "shape") and hasattr(a, "dtype")
         ]
         for idx, arg in enumerate(sample_args):
             if hasattr(arg, "shape") and hasattr(arg, "dtype"):
-                if is_qkn:
-                    if idx == tensor_indices[-3]:
+                if is_qkn or is_gdn_comp:
+                    if idx == tensor_indices[-1] if is_gdn_comp else idx == tensor_indices[-3]:
                         direction = "Out"
-                    elif idx in tensor_indices[-2:]:
+                    elif idx in (tensor_indices[-3:-1] if is_gdn_comp else tensor_indices[-2:]):
                         direction = "InOut"
                     else:
                         direction = "In"
@@ -584,7 +589,7 @@ def test_t5_04_callable_cap_64_enforced_across_distinct_max_seq_and_close_share(
 
     # Selective prepare(prefill=True, decode=False) + close() preserves shared o_proj registration.
     backend2 = _make_cpu_fake_backend(monkeypatch, tmp_path / "b2")
-    dr = dec_runner_cls(backend2, cfg, max_seq=160)
+    dr = dec_runner_cls(backend2, cfg, max_seq=160, use_gdn_composite=False)
     try:
         dr.prepare(prefill=True, decode=False)
         out_p = dr.gdn_executor.out_proj_program("prefill")
@@ -702,7 +707,7 @@ def test_t5_07_runner_return_all_logits_and_multiturn_prefill_cpu(
     runner = runner_cls(backend, cfg, max_seq=160)
     try:
         runner.prepare()
-        assert runner.registered_callable_count() == 32
+        assert runner.registered_callable_count() == 23
         runner.load_weights(model_w)
 
         for t in (1, 17, 64, 65):
@@ -710,7 +715,7 @@ def test_t5_07_runner_return_all_logits_and_multiturn_prefill_cpu(
             logits = runner.prefill([i % cfg.vocab_size for i in range(t)], return_all_logits=True)
             assert isinstance(logits, torch.Tensor)
             assert tuple(logits.shape) == (t, cfg.vocab_size)
-            expected_cids = 32 if t < 16 else 33
+            expected_cids = 23 if t < 16 else 24
             assert runner.registered_callable_count() == expected_cids
             assert runner.registered_callable_count() < MAX_REGISTERED_CALLABLE_IDS
 

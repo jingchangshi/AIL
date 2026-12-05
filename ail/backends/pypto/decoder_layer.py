@@ -29,6 +29,10 @@ from ail.backends.pypto.gdn_block import (
     make_bf16_linear_kernel,
     make_gated_rmsnorm_kernel,
 )
+from ail.backends.pypto.gdn_composite import (
+    GDN_DECODE_VARIANT_NAMES,
+    PyPTOGdnCompositeExecutor,
+)
 from ail.backends.pypto.gdn_decode import PyPTOGdnDecode
 from ail.backends.pypto.gdn_prefill import PyPTOGdnPrefill
 from ail.backends.pypto.gdn_runner import ResidentGdnWeights
@@ -1238,6 +1242,8 @@ class PyPTODecoderLayerRunner:
         max_seq: int = DEFAULT_P2_MAX_SEQ,
         runtime: str = "tensormap_and_ringbuffer",
         gdn_core_out_dtype: str = "bf16",
+        use_gdn_composite: bool = True,
+        gdn_decode_variant: str = "auto_jit",
         owns_backend: bool = False,
     ) -> None:
         if not isinstance(backend, PyPTOBackend):
@@ -1257,12 +1263,18 @@ class PyPTODecoderLayerRunner:
             )
         if bool(backend.stats().get("poisoned", False)):
             raise DevicePoisonedError("Cannot initialize PyPTODecoderLayerRunner on poisoned backend")
+        if bool(use_gdn_composite) and gdn_decode_variant not in GDN_DECODE_VARIANT_NAMES:
+            raise UnsupportedShapeError(
+                f"gdn_decode_variant must be in {GDN_DECODE_VARIANT_NAMES}, got {gdn_decode_variant!r}"
+            )
 
         self._backend = backend
         self._config = config
         self._chunk_tokens = prefill_chunk_tokens
         self._max_seq = max_seq
         self._runtime = req_rt
+        self._use_gdn_composite = bool(use_gdn_composite)
+        self._gdn_decode_variant = gdn_decode_variant
         self._owns_backend = bool(owns_backend)
         self._closed = False
 
@@ -1273,14 +1285,26 @@ class PyPTODecoderLayerRunner:
             runtime=req_rt,
             owns_backend=False,
         )
-        self._gdn_executor = PyPTOGdnSharedExecutor(
-            backend,
-            config,
-            prefill_chunk_tokens=prefill_chunk_tokens,
-            runtime=req_rt,
-            core_out_dtype=gdn_core_out_dtype,
-            owns_backend=False,
-        )
+        self._gdn_executor: PyPTOGdnSharedExecutor | PyPTOGdnCompositeExecutor
+        if self._use_gdn_composite:
+            self._gdn_executor = PyPTOGdnCompositeExecutor(
+                backend,
+                config,
+                prefill_chunk_tokens=prefill_chunk_tokens,
+                runtime=req_rt,
+                core_out_dtype=gdn_core_out_dtype,
+                decode_variant=gdn_decode_variant,
+                owns_backend=False,
+            )
+        else:
+            self._gdn_executor = PyPTOGdnSharedExecutor(
+                backend,
+                config,
+                prefill_chunk_tokens=prefill_chunk_tokens,
+                runtime=req_rt,
+                core_out_dtype=gdn_core_out_dtype,
+                owns_backend=False,
+            )
         self._attn_runner: PyPTOAttnRunner | None = None
         self._activation_buffers: dict[int, _DecoderActivationBuffers] = {}
 
@@ -1305,7 +1329,15 @@ class PyPTODecoderLayerRunner:
         return self._mlp_norm
 
     @property
-    def gdn_executor(self) -> PyPTOGdnSharedExecutor:
+    def use_gdn_composite(self) -> bool:
+        return self._use_gdn_composite
+
+    @property
+    def gdn_decode_variant(self) -> str:
+        return self._gdn_decode_variant
+
+    @property
+    def gdn_executor(self) -> PyPTOGdnSharedExecutor | PyPTOGdnCompositeExecutor:
         return self._gdn_executor
 
     def _ensure_attn_runner(
@@ -1314,7 +1346,15 @@ class PyPTODecoderLayerRunner:
         need_prefill: bool = True,
         need_decode: bool = True,
     ) -> PyPTOAttnRunner:
-        share_o_proj = self._config.gdn_config.value_width == self._config.q_width
+        gdn_shared = (
+            self._gdn_executor
+            if isinstance(self._gdn_executor, PyPTOGdnSharedExecutor)
+            else None
+        )
+        share_o_proj = (
+            gdn_shared is not None
+            and self._config.gdn_config.value_width == self._config.q_width
+        )
         if self._attn_runner is None:
             self._attn_runner = PyPTOAttnRunner(
                 self._backend,
@@ -1323,27 +1363,27 @@ class PyPTODecoderLayerRunner:
                 chunk_tokens=self._chunk_tokens,
                 runtime=self._runtime,
                 o_proj_prefill_program=(
-                    self._gdn_executor.out_proj_program("prefill")
-                    if (share_o_proj and need_prefill)
+                    gdn_shared.out_proj_program("prefill")
+                    if (gdn_shared is not None and share_o_proj and need_prefill)
                     else None
                 ),
                 o_proj_decode_program=(
-                    self._gdn_executor.out_proj_program("decode")
-                    if (share_o_proj and need_decode)
+                    gdn_shared.out_proj_program("decode")
+                    if (gdn_shared is not None and share_o_proj and need_decode)
                     else None
                 ),
                 owns_backend=False,
             )
             return self._attn_runner
-        if share_o_proj:
+        if gdn_shared is not None and share_o_proj:
             blk = self._attn_runner.block
             if need_prefill and blk._external_o_proj_prefill is None:
                 blk.set_external_o_proj(
-                    prefill=self._gdn_executor.out_proj_program("prefill")
+                    prefill=gdn_shared.out_proj_program("prefill")
                 )
             if need_decode and blk._external_o_proj_decode is None:
                 blk.set_external_o_proj(
-                    decode=self._gdn_executor.out_proj_program("decode")
+                    decode=gdn_shared.out_proj_program("decode")
                 )
         return self._attn_runner
 
@@ -1382,7 +1422,10 @@ class PyPTODecoderLayerRunner:
         self._require_open()
         ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
         self._mlp_norm.prepare_prefill(self._chunk_tokens)
-        self._gdn_executor.prepare_prefill()
+        if isinstance(self._gdn_executor, PyPTOGdnCompositeExecutor):
+            self._gdn_executor.prepare_prefill()
+        else:
+            self._gdn_executor.prepare_prefill(dynamic_valid_t=True)
         self._ensure_attn_runner(need_prefill=True, need_decode=False).prepare_prefill(
             chunk_tokens=self._chunk_tokens, max_seq=ms
         )
@@ -2875,6 +2918,7 @@ __all__ = [
     "HybridDeviceState",
     "LayerExecutionEvent",
     "PyPTODecoderLayerRunner",
+    "PyPTOGdnCompositeExecutor",
     "PyPTOGdnSharedExecutor",
     "ResidentAttnLayerWeights",
     "ResidentDecoderNormWeights",

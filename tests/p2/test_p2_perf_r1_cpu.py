@@ -13,6 +13,8 @@ from ail.backends.pypto.backend import PyPTOBackend
 from ail.backends.pypto.decoder_layer import (
     LayerExecutionEvent,
     PyPTODecoderLayerRunner,
+    PyPTOGdnCompositeExecutor,
+    PyPTOGdnSharedExecutor,
     alloc_decoder_layer_weights,
 )
 from ail.backends.pypto.p2_contracts import (
@@ -137,8 +139,8 @@ def test_r1_forward_layers_resident_contract_observer_and_guards(
             assert dec_res.metadata["inter_layer_h2d_bytes"] == 0
             assert dec_res.metadata["inter_layer_d2h_bytes"] == 0
             assert int(backend.stats()["d2h_bytes"]) == pre_d2h_dec
-            # 3 GDN * 15 launches + 1 Attn * 14 launches = 59 launches
-            assert dec_res.metadata["host_launch_count"] == 3 * 15 + 14
+            # 3 GDN * 9 launches + 1 Attn * 14 launches = 41 launches (composite GDN 1-launch)
+            assert dec_res.metadata["host_launch_count"] == 3 * 9 + 14
 
             # 3. PERF-R3 integrated: valid_tokens < physical_capacity succeeds on capacity=64,
             # while valid_tokens > physical_capacity is rejected cleanly without poisoning state.
@@ -246,29 +248,29 @@ def test_r1_qwen38_64l_decode_step_executes_exact_947_launches_via_unified_path(
 
         assert isinstance(logits, torch.Tensor)
         assert tuple(logits.shape) == (1, cfg64.vocab_size)
-        assert runs_after - runs_before == 947
+        assert runs_after - runs_before == 659
         assert runner.last_execution_result is not None
-        assert runner.last_execution_result.metadata["host_launch_count"] == 947
+        assert runner.last_execution_result.metadata["host_launch_count"] == 659
         assert runner.last_execution_result.metadata["inter_layer_h2d_bytes"] == 0
         assert runner.last_execution_result.metadata["inter_layer_d2h_bytes"] == 0
 
         summary = runner.profile_summary()
-        assert summary["last_decode_host_launches"] == 947
+        assert summary["last_decode_host_launches"] == 659
         assert summary["component_launch_counts"] == {
-            "gdn_48_layers": 336,
+            "gdn_48_layers": 48,
             "full_attention_16_layers": 96,
             "ffn_64_layers": 256,
             "norm_residual_129n_128r": 257,
             "lm_head_embed": 2,
         }
-        assert summary["active_registered_handles"] == 32
-        assert summary["worker_occupied_cids"] == len(cid_cache) == 32
-        assert summary["remaining_cid_headroom"] == MAX_REGISTERED_CALLABLE_IDS - 32
+        assert summary["active_registered_handles"] == 23
+        assert summary["worker_occupied_cids"] == len(cid_cache) == 23
+        assert summary["remaining_cid_headroom"] == MAX_REGISTERED_CALLABLE_IDS - 23
         assert summary["callable_resource_status"] == {
-            "active_registered_handles": 32,
-            "worker_occupied_cids": 32,
+            "active_registered_handles": 23,
+            "worker_occupied_cids": 23,
             "max_registered_callable_ids": 64,
-            "remaining_cid_headroom": 32,
+            "remaining_cid_headroom": 41,
         }
     finally:
         runner.close()
@@ -315,22 +317,22 @@ def test_r1_backend_cid_observability_and_close_prepare_zero_extra_cids(
         runner1.prepare()
         cids_initial = len(cid_cache)
         compile_initial = compile_calls
-        assert cids_initial == 32
+        assert cids_initial == 23
         assert backend.callable_resource_status() == {
-            "active_registered_handles": 32,
-            "worker_occupied_cids": 32,
+            "active_registered_handles": 23,
+            "worker_occupied_cids": 23,
             "max_registered_callable_ids": 64,
-            "remaining_cid_headroom": 32,
+            "remaining_cid_headroom": 41,
         }
         assert backend.get_registered_handle(
             f"p2_embed_tokens_v{cfg.vocab_size}_h{cfg.hidden_size}"
         ) is not None
 
         runner1.close()
-        # Attention runner close unregisters its 8 non-external handles, while worker CIDs remain 32.
+        # Attention runner close unregisters its 10 non-external handles, while worker CIDs remain 23.
         st_after_close = backend.callable_resource_status()
-        assert st_after_close["active_registered_handles"] == 24
-        assert st_after_close["worker_occupied_cids"] == 32
+        assert st_after_close["active_registered_handles"] == 13
+        assert st_after_close["worker_occupied_cids"] == 23
 
         # Repeated close/prepare cycles with owns_backend=False consume 0 extra CIDs and 0 recompiles!
         for _ in range(3):
@@ -338,7 +340,7 @@ def test_r1_backend_cid_observability_and_close_prepare_zero_extra_cids(
             r_next.prepare()
             assert len(cid_cache) == cids_initial
             assert compile_calls == compile_initial
-            assert backend.callable_resource_status()["active_registered_handles"] == 32
+            assert backend.callable_resource_status()["active_registered_handles"] == 23
             r_next.load_weights(model_w)
             out = r_next.prefill([1, 2, 3])
             assert tuple(out.shape) == (1, cfg.vocab_size)
@@ -402,3 +404,87 @@ def test_r1_p2_contracts_ledgers_and_code_hygiene() -> None:
                     assert "cast" not in imported, f"Found typing.cast in {rel}"
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 assert node.func.id != "cast", f"Found cast() call in {rel}"
+
+
+@pytest.mark.cpu
+def test_r4_step3_decoder_layer_composite_gdn_default_and_1launch_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg4 = _make_a5_test_cfg(layers=4)
+    model4 = make_synthetic_model_weights(cfg4, seed=20261240)
+    bk_comp = _make_cpu_full_contract_backend(monkeypatch, tmp_path / "bk_comp")
+    dr_comp = PyPTODecoderLayerRunner(bk_comp, cfg4, prefill_chunk_tokens=64, max_seq=160)
+    try:
+        assert dr_comp.use_gdn_composite is True
+        assert dr_comp.gdn_decode_variant == "auto_jit"
+        assert isinstance(dr_comp.gdn_executor, PyPTOGdnCompositeExecutor)
+        dr_comp.prepare(prefill=True, decode=True, max_seq=160)
+        assert dr_comp.registered_program_count() == 20
+        assert dr_comp.registered_program_count() < MAX_REGISTERED_CALLABLE_IDS
+
+        layers4 = tuple(alloc_decoder_layer_weights(bk_comp, lw, cfg4) for lw in model4.layers)
+        st = dr_comp.alloc_model_state(cfg4.layer_types, max_seq=160)
+        x64 = bk_comp.alloc_buffer(BufferSpec((64, cfg4.hidden_size), "bf16", "io", zero_init=True))
+        x1 = bk_comp.alloc_buffer(BufferSpec((1, cfg4.hidden_size), "bf16", "io", zero_init=True))
+        try:
+            obs_pre = _RecordingObserver()
+            dr_comp.forward_layers_resident(
+                x64,
+                layers4,
+                st,
+                valid_tokens=17,
+                physical_capacity=64,
+                observer=obs_pre,
+                fuse_mlp_residual=False,
+            )
+            gdn_pre_mixers = [
+                e for e in obs_pre.events if e.layer_type == "linear_attention" and e.stage == "mixer"
+            ]
+            assert len(gdn_pre_mixers) == 3
+            assert all(e.launch_count == 1 for e in gdn_pre_mixers)
+
+            obs_dec = _RecordingObserver()
+            dr_comp.forward_layers_resident(
+                x1,
+                layers4,
+                st,
+                valid_tokens=1,
+                physical_capacity=1,
+                observer=obs_dec,
+                fuse_mlp_residual=False,
+            )
+            gdn_dec_mixers = [
+                e for e in obs_dec.events if e.layer_type == "linear_attention" and e.stage == "mixer"
+            ]
+            assert len(gdn_dec_mixers) == 3
+            assert all(e.launch_count == 1 for e in gdn_dec_mixers)
+        finally:
+            dr_comp.free_model_state(st)
+            for b in (x64, x1):
+                if b.is_valid:
+                    bk_comp.free_buffer(b)
+            for lw in layers4:
+                for h in lw.all_handles():
+                    if h.is_valid:
+                        bk_comp.free_buffer(h)
+    finally:
+        dr_comp.close()
+        bk_comp.close()
+
+    # Legacy opt-out flag preserves PyPTOGdnSharedExecutor & 947-launch 64L behavior.
+    cfg64 = _make_a5_test_cfg(layers=64)
+    model64 = make_synthetic_model_weights(cfg64, seed=20261241)
+    bk_leg = _make_cpu_full_contract_backend(monkeypatch, tmp_path / "bk_leg")
+    q_leg = PyPTOQwen38Runner(bk_leg, cfg64, max_seq=160, use_gdn_composite=False)
+    try:
+        assert isinstance(q_leg._decoder_runner.gdn_executor, PyPTOGdnSharedExecutor)
+        q_leg.prepare()
+        assert q_leg.registered_callable_count() == 32
+        q_leg.load_weights(model64)
+        q_leg.prefill([1, 2, 3, 4])
+        r0 = bk_leg.run_count
+        q_leg.decode_step(5)
+        assert bk_leg.run_count - r0 == 947
+    finally:
+        q_leg.close()
+        bk_leg.close()

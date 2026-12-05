@@ -27,6 +27,7 @@ from ail.backends.pypto.decoder_layer import (
     HybridDeviceState,
     LayerExecutionEvent,
     PyPTODecoderLayerRunner,
+    PyPTOGdnCompositeExecutor,
     PyPTOGdnSharedExecutor,
     _validate_handle,
     _validate_resident_gdn_weights,
@@ -115,13 +116,16 @@ def prepare_tail_prefill_runner(
     runner.mlp_norm_runner.prepare_prefill(ct)
     gdn = runner.gdn_executor
     gdn._require_open()
-    gdn._ensure_stage_programs(ct)
-    gdn._ensure_workspace(ct)
-    gdn._prefill_core.prepare(ct, out_dtype=gdn.core_out_dtype, dynamic_valid_t=True)
-    for prog in gdn._prefill_core._conv_dyn_programs.values():
-        gdn._registered_handles[prog.program_id] = prog
-    for prog in gdn._prefill_core._delta_programs.values():
-        gdn._registered_handles[prog.program_id] = prog
+    if isinstance(gdn, PyPTOGdnCompositeExecutor):
+        gdn.prepare_prefill()
+    else:
+        gdn._ensure_stage_programs(ct)
+        gdn._ensure_workspace(ct)
+        gdn._prefill_core.prepare(ct, out_dtype=gdn.core_out_dtype, dynamic_valid_t=True)
+        for prog in gdn._prefill_core._conv_dyn_programs.values():
+            gdn._registered_handles[prog.program_id] = prog
+        for prog in gdn._prefill_core._delta_programs.values():
+            gdn._registered_handles[prog.program_id] = prog
 
     attn_runner = runner._ensure_attn_runner(need_prefill=True, need_decode=False)
     attn_runner.prepare_prefill(chunk_tokens=ct, max_seq=max_seq)
@@ -135,7 +139,7 @@ def prepare_tail_prefill_runner(
 
 
 def run_gdn_mixer_tail_chunk(
-    gdn_executor: PyPTOGdnSharedExecutor,
+    gdn_executor: PyPTOGdnSharedExecutor | PyPTOGdnCompositeExecutor,
     x_buf: BufferHandle,
     weights: ResidentGdnWeights,
     *,
@@ -164,6 +168,25 @@ def run_gdn_mixer_tail_chunk(
     _validate_handle(
         recurrent_state, "recurrent_state", gdn_executor._state_spec.recurrent_shape, "fp32"
     )
+
+    if isinstance(gdn_executor, PyPTOGdnCompositeExecutor):
+        ws = gdn_executor._ensure_prefill_workspace()
+        target_out = (
+            ws.out
+            if out_buf is None
+            else _validate_handle(out_buf, "out_buf", (physical_capacity, cfg.hidden_size), "bf16")
+        )
+        out_handle, res = gdn_executor.forward_prefill_chunk(
+            x_buf,
+            weights,
+            conv_state=conv_state,
+            recurrent_state=recurrent_state,
+            valid_t=valid_t,
+            out_buf=target_out,
+            return_device_buffer=True,
+        )
+        assert isinstance(out_handle, BufferHandle)
+        return out_handle, res
 
     gdn_executor._ensure_stage_programs(physical_capacity)
     gdn_executor._prefill_core.prepare(

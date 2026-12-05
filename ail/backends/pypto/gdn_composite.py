@@ -2769,8 +2769,9 @@ class PyPTOGdnCompositeExecutor:
         self._decode_program = handle
         return handle
 
-    def prepare_prefill(self) -> None:
+    def prepare_prefill(self, *, dynamic_valid_t: bool = True) -> None:
         """Compile and register composite 64-token GDN prefill program, constants & workspace."""
+        del dynamic_valid_t
         self._require_open()
         self._ensure_prefill_constants()
         self._ensure_prefill_workspace()

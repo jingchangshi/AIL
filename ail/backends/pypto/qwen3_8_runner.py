@@ -28,6 +28,8 @@ from ail.backends.pypto.decoder_layer import (
     HybridDeviceState,
     LayerExecutionEvent,
     PyPTODecoderLayerRunner,
+    PyPTOGdnCompositeExecutor,
+    PyPTOGdnSharedExecutor,
     _validate_resident_gdn_weights,
     alloc_decoder_layer_weights,
 )
@@ -734,6 +736,8 @@ class PyPTOQwen38Runner:
         prefill_chunk_tokens: int = DEFAULT_DECODER_CHUNK_TOKENS,
         runtime: str = "tensormap_and_ringbuffer",
         gdn_core_out_dtype: str = "bf16",
+        use_gdn_composite: bool = True,
+        gdn_decode_variant: str = "auto_jit",
         lm_head_out_dtype: str = "bf16",
         hbm_safety_margin_bytes: int | None = None,
         verify_live_hbm: bool | None = None,
@@ -788,6 +792,8 @@ class PyPTOQwen38Runner:
             max_seq=max_seq,
             runtime=req_rt,
             gdn_core_out_dtype=gdn_core_out_dtype,
+            use_gdn_composite=use_gdn_composite,
+            gdn_decode_variant=gdn_decode_variant,
             owns_backend=False,
         )
         self._token_io = PyPTOTokenIO(
@@ -1023,7 +1029,11 @@ class PyPTOQwen38Runner:
         gdn_cfg = cfg.gdn_config
         mlp_norm = self._decoder_runner.mlp_norm_runner
         gdn_exec = self._decoder_runner.gdn_executor
-        share_o_proj = gdn_cfg.value_width == cfg.q_width
+        is_gdn_composite = isinstance(gdn_exec, PyPTOGdnCompositeExecutor)
+        share_o_proj = (
+            isinstance(gdn_exec, PyPTOGdnSharedExecutor)
+            and gdn_cfg.value_width == cfg.q_width
+        )
 
         tag = mlp_norm._cfg_tag()
         eps_id = f"{float(gdn_cfg.rms_norm_eps):.17g}".replace("-", "m").replace("+", "p").replace(".", "d")
@@ -1061,11 +1071,6 @@ class PyPTOQwen38Runner:
                     f"p2_rmsnorm_zc_{tag}_t{tok}",
                     f"p2_ffn_gate_up_linear_{tag}_t{tok}",
                     f"p2_ffn_down_linear_{tag}_t{tok}",
-                    f"p2_linear_t{tok}_k{hidden}_n{qkv_w}_{rt}",
-                    f"p2_linear_t{tok}_k{hidden}_n{val_w}_{rt}",
-                    f"p2_linear_t{tok}_k{hidden}_n{h_gdn}_{rt}",
-                    f"p2_gdn_gated_rmsnorm_t{tok}_h{h_gdn}_d{dv}_eps{eps_id}_{o_dt}_{rt}",
-                    f"p2_linear_t{tok}_k{val_w}_n{hidden}_{rt}",
                     f"p2_linear_t{tok}_k{hidden}_n{cfg.q_gate_width}_{rt}",
                     f"p2_linear_t{tok}_k{hidden}_n{cfg.kv_width}_{rt}",
                 ]
@@ -1073,10 +1078,53 @@ class PyPTOQwen38Runner:
             if not share_o_proj:
                 required_pids.append(f"p2_linear_t{tok}_k{cfg.q_width}_n{hidden}_{rt}")
 
+            if is_gdn_composite:
+                assert isinstance(gdn_exec, PyPTOGdnCompositeExecutor)
+                gdn_tag = gdn_exec._cfg_tag()
+                if mode_name == "prefill":
+                    required_pids.append(f"p2_perf_gdn_prefill_comp_t{ct}_{gdn_tag}_{rt}")
+                elif gdn_exec.decode_variant == "baseline_7launch":
+                    required_pids.extend(
+                        [
+                            f"p2_linear_t1_k{hidden}_n{qkv_w}_{rt}",
+                            f"p2_linear_t1_k{hidden}_n{val_w}_{rt}",
+                            f"p2_linear_t1_k{hidden}_n{h_gdn}_{rt}",
+                            f"p2_gdn_gated_rmsnorm_{gdn_tag}_t1_{o_dt}_{rt}",
+                            f"p2_linear_t1_k{val_w}_n{hidden}_{rt}",
+                        ]
+                    )
+                    dr, dc = _check_spec("gdn_decode_step_kernel", (1,))
+                    add_reg += dr
+                    add_cids += dc
+                else:
+                    required_pids.append(
+                        f"p2_perf_gdn_dec_{gdn_exec.decode_variant}_{gdn_tag}_{rt}"
+                    )
+            else:
+                required_pids.extend(
+                    [
+                        f"p2_linear_t{tok}_k{hidden}_n{qkv_w}_{rt}",
+                        f"p2_linear_t{tok}_k{hidden}_n{val_w}_{rt}",
+                        f"p2_linear_t{tok}_k{hidden}_n{h_gdn}_{rt}",
+                        f"p2_gdn_gated_rmsnorm_t{tok}_h{h_gdn}_d{dv}_eps{eps_id}_{o_dt}_{rt}",
+                        f"p2_linear_t{tok}_k{val_w}_n{hidden}_{rt}",
+                    ]
+                )
+                if mode_name == "prefill":
+                    for kname, prefix, extra in (
+                        ("gdn_prefill_conv_norm_gate", (ct,), "dynamic_valid_t=1"),
+                        ("gdn_delta_rule_prefill", (ct,), None),
+                    ):
+                        dr, dc = _check_spec(kname, prefix, extra_contains=extra)
+                        add_reg += dr
+                        add_cids += dc
+                else:
+                    dr, dc = _check_spec("gdn_decode_step_kernel", (1,))
+                    add_reg += dr
+                    add_cids += dc
+
             if mode_name == "prefill":
                 for kname, prefix, extra in (
-                    ("gdn_prefill_conv_norm_gate", (ct,), "dynamic_valid_t=1"),
-                    ("gdn_delta_rule_prefill", (ct,), None),
                     ("attn_qk_norm_rope_kv_prefill", (ct, max_seq), None),
                     ("attn_causal_gqa_gate_prefill", (ct, max_seq), None),
                 ):
@@ -1085,7 +1133,6 @@ class PyPTOQwen38Runner:
                     add_cids += dc
             else:
                 for kname, prefix in (
-                    ("gdn_decode_step_kernel", (1,)),
                     ("attn_qk_norm_rope_kv_decode", (1, max_seq)),
                     ("attn_causal_gqa_gate_decode", (1, max_seq)),
                 ):

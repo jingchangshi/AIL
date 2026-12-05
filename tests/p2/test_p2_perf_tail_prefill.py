@@ -353,8 +353,8 @@ def test_r3_valid_t_guards_and_zero_cid_growth_cpu(
         assert cids_after_prepare < MAX_REGISTERED_CALLABLE_IDS
         assert active_after_prepare == cids_after_prepare
 
-        # Validate guards on GdnPrefill & TokenIO
-        gdn_core = dec_runner.gdn_executor._prefill_core
+        # Validate guards on GdnPrefill, PyPTOGdnCompositeExecutor & TokenIO
+        gdn_core = PyPTOGdnPrefill(backend, cfg.gdn_config)
         gdn_w = res_weights.layers[0].linear_attn
         assert isinstance(res_weights.layers[0].linear_attn, type(gdn_w))
         g_cfg = cfg.gdn_config
@@ -507,9 +507,9 @@ def test_r4_qwen38_runner_and_decoder_layers_tail_prefill_cpu(
         runner.prepare()
         cids_prepare = len(cid_cache)
         dlopen_prepare = int(backend.stats()["aicpu_dlopen_count"])
-        assert cids_prepare == 32
+        assert cids_prepare == 23
         assert cids_prepare < MAX_REGISTERED_CALLABLE_IDS
-        assert runner.registered_callable_count() == 32
+        assert runner.registered_callable_count() == 23
         runner.load_weights(model_w)
 
         # Verify PyPTOQwen38Runner.prefill() across all 14 mandatory lengths with tail_decode_steps == 0
@@ -545,7 +545,7 @@ def test_r4_qwen38_runner_and_decoder_layers_tail_prefill_cpu(
             assert all(tuple(t.shape) == (seq_len, cfg.hidden_size) for t in captured.values())
             assert runner.last_execution_result is not None
             assert runner.last_execution_result.metadata["tail_decode_steps"] == 0
-            assert len(cid_cache) == 33  # +1 for lm_head_batch
+            assert len(cid_cache) == 24  # +1 for lm_head_batch
             assert int(backend.stats()["aicpu_dlopen_count"]) == dlopen_prepare + 1
 
         # Verify PyPTODecoderLayerRunner.prefill_layers() directly uses tail prefill (tail_decode_steps == 0)
