@@ -34,6 +34,7 @@ from ail.backends.pypto.decoder_layer import (
     alloc_decoder_layer_weights,
 )
 from ail.backends.pypto.dtypes import normalize_dtype_name
+from ail.backends.pypto.layer_composite import _config_tag as _layer_config_tag
 from ail.backends.pypto.mlp_norm import _validate_resident_mlp_weights
 from ail.backends.pypto.p2_contracts import (
     MAX_REGISTERED_CALLABLE_IDS,
@@ -738,6 +739,9 @@ class PyPTOQwen38Runner:
         gdn_core_out_dtype: str = "bf16",
         use_gdn_composite: bool = True,
         gdn_decode_variant: str = "auto_jit",
+        use_layer_composite: bool = True,
+        use_attn_composite: bool = True,
+        use_mlp_composite: bool = True,
         lm_head_out_dtype: str = "bf16",
         hbm_safety_margin_bytes: int | None = None,
         verify_live_hbm: bool | None = None,
@@ -757,9 +761,10 @@ class PyPTOQwen38Runner:
                 f"max_seq ({max_seq}) exceeds max_position_embeddings ({config.max_position_embeddings})"
             )
         req_rt = _resolve_runtime_name(runtime)
-        if req_rt != "tensormap_and_ringbuffer":
+        supported_rts = ("tensormap_and_ringbuffer", "percounter", "host_build_graph")
+        if req_rt not in supported_rts:
             raise CompilationError(
-                f"PyPTOQwen38Runner requires runtime='tensormap_and_ringbuffer', got {runtime!r}"
+                f"PyPTOQwen38Runner requires runtime in {supported_rts!r}, got {runtime!r}"
             )
         if bool(backend.stats().get("poisoned", False)):
             raise DevicePoisonedError("Cannot initialize PyPTOQwen38Runner on poisoned backend")
@@ -794,6 +799,9 @@ class PyPTOQwen38Runner:
             gdn_core_out_dtype=gdn_core_out_dtype,
             use_gdn_composite=use_gdn_composite,
             gdn_decode_variant=gdn_decode_variant,
+            use_layer_composite=use_layer_composite,
+            use_attn_composite=use_attn_composite,
+            use_mlp_composite=use_mlp_composite,
             owns_backend=False,
         )
         self._token_io = PyPTOTokenIO(
@@ -1029,9 +1037,13 @@ class PyPTOQwen38Runner:
         gdn_cfg = cfg.gdn_config
         mlp_norm = self._decoder_runner.mlp_norm_runner
         gdn_exec = self._decoder_runner.gdn_executor
+        is_layer_composite = self._decoder_runner.use_layer_composite
         is_gdn_composite = isinstance(gdn_exec, PyPTOGdnCompositeExecutor)
+        is_attn_composite = self._decoder_runner.use_attn_composite
+        is_mlp_composite = self._decoder_runner.use_mlp_composite
         share_o_proj = (
-            isinstance(gdn_exec, PyPTOGdnSharedExecutor)
+            (not is_attn_composite)
+            and isinstance(gdn_exec, PyPTOGdnSharedExecutor)
             and gdn_cfg.value_width == cfg.q_width
         )
 
@@ -1046,11 +1058,16 @@ class PyPTOQwen38Runner:
         val_w = gdn_cfg.value_width
 
         required_pids: list[str] = [
-            f"p2_residual_add_{tag}",
-            f"p2_ffn_swiglu_{tag}",
             f"p2_embed_tokens_v{cfg.vocab_size}_h{hidden}",
             f"p2_lm_head_t1_v{cfg.vocab_size}_h{hidden}_{self._token_io.out_dtype}",
         ]
+        if not is_layer_composite and not is_mlp_composite:
+            required_pids.extend(
+                [
+                    f"p2_residual_add_{tag}",
+                    f"p2_ffn_swiglu_{tag}",
+                ]
+            )
         if include_embed_valid_t or need_prefill:
             required_pids.append(f"p2_vt_embed_tokens_v{cfg.vocab_size}_h{hidden}")
         if include_batched_lm_head:
@@ -1065,18 +1082,51 @@ class PyPTOQwen38Runner:
         if need_decode:
             modes.append(("decode", 1))
 
+        if is_layer_composite:
+            ltag = _layer_config_tag(cfg)
+            for mode_name, tok in modes:
+                required_pids.append(f"p2_rmsnorm_zc_{tag}_t{tok}")
+                if mode_name == "prefill":
+                    required_pids.append(f"comp_attn_layer_prefill_{ltag}_ct{ct}_ms{max_seq}_rt_{rt}")
+                    if rt == "tensormap_and_ringbuffer":
+                        required_pids.append(f"comp_gdn_layer_prefill_cng_{ltag}_ct{ct}_rt_{rt}")
+                        required_pids.append(f"comp_gdn_layer_prefill_df_{ltag}_ct{ct}_rt_{rt}")
+                    else:
+                        required_pids.append(f"comp_gdn_layer_prefill_{ltag}_ct{ct}_rt_{rt}")
+                else:
+                    required_pids.append(f"comp_gdn_layer_dec_{ltag}_rt_{rt}")
+                    required_pids.append(f"comp_attn_layer_dec_{ltag}_ms{max_seq}_rt_{rt}")
+            for pid in dict.fromkeys(required_pids):
+                dr, dc = _check_pid(pid)
+                add_reg += dr
+                add_cids += dc
+            return add_reg, add_cids
+
         for mode_name, tok in modes:
-            required_pids.extend(
-                [
-                    f"p2_rmsnorm_zc_{tag}_t{tok}",
-                    f"p2_ffn_gate_up_linear_{tag}_t{tok}",
-                    f"p2_ffn_down_linear_{tag}_t{tok}",
-                    f"p2_linear_t{tok}_k{hidden}_n{cfg.q_gate_width}_{rt}",
-                    f"p2_linear_t{tok}_k{hidden}_n{cfg.kv_width}_{rt}",
-                ]
-            )
-            if not share_o_proj:
-                required_pids.append(f"p2_linear_t{tok}_k{cfg.q_width}_n{hidden}_{rt}")
+            required_pids.append(f"p2_rmsnorm_zc_{tag}_t{tok}")
+            if is_mlp_composite:
+                required_pids.extend(
+                    [
+                        f"p2_ffn_shared_res_{tag}_t{tok}",
+                        f"p2_ffn_shared_nores_{tag}_t{tok}",
+                    ]
+                )
+            else:
+                required_pids.extend(
+                    [
+                        f"p2_ffn_gate_up_linear_{tag}_t{tok}",
+                        f"p2_ffn_down_linear_{tag}_t{tok}",
+                    ]
+                )
+            if not is_attn_composite:
+                required_pids.extend(
+                    [
+                        f"p2_linear_t{tok}_k{hidden}_n{cfg.q_gate_width}_{rt}",
+                        f"p2_linear_t{tok}_k{hidden}_n{cfg.kv_width}_{rt}",
+                    ]
+                )
+                if not share_o_proj:
+                    required_pids.append(f"p2_linear_t{tok}_k{cfg.q_width}_n{hidden}_{rt}")
 
             if is_gdn_composite:
                 assert isinstance(gdn_exec, PyPTOGdnCompositeExecutor)
@@ -1123,7 +1173,14 @@ class PyPTOQwen38Runner:
                     add_reg += dr
                     add_cids += dc
 
-            if mode_name == "prefill":
+            if is_attn_composite:
+                dr, dc = _check_spec(
+                    f"attn_composite_{mode_name}",
+                    (tok, max_seq),
+                )
+                add_reg += dr
+                add_cids += dc
+            elif mode_name == "prefill":
                 for kname, prefix, extra in (
                     ("attn_qk_norm_rope_kv_prefill", (ct, max_seq), None),
                     ("attn_causal_gqa_gate_prefill", (ct, max_seq), None),
@@ -1222,11 +1279,19 @@ class PyPTOQwen38Runner:
             raise ValueError(
                 f"max_seq ({ms}) exceeds max_position_embeddings ({self._config.max_position_embeddings})"
             )
-        attn_runner = self._decoder_runner._attn_runner
-        already_has_ms = attn_runner is not None and (
-            attn_runner.block.has_decode_programs(max_seq=ms)
-            or attn_runner.block.has_prefill_programs(chunk_tokens=self._chunk_tokens, max_seq=ms)
-        )
+        if self._decoder_runner.use_layer_composite:
+            layer_comp = self._decoder_runner.layer_composite_executor
+            already_has_ms = (
+                layer_comp is not None
+                and layer_comp.max_seq == ms
+                and len(layer_comp.registered_programs()) > 0
+            )
+        else:
+            attn_runner = self._decoder_runner._attn_runner
+            already_has_ms = attn_runner is not None and (
+                attn_runner.block.has_decode_programs(max_seq=ms)
+                or attn_runner.block.has_prefill_programs(chunk_tokens=self._chunk_tokens, max_seq=ms)
+            )
         if not already_has_ms:
             self._enforce_callable_budget(
                 max_seq=ms,

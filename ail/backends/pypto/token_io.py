@@ -10,7 +10,7 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 import pypto.language as pl
 import torch
 
-from ail.backends.pypto.backend import PyPTOBackend
+from ail.backends.pypto.backend import PyPTOBackend, _resolve_runtime_name
 from ail.backends.pypto.dtypes import (
     A5_CUBE_FRACTAL_ALIGN,
     ail_dtype_to_pypto,
@@ -42,6 +42,11 @@ _T_DYN = pl.dynamic("T_DYN")
 _LM_HEAD_BATCH_TOKENS = 16
 _LM_HEAD_CORES = 24
 _EMBED_CORES = 24
+_SUPPORTED_RUNTIMES: tuple[str, ...] = (
+    "tensormap_and_ringbuffer",
+    "percounter",
+    "host_build_graph",
+)
 
 
 def _validate_positive_int(name: str, value: int) -> int:
@@ -477,16 +482,22 @@ class PyPTOTokenIO:
         lm_head_batch_tokens: int = _LM_HEAD_BATCH_TOKENS,
         owns_backend: bool = False,
     ) -> None:
-        if runtime != "tensormap_and_ringbuffer":
+        if not isinstance(runtime, str):
+            raise TypeError(f"runtime must be a str, got {type(runtime).__name__}")
+        try:
+            req_rt = _resolve_runtime_name(runtime)
+        except CompilationError:
+            req_rt = runtime
+        if req_rt not in _SUPPORTED_RUNTIMES:
             raise CompilationError(
-                f"PyPTOTokenIO requires runtime='tensormap_and_ringbuffer', got {runtime!r}"
+                f"PyPTOTokenIO requires runtime in {_SUPPORTED_RUNTIMES!r}, got {runtime!r}"
             )
         if bool(backend.stats().get("poisoned", False)):
             raise DevicePoisonedError("Cannot initialize PyPTOTokenIO on a poisoned backend")
-        backend_rt = _backend_runtime_name(backend)
-        if backend_rt != runtime:
+        backend_rt = _resolve_runtime_name(_backend_runtime_name(backend))
+        if backend_rt != req_rt:
             raise CompilationError(
-                f"Backend runtime {backend_rt!r} does not match runner runtime {runtime!r}"
+                f"Backend runtime {backend_rt!r} does not match runner runtime {req_rt!r}"
             )
         _validate_positive_int("vocab_size", config.vocab_size)
         _validate_aligned_dim("hidden_size", config.hidden_size)
@@ -504,7 +515,7 @@ class PyPTOTokenIO:
 
         self._backend = backend
         self._config = config
-        self._runtime = runtime
+        self._runtime = req_rt
         self._out_dtype = norm_out
         self._lm_head_batch_tokens = lm_head_batch_tokens
         self._owns_backend = bool(owns_backend)

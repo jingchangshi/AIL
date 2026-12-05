@@ -73,7 +73,15 @@ def test_r1_forward_layers_resident_contract_observer_and_guards(
     cfg = _make_a5_test_cfg(layers=4)
     model_w = make_synthetic_model_weights(cfg, seed=20261220)
     backend = _make_cpu_full_contract_backend(monkeypatch, tmp_path / "bk_r1")
-    runner = PyPTODecoderLayerRunner(backend, cfg, prefill_chunk_tokens=64, max_seq=160)
+    runner = PyPTODecoderLayerRunner(
+        backend,
+        cfg,
+        prefill_chunk_tokens=64,
+        max_seq=160,
+        use_layer_composite=False,
+        use_attn_composite=False,
+        use_mlp_composite=False,
+    )
     try:
         runner.prepare(prefill=True, decode=True, max_seq=160)
         res_layers = tuple(alloc_decoder_layer_weights(backend, lw, cfg) for lw in model_w.layers)
@@ -248,29 +256,29 @@ def test_r1_qwen38_64l_decode_step_executes_exact_947_launches_via_unified_path(
 
         assert isinstance(logits, torch.Tensor)
         assert tuple(logits.shape) == (1, cfg64.vocab_size)
-        assert runs_after - runs_before == 659
+        assert runs_after - runs_before == 67
         assert runner.last_execution_result is not None
-        assert runner.last_execution_result.metadata["host_launch_count"] == 659
+        assert runner.last_execution_result.metadata["host_launch_count"] == 67
         assert runner.last_execution_result.metadata["inter_layer_h2d_bytes"] == 0
         assert runner.last_execution_result.metadata["inter_layer_d2h_bytes"] == 0
 
         summary = runner.profile_summary()
-        assert summary["last_decode_host_launches"] == 659
+        assert summary["last_decode_host_launches"] == 67
         assert summary["component_launch_counts"] == {
             "gdn_48_layers": 48,
-            "full_attention_16_layers": 96,
-            "ffn_64_layers": 256,
-            "norm_residual_129n_128r": 257,
+            "full_attention_16_layers": 16,
+            "ffn_64_layers": 0,
+            "norm_residual_129n_128r": 1,
             "lm_head_embed": 2,
         }
-        assert summary["active_registered_handles"] == 23
-        assert summary["worker_occupied_cids"] == len(cid_cache) == 23
-        assert summary["remaining_cid_headroom"] == MAX_REGISTERED_CALLABLE_IDS - 23
+        assert summary["active_registered_handles"] == 10
+        assert summary["worker_occupied_cids"] == len(cid_cache) == 10
+        assert summary["remaining_cid_headroom"] == MAX_REGISTERED_CALLABLE_IDS - 10
         assert summary["callable_resource_status"] == {
-            "active_registered_handles": 23,
-            "worker_occupied_cids": 23,
+            "active_registered_handles": 10,
+            "worker_occupied_cids": 10,
             "max_registered_callable_ids": 64,
-            "remaining_cid_headroom": 41,
+            "remaining_cid_headroom": 54,
         }
     finally:
         runner.close()
@@ -317,22 +325,22 @@ def test_r1_backend_cid_observability_and_close_prepare_zero_extra_cids(
         runner1.prepare()
         cids_initial = len(cid_cache)
         compile_initial = compile_calls
-        assert cids_initial == 23
+        assert cids_initial == 10
         assert backend.callable_resource_status() == {
-            "active_registered_handles": 23,
-            "worker_occupied_cids": 23,
+            "active_registered_handles": 10,
+            "worker_occupied_cids": 10,
             "max_registered_callable_ids": 64,
-            "remaining_cid_headroom": 41,
+            "remaining_cid_headroom": 54,
         }
         assert backend.get_registered_handle(
             f"p2_embed_tokens_v{cfg.vocab_size}_h{cfg.hidden_size}"
         ) is not None
 
         runner1.close()
-        # Attention runner close unregisters its 10 non-external handles, while worker CIDs remain 23.
+        # Composite layer close unregisters its 5 handles, while worker CIDs remain 10.
         st_after_close = backend.callable_resource_status()
-        assert st_after_close["active_registered_handles"] == 13
-        assert st_after_close["worker_occupied_cids"] == 23
+        assert st_after_close["active_registered_handles"] == 5
+        assert st_after_close["worker_occupied_cids"] == 10
 
         # Repeated close/prepare cycles with owns_backend=False consume 0 extra CIDs and 0 recompiles!
         for _ in range(3):
@@ -340,7 +348,7 @@ def test_r1_backend_cid_observability_and_close_prepare_zero_extra_cids(
             r_next.prepare()
             assert len(cid_cache) == cids_initial
             assert compile_calls == compile_initial
-            assert backend.callable_resource_status()["active_registered_handles"] == 23
+            assert backend.callable_resource_status()["active_registered_handles"] == 10
             r_next.load_weights(model_w)
             out = r_next.prefill([1, 2, 3])
             assert tuple(out.shape) == (1, cfg.vocab_size)
@@ -413,7 +421,15 @@ def test_r4_step3_decoder_layer_composite_gdn_default_and_1launch_cpu(
     cfg4 = _make_a5_test_cfg(layers=4)
     model4 = make_synthetic_model_weights(cfg4, seed=20261240)
     bk_comp = _make_cpu_full_contract_backend(monkeypatch, tmp_path / "bk_comp")
-    dr_comp = PyPTODecoderLayerRunner(bk_comp, cfg4, prefill_chunk_tokens=64, max_seq=160)
+    dr_comp = PyPTODecoderLayerRunner(
+        bk_comp,
+        cfg4,
+        prefill_chunk_tokens=64,
+        max_seq=160,
+        use_layer_composite=False,
+        use_attn_composite=False,
+        use_mlp_composite=False,
+    )
     try:
         assert dr_comp.use_gdn_composite is True
         assert dr_comp.gdn_decode_variant == "auto_jit"
@@ -475,7 +491,15 @@ def test_r4_step3_decoder_layer_composite_gdn_default_and_1launch_cpu(
     cfg64 = _make_a5_test_cfg(layers=64)
     model64 = make_synthetic_model_weights(cfg64, seed=20261241)
     bk_leg = _make_cpu_full_contract_backend(monkeypatch, tmp_path / "bk_leg")
-    q_leg = PyPTOQwen38Runner(bk_leg, cfg64, max_seq=160, use_gdn_composite=False)
+    q_leg = PyPTOQwen38Runner(
+        bk_leg,
+        cfg64,
+        max_seq=160,
+        use_gdn_composite=False,
+        use_layer_composite=False,
+        use_attn_composite=False,
+        use_mlp_composite=False,
+    )
     try:
         assert isinstance(q_leg._decoder_runner.gdn_executor, PyPTOGdnSharedExecutor)
         q_leg.prepare()
@@ -488,3 +512,56 @@ def test_r4_step3_decoder_layer_composite_gdn_default_and_1launch_cpu(
     finally:
         q_leg.close()
         bk_leg.close()
+
+
+@pytest.mark.cpu
+def test_r4_step4_layer_composite_and_multi_runtime_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg4 = _make_a5_test_cfg(layers=4)
+    model4 = make_synthetic_model_weights(cfg4, seed=20261242)
+    for rt in ("tensormap_and_ringbuffer", "percounter", "host_build_graph"):
+        bk = _make_cpu_full_contract_backend(monkeypatch, tmp_path / f"bk_{rt}")
+        monkeypatch.setattr(bk, "_runtime_name", rt)
+        monkeypatch.setattr(
+            bk,
+            "_target",
+            BackendTarget(
+                bk._target.backend_type, bk._target.execution_mode, rt, bk._target.device_id
+            ),
+        )
+        q = PyPTOQwen38Runner(bk, cfg4, max_seq=160, runtime=rt)
+        try:
+            assert q._runtime == rt
+            dr = q._decoder_runner
+            assert dr.use_layer_composite is True
+            assert dr.use_attn_composite is True
+            assert dr.use_mlp_composite is True
+            assert dr.use_gdn_composite is True
+            q.prepare()
+            expected_cids = 10 if rt == "tensormap_and_ringbuffer" else 9
+            expected_dr_cids = 7 if rt == "tensormap_and_ringbuffer" else 6
+            assert q.registered_callable_count() == expected_cids
+            assert q.registered_callable_count() <= TARGET_P2_PERF_CALLABLE_BUDGET
+            assert dr.registered_program_count() == expected_dr_cids
+
+            q.load_weights(model4)
+            logits_pre = q.prefill([i % cfg4.vocab_size for i in range(17)])
+            assert tuple(logits_pre.shape) == (1, cfg4.vocab_size)
+            assert q.last_execution_result is not None
+            assert q.last_execution_result.metadata["tail_decode_steps"] == 0
+            assert q.last_execution_result.metadata["inter_layer_h2d_bytes"] == 0
+            assert q.last_execution_result.metadata["inter_layer_d2h_bytes"] == 0
+            expected_pre_launches = (1 + 3 * 2 + 1) + 2 if rt == "tensormap_and_ringbuffer" else (1 + 3 + 1) + 2
+            assert q.last_execution_result.metadata["host_launch_count"] == expected_pre_launches
+
+            r0 = bk.run_count
+            logits_dec = q.decode_step(7)
+            assert tuple(logits_dec.shape) == (1, cfg4.vocab_size)
+            assert bk.run_count - r0 == 7
+            assert q.last_execution_result.metadata["host_launch_count"] == 7
+            assert q.last_execution_result.metadata["inter_layer_h2d_bytes"] == 0
+            assert q.last_execution_result.metadata["inter_layer_d2h_bytes"] == 0
+        finally:
+            q.close()
+            bk.close()

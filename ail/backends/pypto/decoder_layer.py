@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import time
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import torch
@@ -36,6 +36,8 @@ from ail.backends.pypto.gdn_composite import (
 from ail.backends.pypto.gdn_decode import PyPTOGdnDecode
 from ail.backends.pypto.gdn_prefill import PyPTOGdnPrefill
 from ail.backends.pypto.gdn_runner import ResidentGdnWeights
+if TYPE_CHECKING:
+    from ail.backends.pypto.layer_composite import PyPTOCompositeLayerExecutor
 from ail.backends.pypto.mlp_norm import PyPTOMlpNormRunner, ResidentMlpWeights
 from ail.contracts.backend import (
     BufferHandle,
@@ -1244,6 +1246,9 @@ class PyPTODecoderLayerRunner:
         gdn_core_out_dtype: str = "bf16",
         use_gdn_composite: bool = True,
         gdn_decode_variant: str = "auto_jit",
+        use_layer_composite: bool = True,
+        use_attn_composite: bool = True,
+        use_mlp_composite: bool = True,
         owns_backend: bool = False,
     ) -> None:
         if not isinstance(backend, PyPTOBackend):
@@ -1257,9 +1262,10 @@ class PyPTODecoderLayerRunner:
             )
         _validate_positive_int("max_seq", max_seq)
         req_rt = _resolve_runtime_name(runtime)
-        if req_rt != "tensormap_and_ringbuffer":
+        supported_rts = ("tensormap_and_ringbuffer", "percounter", "host_build_graph")
+        if req_rt not in supported_rts:
             raise CompilationError(
-                f"PyPTODecoderLayerRunner requires runtime='tensormap_and_ringbuffer', got {runtime!r}"
+                f"PyPTODecoderLayerRunner requires runtime in {supported_rts!r}, got {runtime!r}"
             )
         if bool(backend.stats().get("poisoned", False)):
             raise DevicePoisonedError("Cannot initialize PyPTODecoderLayerRunner on poisoned backend")
@@ -1275,6 +1281,9 @@ class PyPTODecoderLayerRunner:
         self._runtime = req_rt
         self._use_gdn_composite = bool(use_gdn_composite)
         self._gdn_decode_variant = gdn_decode_variant
+        self._use_layer_composite = bool(use_layer_composite)
+        self._use_attn_composite = bool(use_attn_composite)
+        self._use_mlp_composite = bool(use_mlp_composite)
         self._owns_backend = bool(owns_backend)
         self._closed = False
 
@@ -1283,8 +1292,21 @@ class PyPTODecoderLayerRunner:
             config,
             prefill_chunk_tokens=prefill_chunk_tokens,
             runtime=req_rt,
+            use_composite=self._use_mlp_composite,
             owns_backend=False,
         )
+        self._layer_composite: PyPTOCompositeLayerExecutor | None = None
+        if self._use_layer_composite:
+            from ail.backends.pypto.layer_composite import PyPTOCompositeLayerExecutor
+
+            self._layer_composite = PyPTOCompositeLayerExecutor(
+                backend,
+                config,
+                max_seq=max_seq,
+                chunk_tokens=prefill_chunk_tokens,
+                runtime=req_rt,
+                owns_backend=False,
+            )
         self._gdn_executor: PyPTOGdnSharedExecutor | PyPTOGdnCompositeExecutor
         if self._use_gdn_composite:
             self._gdn_executor = PyPTOGdnCompositeExecutor(
@@ -1324,9 +1346,40 @@ class PyPTODecoderLayerRunner:
     def max_seq(self) -> int:
         return self._max_seq
 
+    def _with_dlopen_meta(self, res: ExecutionResult) -> ExecutionResult:
+        meta = dict(res.metadata)
+        meta.setdefault(
+            "aicpu_dlopen_count", int(self._backend.stats().get("aicpu_dlopen_count", 0))
+        )
+        return ExecutionResult(
+            outputs=res.outputs,
+            host_time_ms=res.host_time_ms,
+            device_time_ms=res.device_time_ms,
+            copy_bytes_h2d=res.copy_bytes_h2d,
+            copy_bytes_d2h=res.copy_bytes_d2h,
+            metadata=meta,
+            profile=res.profile,
+        )
+
     @property
     def mlp_norm_runner(self) -> PyPTOMlpNormRunner:
         return self._mlp_norm
+
+    @property
+    def use_layer_composite(self) -> bool:
+        return self._use_layer_composite
+
+    @property
+    def use_attn_composite(self) -> bool:
+        return self._use_attn_composite
+
+    @property
+    def use_mlp_composite(self) -> bool:
+        return self._use_mlp_composite
+
+    @property
+    def layer_composite_executor(self) -> PyPTOCompositeLayerExecutor | None:
+        return self._layer_composite
 
     @property
     def use_gdn_composite(self) -> bool:
@@ -1352,7 +1405,8 @@ class PyPTODecoderLayerRunner:
             else None
         )
         share_o_proj = (
-            gdn_shared is not None
+            (not self._use_attn_composite)
+            and gdn_shared is not None
             and self._config.gdn_config.value_width == self._config.q_width
         )
         if self._attn_runner is None:
@@ -1372,6 +1426,7 @@ class PyPTODecoderLayerRunner:
                     if (gdn_shared is not None and share_o_proj and need_decode)
                     else None
                 ),
+                use_composite=self._use_attn_composite,
                 owns_backend=False,
             )
             return self._attn_runner
@@ -1421,6 +1476,16 @@ class PyPTODecoderLayerRunner:
     def prepare_prefill(self, *, max_seq: int | None = None) -> None:
         self._require_open()
         ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
+        if self._use_layer_composite:
+            if ms != self._max_seq:
+                raise UnsupportedShapeError(
+                    f"Composite layer runner compiled with max_seq={self._max_seq}, got {ms}"
+                )
+            assert self._layer_composite is not None
+            self._layer_composite.prepare_prefill()
+            self._mlp_norm.prepare_rmsnorm_only(prefill=True, decode=False)
+            self._ensure_activation_buffers(self._chunk_tokens)
+            return
         self._mlp_norm.prepare_prefill(self._chunk_tokens)
         if isinstance(self._gdn_executor, PyPTOGdnCompositeExecutor):
             self._gdn_executor.prepare_prefill()
@@ -1434,6 +1499,16 @@ class PyPTODecoderLayerRunner:
     def prepare_decode(self, *, max_seq: int | None = None) -> None:
         self._require_open()
         ms = self._max_seq if max_seq is None else _validate_positive_int("max_seq", max_seq)
+        if self._use_layer_composite:
+            if ms != self._max_seq:
+                raise UnsupportedShapeError(
+                    f"Composite layer runner compiled with max_seq={self._max_seq}, got {ms}"
+                )
+            assert self._layer_composite is not None
+            self._layer_composite.prepare_decode()
+            self._mlp_norm.prepare_rmsnorm_only(prefill=False, decode=True)
+            self._ensure_activation_buffers(1)
+            return
         self._mlp_norm.prepare_decode()
         self._gdn_executor.prepare_decode()
         self._ensure_attn_runner(need_prefill=False, need_decode=True).prepare_decode(max_seq=ms)
@@ -1449,6 +1524,9 @@ class PyPTODecoderLayerRunner:
     def registered_programs(self) -> dict[str, CompiledProgramHandle]:
         """Return deduplicated registered CompiledProgramHandles across all sub-runners."""
         out: dict[str, CompiledProgramHandle] = {}
+        if self._layer_composite is not None:
+            for prog in self._layer_composite.registered_programs().values():
+                out[prog.program_id] = prog
         out.update(self._mlp_norm.registered_program_handles())
         out.update(self._gdn_executor.registered_programs())
         if self._attn_runner is not None:
@@ -1806,26 +1884,45 @@ class PyPTODecoderLayerRunner:
             else:
                 attn = self._ensure_attn_runner(need_prefill=True, need_decode=False)
                 attn._require_open()
-                attn_ws = attn._ensure_prefill_workspace(physical_capacity)
-                r2 = attn.block.run_prefill_chunk(
-                    x=ws.normed,
-                    q_proj_w=weights.self_attn.q_proj,
-                    k_proj_w=weights.self_attn.k_proj,
-                    v_proj_w=weights.self_attn.v_proj,
-                    o_proj_w=weights.self_attn.o_proj,
-                    q_norm_w=weights.self_attn.q_norm,
-                    k_norm_w=weights.self_attn.k_norm,
-                    k_cache=k_cache,
-                    v_cache=v_cache,
-                    q_gate_buf=attn_ws.q_gate,
-                    k_buf=attn_ws.k,
-                    v_buf=attn_ws.v,
-                    q_rot_buf=attn_ws.q_rot,
-                    attn_o_buf=attn_ws.attn_o,
-                    out_buf=ws.mixer_out,
-                    seq_pos=seq_pos,
-                    valid_t=valid_tokens,
-                )
+                if attn.use_composite:
+                    attn._block.prepare_composite_prefill(
+                        chunk_tokens=physical_capacity, max_seq=attn.default_max_seq
+                    )
+                    r2 = attn.block.run_composite_prefill_chunk(
+                        x=ws.normed,
+                        q_proj_w=weights.self_attn.q_proj,
+                        k_proj_w=weights.self_attn.k_proj,
+                        v_proj_w=weights.self_attn.v_proj,
+                        o_proj_w=weights.self_attn.o_proj,
+                        q_norm_w=weights.self_attn.q_norm,
+                        k_norm_w=weights.self_attn.k_norm,
+                        k_cache=k_cache,
+                        v_cache=v_cache,
+                        out_buf=ws.mixer_out,
+                        seq_pos=seq_pos,
+                        valid_t=valid_tokens,
+                    )
+                else:
+                    attn_ws = attn._ensure_prefill_workspace(physical_capacity)
+                    r2 = attn.block.run_prefill_chunk(
+                        x=ws.normed,
+                        q_proj_w=weights.self_attn.q_proj,
+                        k_proj_w=weights.self_attn.k_proj,
+                        v_proj_w=weights.self_attn.v_proj,
+                        o_proj_w=weights.self_attn.o_proj,
+                        q_norm_w=weights.self_attn.q_norm,
+                        k_norm_w=weights.self_attn.k_norm,
+                        k_cache=k_cache,
+                        v_cache=v_cache,
+                        q_gate_buf=attn_ws.q_gate,
+                        k_buf=attn_ws.k,
+                        v_buf=attn_ws.v,
+                        q_rot_buf=attn_ws.q_rot,
+                        attn_o_buf=attn_ws.attn_o,
+                        out_buf=ws.mixer_out,
+                        seq_pos=seq_pos,
+                        valid_t=valid_tokens,
+                    )
         s_h2d, s_d2h = int(r2.copy_bytes_h2d), int(r2.copy_bytes_d2h)
         h2d += s_h2d
         d2h += s_d2h
@@ -1977,6 +2074,58 @@ class PyPTODecoderLayerRunner:
         c_buf, r_buf, slot = self._gdn_executor._resolve_state_handles(
             layer_idx, conv_state, recurrent_state, initial_state
         )
+        if self._use_layer_composite:
+            assert self._layer_composite is not None
+            try:
+                if isinstance(x, BufferHandle):
+                    ct = self._chunk_tokens
+                    _validate_handle(x, "x", (int(x.shape[0]), self._config.hidden_size), "bf16")
+                    seq_len = int(x.shape[0])
+                    io = self._layer_composite._ensure_io_buffers(seq_len)
+                    out_target = io.hidden_b if x is not io.hidden_b else io.hidden_a
+                    if seq_len == 1:
+                        out_val, res = self._layer_composite.run_gdn_layer_decode_step(
+                            x,
+                            res_w,
+                            conv_state=c_buf,
+                            recurrent_state=r_buf,
+                            out_buf=out_target,
+                            return_device_buffer=return_device_buffer,
+                        )
+                    elif seq_len == ct:
+                        out_val, res = self._layer_composite.run_gdn_layer_prefill_chunk(
+                            x,
+                            res_w,
+                            conv_state=c_buf,
+                            recurrent_state=r_buf,
+                            valid_t=ct,
+                            out_buf=out_target,
+                            return_device_buffer=return_device_buffer,
+                        )
+                    else:
+                        raise UnsupportedShapeError(
+                            f"BufferHandle x must have T in (1, {ct}), got {seq_len}"
+                        )
+                else:
+                    seq_len = int(to_host_torch_tensor(x, expected_dtype="bf16").shape[0])
+                    out_val, res = self._layer_composite.run_gdn_layer_prefill(
+                        x,
+                        res_w,
+                        conv_state=c_buf,
+                        recurrent_state=r_buf,
+                        return_device_buffer=return_device_buffer,
+                    )
+                if slot is not None:
+                    slot.seq_pos += seq_len
+                return out_val, self._with_dlopen_meta(res)
+            except Exception as exc:
+                if slot is not None:
+                    slot.is_valid = False
+                    slot.invalid_reason = f"{type(exc).__name__}: {exc}"
+                raise
+            finally:
+                if owns_w:
+                    free_resident_layer_weights(self._backend, res_w)
         try:
             cfg = self._config
             ct = self._chunk_tokens
@@ -2114,6 +2263,33 @@ class PyPTODecoderLayerRunner:
         c_buf, r_buf, slot = self._gdn_executor._resolve_state_handles(
             layer_idx, conv_state, recurrent_state, None
         )
+        if self._use_layer_composite:
+            assert self._layer_composite is not None
+            try:
+                io = self._layer_composite._ensure_io_buffers(1)
+                out_target = None
+                if isinstance(x_t, BufferHandle):
+                    _validate_handle(x_t, "x_t", (1, self._config.hidden_size), "bf16")
+                    out_target = io.hidden_b if x_t is not io.hidden_b else io.hidden_a
+                out_val, res = self._layer_composite.run_gdn_layer_decode_step(
+                    x_t,
+                    res_w,
+                    conv_state=c_buf,
+                    recurrent_state=r_buf,
+                    out_buf=out_target,
+                    return_device_buffer=return_device_buffer,
+                )
+                if slot is not None:
+                    slot.seq_pos += 1
+                return out_val, self._with_dlopen_meta(res)
+            except Exception as exc:
+                if slot is not None:
+                    slot.is_valid = False
+                    slot.invalid_reason = f"{type(exc).__name__}: {exc}"
+                raise
+            finally:
+                if owns_w:
+                    free_resident_layer_weights(self._backend, res_w)
         try:
             cfg = self._config
             ws_1 = self._ensure_activation_buffers(1)
@@ -2232,6 +2408,68 @@ class PyPTODecoderLayerRunner:
             res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
             if isinstance(seq_pos, bool) or not isinstance(seq_pos, int) or seq_pos < 0:
                 raise UnsupportedShapeError(f"seq_pos must be non-negative int, got {seq_pos!r}")
+            if self._use_layer_composite:
+                assert self._layer_composite is not None
+                if isinstance(x, BufferHandle):
+                    _validate_handle(x, "x", (int(x.shape[0]), cfg.hidden_size), "bf16")
+                    seq_len = int(x.shape[0])
+                    if seq_pos + seq_len > max_seq:
+                        raise UnsupportedShapeError(
+                            f"KV cache capacity exceeded: seq_pos={seq_pos} + T={seq_len} > max_seq={max_seq}"
+                        )
+                    io = self._layer_composite._ensure_io_buffers(seq_len)
+                    out_target = io.hidden_b if x is not io.hidden_b else io.hidden_a
+                    if seq_len == 1:
+                        out_val, res = self._layer_composite.run_attn_layer_decode_step(
+                            x,
+                            res_w,
+                            k_cache=k_buf,
+                            v_cache=v_buf,
+                            seq_pos=seq_pos,
+                            out_buf=out_target,
+                            return_device_buffer=return_device_buffer,
+                        )
+                    elif seq_len == ct:
+                        out_val, res = self._layer_composite.run_attn_layer_prefill_chunk(
+                            x,
+                            res_w,
+                            k_cache=k_buf,
+                            v_cache=v_buf,
+                            seq_pos=seq_pos,
+                            valid_t=ct,
+                            out_buf=out_target,
+                            return_device_buffer=return_device_buffer,
+                        )
+                    else:
+                        raise UnsupportedShapeError(
+                            f"BufferHandle x must have T in (1, {ct}), got {seq_len}"
+                        )
+                else:
+                    out_val, res = self._layer_composite.run_attn_layer_prefill(
+                        x,
+                        res_w,
+                        k_cache=k_buf,
+                        v_cache=v_buf,
+                        seq_pos=seq_pos,
+                        return_device_buffer=return_device_buffer,
+                    )
+                if owns_kv:
+                    assert isinstance(k_cache, torch.Tensor) and isinstance(v_cache, torch.Tensor)
+                    k_cache.copy_(
+                        to_host_torch_tensor(
+                            self._backend.copy_d2h(k_buf),
+                            expected_shape=tuple(k_cache.shape),
+                            expected_dtype="bf16",
+                        )
+                    )
+                    v_cache.copy_(
+                        to_host_torch_tensor(
+                            self._backend.copy_d2h(v_buf),
+                            expected_shape=tuple(v_cache.shape),
+                            expected_dtype="bf16",
+                        )
+                    )
+                return out_val, self._with_dlopen_meta(res)
             if isinstance(x, BufferHandle):
                 _validate_handle(x, "x", (int(x.shape[0]), cfg.hidden_size), "bf16")
                 seq_len = int(x.shape[0])
@@ -2435,6 +2673,27 @@ class PyPTODecoderLayerRunner:
             )
         self.prepare_decode(max_seq=max_seq)
         res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
+        if self._use_layer_composite:
+            assert self._layer_composite is not None
+            try:
+                io = self._layer_composite._ensure_io_buffers(1)
+                out_target = None
+                if isinstance(x_t, BufferHandle):
+                    _validate_handle(x_t, "x_t", (1, self._config.hidden_size), "bf16")
+                    out_target = io.hidden_b if x_t is not io.hidden_b else io.hidden_a
+                out_val, res = self._layer_composite.run_attn_layer_decode_step(
+                    x_t,
+                    res_w,
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    seq_pos=seq_pos,
+                    out_buf=out_target,
+                    return_device_buffer=return_device_buffer,
+                )
+                return out_val, self._with_dlopen_meta(res)
+            finally:
+                if owns_w:
+                    free_resident_layer_weights(self._backend, res_w)
         try:
             cfg = self._config
             ws_1 = self._ensure_activation_buffers(1)
@@ -2545,6 +2804,173 @@ class PyPTODecoderLayerRunner:
             _validate_handle(out_buf, "out_buf", (physical_capacity, cfg.hidden_size), "bf16")
 
         self._validate_layers_and_state(layers_weights, state, valid_tokens)
+
+        if self._use_layer_composite:
+            assert self._layer_composite is not None
+            try:
+                t0 = time.perf_counter()
+                if physical_capacity == 1:
+                    self.prepare_decode(max_seq=state.max_seq)
+                else:
+                    self.prepare_prefill(max_seq=state.max_seq)
+                io = self._layer_composite._ensure_io_buffers(physical_capacity)
+                target_final = (
+                    None
+                    if out_buf is None
+                    else _validate_handle(out_buf, "out_buf", (physical_capacity, cfg.hidden_size), "bf16")
+                )
+                n_layers = len(layers_weights)
+                if observer is None and not capture_layer_outputs:
+                    cur_buf, layer_res = self._layer_composite.forward_layers_resident(
+                        x_buf,
+                        layers_weights,
+                        state,
+                        valid_tokens=valid_tokens,
+                        physical_capacity=physical_capacity,
+                        advance_seq_pos=True,
+                        out_buf=target_final,
+                    )
+                    stats = self._backend.stats()
+                    return cur_buf, None, ExecutionResult(
+                        outputs={"out": cur_buf},
+                        host_time_ms=layer_res.host_time_ms,
+                        device_time_ms=layer_res.device_time_ms,
+                        copy_bytes_h2d=0,
+                        copy_bytes_d2h=0,
+                        metadata={
+                            "mode": "forward_layers_resident",
+                            "valid_tokens": valid_tokens,
+                            "physical_capacity": physical_capacity,
+                            "tail_decode_steps": 0,
+                            "seq_pos": state.seq_pos,
+                            "layer_count": n_layers,
+                            "host_launch_count": int(layer_res.metadata.get("launch_count", 0)),
+                            "inter_layer_h2d_bytes": 0,
+                            "inter_layer_d2h_bytes": 0,
+                            "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                        },
+                    )
+
+                cur_in = x_buf
+                cur_pos = state.seq_pos
+                capture_d2h = 0
+                total_launches = 0
+                captured_comp: dict[int, torch.Tensor] | None = (
+                    {} if capture_layer_outputs else None
+                )
+                for idx, (lt, lw) in enumerate(zip(state.layer_types, layers_weights)):
+                    steps_left = (n_layers - 1) - idx
+                    if target_final is None:
+                        cur_out = io.hidden_a if cur_in is not io.hidden_a else io.hidden_b
+                    elif steps_left == 0:
+                        cur_out = target_final
+                    else:
+                        odd_buf = io.hidden_a if target_final is not io.hidden_a else io.hidden_b
+                        even_buf = io.hidden_b if odd_buf is io.hidden_a else io.hidden_a
+                        preferred = odd_buf if (steps_left % 2 == 1) else even_buf
+                        cur_out = (
+                            preferred
+                            if preferred is not cur_in
+                            else (even_buf if preferred is odd_buf else odd_buf)
+                        )
+                    if cur_out is cur_in:
+                        raise UnsupportedShapeError("Ping-pong output handle collided with input handle")
+                    t_s = time.perf_counter()
+                    r0 = int(getattr(self._backend, "run_count", 0))
+                    if lt == "linear_attention":
+                        assert isinstance(lw, ResidentGdnLayerWeights)
+                        if physical_capacity == 1:
+                            cur_in, r_step = self._layer_composite.run_gdn_layer_decode_step(
+                                cur_in,
+                                lw,
+                                conv_state=state.gdn_conv_states[idx],
+                                recurrent_state=state.gdn_recurrent_states[idx],
+                                out_buf=cur_out,
+                                return_device_buffer=True,
+                            )
+                        else:
+                            cur_in, r_step = self._layer_composite.run_gdn_layer_prefill_chunk(
+                                cur_in,
+                                lw,
+                                conv_state=state.gdn_conv_states[idx],
+                                recurrent_state=state.gdn_recurrent_states[idx],
+                                valid_t=valid_tokens,
+                                out_buf=cur_out,
+                                return_device_buffer=True,
+                            )
+                    else:
+                        assert isinstance(lw, ResidentAttnLayerWeights)
+                        if physical_capacity == 1:
+                            cur_in, r_step = self._layer_composite.run_attn_layer_decode_step(
+                                cur_in,
+                                lw,
+                                k_cache=state.attn_k_caches[idx],
+                                v_cache=state.attn_v_caches[idx],
+                                seq_pos=cur_pos,
+                                out_buf=cur_out,
+                                return_device_buffer=True,
+                            )
+                        else:
+                            cur_in, r_step = self._layer_composite.run_attn_layer_prefill_chunk(
+                                cur_in,
+                                lw,
+                                k_cache=state.attn_k_caches[idx],
+                                v_cache=state.attn_v_caches[idx],
+                                seq_pos=cur_pos,
+                                valid_t=valid_tokens,
+                                out_buf=cur_out,
+                                return_device_buffer=True,
+                            )
+                    assert isinstance(cur_in, BufferHandle)
+                    l_cnt = int(getattr(self._backend, "run_count", 0)) - r0
+                    total_launches += l_cnt
+                    if observer is not None:
+                        observer.on_layer_event(
+                            LayerExecutionEvent(
+                                layer_idx=idx,
+                                layer_type=lt,
+                                stage="mixer",
+                                host_wall_ms=(time.perf_counter() - t_s) * 1000.0,
+                                h2d_bytes=0,
+                                d2h_bytes=0,
+                                launch_count=l_cnt,
+                            )
+                        )
+                        observer.on_layer_output(idx, cur_in)
+                    if captured_comp is not None:
+                        layer_out = to_host_torch_tensor(
+                            self._backend.copy_d2h(cur_in),
+                            expected_shape=(physical_capacity, cfg.hidden_size),
+                            expected_dtype="bf16",
+                        )
+                        capture_d2h += int(layer_out.numel() * layer_out.element_size())
+                        captured_comp[idx] = layer_out[:valid_tokens].detach().cpu().clone()
+
+                state.seq_pos += valid_tokens
+                stats = self._backend.stats()
+                return cur_in, captured_comp, ExecutionResult(
+                    outputs={"out": cur_in},
+                    host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    device_time_ms=None,
+                    copy_bytes_h2d=0,
+                    copy_bytes_d2h=capture_d2h,
+                    metadata={
+                        "mode": "forward_layers_resident",
+                        "valid_tokens": valid_tokens,
+                        "physical_capacity": physical_capacity,
+                        "tail_decode_steps": 0,
+                        "seq_pos": state.seq_pos,
+                        "layer_count": n_layers,
+                        "host_launch_count": total_launches,
+                        "inter_layer_h2d_bytes": 0,
+                        "inter_layer_d2h_bytes": 0,
+                        "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                    },
+                )
+            except Exception as exc:
+                state.is_valid = False
+                state.invalid_reason = f"{type(exc).__name__}: {exc}"
+                raise
 
         try:
             t0 = time.perf_counter()
@@ -2773,7 +3199,7 @@ class PyPTODecoderLayerRunner:
                     state,
                     valid_tokens=valid_t,
                     physical_capacity=ct,
-                    out_buf=ws_c.hidden,
+                    out_buf=None,
                     capture_layer_outputs=False,
                     fuse_mlp_residual=False,
                 )
@@ -2848,7 +3274,7 @@ class PyPTODecoderLayerRunner:
                 state,
                 valid_tokens=1,
                 physical_capacity=1,
-                out_buf=ws_1.hidden,
+                out_buf=None,
                 capture_layer_outputs=False,
                 fuse_mlp_residual=False,
             )
@@ -2902,6 +3328,8 @@ class PyPTODecoderLayerRunner:
                                 pass
                 if self._attn_runner is not None:
                     self._attn_runner.close()
+                if self._layer_composite is not None:
+                    self._layer_composite.close()
                 self._gdn_executor.close()
                 self._mlp_norm.close()
         finally:

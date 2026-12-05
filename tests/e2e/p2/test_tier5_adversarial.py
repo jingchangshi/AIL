@@ -203,20 +203,45 @@ def _make_cpu_fake_backend(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> P
         is_conv = spec.kernel_name == "gdn_prefill_conv_norm_gate"
         is_delta = spec.kernel_name == "gdn_delta_rule_prefill"
         is_gdn_dec = spec.kernel_name == "gdn_decode_step_kernel"
-        is_gdn_comp = spec.kernel_name == "gdn_prefill_chunk_composite" or spec.kernel_name in (
-            "gdn_decode_auto_jit",
-            "gdn_decode_coarse_dag",
-            "gdn_decode_fine_manual_dag",
+        is_layer_cng = spec.kernel_name == "gdn_layer_prefill_conv_norm_gate"
+        is_layer_df = spec.kernel_name == "gdn_layer_prefill_delta_ffn"
+        is_two_inout_one_out = (
+            spec.kernel_name
+            in (
+                "gdn_prefill_chunk_composite",
+                "gdn_decode_auto_jit",
+                "gdn_decode_coarse_dag",
+                "gdn_decode_fine_manual_dag",
+                "gdn_decoder_layer_decode",
+                "gdn_decoder_layer_prefill",
+                "attn_decoder_layer_decode",
+                "attn_decoder_layer_prefill",
+            )
+            or spec.kernel_name.startswith("attn_composite_")
         )
         tensor_indices = [
             i for i, a in enumerate(sample_args) if hasattr(a, "shape") and hasattr(a, "dtype")
         ]
         for idx, arg in enumerate(sample_args):
             if hasattr(arg, "shape") and hasattr(arg, "dtype"):
-                if is_qkn or is_gdn_comp:
-                    if idx == tensor_indices[-1] if is_gdn_comp else idx == tensor_indices[-3]:
+                if is_qkn or is_two_inout_one_out:
+                    if idx == tensor_indices[-1] if is_two_inout_one_out else idx == tensor_indices[-3]:
                         direction = "Out"
-                    elif idx in (tensor_indices[-3:-1] if is_gdn_comp else tensor_indices[-2:]):
+                    elif idx in (tensor_indices[-3:-1] if is_two_inout_one_out else tensor_indices[-2:]):
+                        direction = "InOut"
+                    else:
+                        direction = "In"
+                elif is_layer_cng:
+                    if idx in tensor_indices[-6:]:
+                        direction = "Out"
+                    elif idx == tensor_indices[-7]:
+                        direction = "InOut"
+                    else:
+                        direction = "In"
+                elif is_layer_df:
+                    if idx == tensor_indices[-1]:
+                        direction = "Out"
+                    elif idx == tensor_indices[-2]:
                         direction = "InOut"
                     else:
                         direction = "In"
@@ -565,7 +590,14 @@ def test_t5_04_callable_cap_64_enforced_across_distinct_max_seq_and_close_share(
     model_w = make_synthetic_model_weights(cfg, seed=505)
 
     backend = _make_cpu_fake_backend(monkeypatch, tmp_path / "b1")
-    runner = runner_cls(backend, cfg, max_seq=160)
+    runner = runner_cls(
+        backend,
+        cfg,
+        max_seq=160,
+        use_layer_composite=False,
+        use_attn_composite=False,
+        use_mlp_composite=False,
+    )
     try:
         runner.prepare()
         runner.load_weights(model_w)
@@ -589,7 +621,15 @@ def test_t5_04_callable_cap_64_enforced_across_distinct_max_seq_and_close_share(
 
     # Selective prepare(prefill=True, decode=False) + close() preserves shared o_proj registration.
     backend2 = _make_cpu_fake_backend(monkeypatch, tmp_path / "b2")
-    dr = dec_runner_cls(backend2, cfg, max_seq=160, use_gdn_composite=False)
+    dr = dec_runner_cls(
+        backend2,
+        cfg,
+        max_seq=160,
+        use_gdn_composite=False,
+        use_layer_composite=False,
+        use_attn_composite=False,
+        use_mlp_composite=False,
+    )
     try:
         dr.prepare(prefill=True, decode=False)
         out_p = dr.gdn_executor.out_proj_program("prefill")
@@ -707,7 +747,7 @@ def test_t5_07_runner_return_all_logits_and_multiturn_prefill_cpu(
     runner = runner_cls(backend, cfg, max_seq=160)
     try:
         runner.prepare()
-        assert runner.registered_callable_count() == 23
+        assert runner.registered_callable_count() == 10
         runner.load_weights(model_w)
 
         for t in (1, 17, 64, 65):
@@ -715,7 +755,7 @@ def test_t5_07_runner_return_all_logits_and_multiturn_prefill_cpu(
             logits = runner.prefill([i % cfg.vocab_size for i in range(t)], return_all_logits=True)
             assert isinstance(logits, torch.Tensor)
             assert tuple(logits.shape) == (t, cfg.vocab_size)
-            expected_cids = 23 if t < 16 else 24
+            expected_cids = 10 if t < 16 else 11
             assert runner.registered_callable_count() == expected_cids
             assert runner.registered_callable_count() < MAX_REGISTERED_CALLABLE_IDS
 

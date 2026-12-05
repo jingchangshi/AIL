@@ -111,6 +111,14 @@ def prepare_tail_prefill_runner(
     """Compile and register shared fixed-capacity dynamic-``valid_t`` prefill callables."""
     runner._require_open()
     _validate_positive_int("max_seq", max_seq)
+    if runner.use_layer_composite:
+        runner.prepare_prefill(max_seq=max_seq)
+        if token_io is not None:
+            token_io.prepare(
+                include_batched_lm_head=include_batched_lm_head,
+                include_embed_valid_t=True,
+            )
+        return
     ct = runner.chunk_tokens
 
     runner.mlp_norm_runner.prepare_prefill(ct)
@@ -271,6 +279,28 @@ def run_attn_mixer_tail_chunk(
         raise UnsupportedShapeError(f"seq_pos must be non-negative int, got {seq_pos!r}")
     cfg = attn_runner.config
     _validate_handle(x_buf, "x_buf", (physical_capacity, cfg.hidden_size), "bf16")
+    if attn_runner._use_composite:
+        _, io_out = attn_runner._ensure_composite_prefill_io(physical_capacity)
+        target_out = (
+            io_out
+            if out_buf is None
+            else _validate_handle(out_buf, "out_buf", (physical_capacity, cfg.hidden_size), "bf16")
+        )
+        res = attn_runner.block.run_composite_prefill_chunk(
+            x=x_buf,
+            q_proj_w=weights.q_proj,
+            k_proj_w=weights.k_proj,
+            v_proj_w=weights.v_proj,
+            o_proj_w=weights.o_proj,
+            q_norm_w=weights.q_norm,
+            k_norm_w=weights.k_norm,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            out_buf=target_out,
+            seq_pos=seq_pos,
+            valid_t=valid_t,
+        )
+        return target_out, res
     ws = attn_runner._ensure_prefill_workspace(physical_capacity)
     target_out = (
         ws.out
@@ -517,6 +547,19 @@ def forward_layers_resident_tail(
         _validate_handle(out_buf, "out_buf", (physical_capacity, cfg.hidden_size), "bf16")
 
     runner._validate_layers_and_state(layers_weights, state, valid_tokens)
+
+    if runner.use_layer_composite:
+        return runner.forward_layers_resident(
+            x_buf,
+            layers_weights,
+            state,
+            valid_tokens=valid_tokens,
+            physical_capacity=physical_capacity,
+            out_buf=out_buf,
+            capture_layer_outputs=capture_layer_outputs,
+            observer=observer,
+            fuse_mlp_residual=fuse_mlp_residual,
+        )
 
     try:
         t0 = time.perf_counter()

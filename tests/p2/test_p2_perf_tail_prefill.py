@@ -507,9 +507,9 @@ def test_r4_qwen38_runner_and_decoder_layers_tail_prefill_cpu(
         runner.prepare()
         cids_prepare = len(cid_cache)
         dlopen_prepare = int(backend.stats()["aicpu_dlopen_count"])
-        assert cids_prepare == 23
+        assert cids_prepare == 10
         assert cids_prepare < MAX_REGISTERED_CALLABLE_IDS
-        assert runner.registered_callable_count() == 23
+        assert runner.registered_callable_count() == 10
         runner.load_weights(model_w)
 
         # Verify PyPTOQwen38Runner.prefill() across all 14 mandatory lengths with tail_decode_steps == 0
@@ -545,7 +545,7 @@ def test_r4_qwen38_runner_and_decoder_layers_tail_prefill_cpu(
             assert all(tuple(t.shape) == (seq_len, cfg.hidden_size) for t in captured.values())
             assert runner.last_execution_result is not None
             assert runner.last_execution_result.metadata["tail_decode_steps"] == 0
-            assert len(cid_cache) == 24  # +1 for lm_head_batch
+            assert len(cid_cache) == 11  # +1 for lm_head_batch
             assert int(backend.stats()["aicpu_dlopen_count"]) == dlopen_prepare + 1
 
         # Verify PyPTODecoderLayerRunner.prefill_layers() directly uses tail prefill (tail_decode_steps == 0)
@@ -590,7 +590,9 @@ def test_npu_r3_real_layer0_gdn_all_14_lengths_plus_512(tmp_path: Path) -> None:
 
     ev_dir = _resolve_evidence_dir(tmp_path)
     backend = _make_npu_backend(ev_dir)
-    runner = PyPTODecoderLayerRunner(backend, cfg, prefill_chunk_tokens=64, max_seq=512)
+    runner = PyPTODecoderLayerRunner(
+        backend, cfg, prefill_chunk_tokens=64, max_seq=512, use_layer_composite=False
+    )
     lengths_report: dict[str, object] = {}
     report: dict[str, object] = {"lengths": lengths_report}
 
@@ -752,7 +754,9 @@ def test_npu_r3_real_layer3_attn_all_14_lengths_plus_512(tmp_path: Path) -> None
     max_seq = 512
     ev_dir = _resolve_evidence_dir(tmp_path)
     backend = _make_npu_backend(ev_dir)
-    runner = PyPTODecoderLayerRunner(backend, cfg, prefill_chunk_tokens=64, max_seq=max_seq)
+    runner = PyPTODecoderLayerRunner(
+        backend, cfg, prefill_chunk_tokens=64, max_seq=max_seq, use_layer_composite=False
+    )
     report: dict[str, object] = {"lengths": {}, "nonzero_kv_append": {}}
 
     try:

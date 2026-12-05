@@ -2032,6 +2032,7 @@ class PyPTOMlpNormRunner:
         self._closed = False
 
         self._mode_programs: dict[int, _MlpModePrograms] = {}
+        self._rmsnorm_zc_programs: dict[int, CompiledProgramHandle] = {}
         self._rmsnorm_1c_programs: dict[int, CompiledProgramHandle] = {}
         self._residual_program: CompiledProgramHandle | None = None
         self._swiglu_program: CompiledProgramHandle | None = None
@@ -2139,6 +2140,28 @@ class PyPTOMlpNormRunner:
         self._swiglu_program = prog
         return prog
 
+    def _ensure_rmsnorm_zc(self, seq_len: int) -> CompiledProgramHandle:
+        cached = self._rmsnorm_zc_programs.get(seq_len)
+        if cached is not None and cached.is_registered:
+            return cached
+        c = self._config
+        h = c.hidden_size
+        tag = f"{self._cfg_tag()}_t{seq_len}"
+        x_s = torch.empty((seq_len, h), dtype=torch.bfloat16)
+        w_norm_s = torch.empty((h,), dtype=torch.bfloat16)
+        rms_samples: tuple[object, ...] = (
+            (x_s, w_norm_s, x_s) if seq_len == 1 else (x_s, w_norm_s, seq_len, x_s)
+        )
+        prog = self._compile_and_register(
+            f"p2_rmsnorm_zc_{tag}",
+            "rmsnorm_zc",
+            (seq_len, h),
+            make_rmsnorm_kernel(seq_len, h, eps=c.rms_norm_eps, zero_centered=True),
+            rms_samples,
+        )
+        self._rmsnorm_zc_programs[seq_len] = prog
+        return prog
+
     def _ensure_mode_programs(self, seq_len: int) -> _MlpModePrograms:
         cached = self._mode_programs.get(seq_len)
         if cached is not None and (
@@ -2154,21 +2177,11 @@ class PyPTOMlpNormRunner:
         tag = f"{self._cfg_tag()}_t{seq_len}"
 
         x_s = torch.empty((seq_len, h), dtype=torch.bfloat16)
-        w_norm_s = torch.empty((h,), dtype=torch.bfloat16)
         w_gu_s = torch.empty((inter, h), dtype=torch.bfloat16)
         gu_out_s = torch.empty((seq_len, inter), dtype=torch.bfloat16)
         w_down_s = torch.empty((h, inter), dtype=torch.bfloat16)
 
-        rms_samples: tuple[object, ...] = (
-            (x_s, w_norm_s, x_s) if seq_len == 1 else (x_s, w_norm_s, seq_len, x_s)
-        )
-        p_rms = self._compile_and_register(
-            f"p2_rmsnorm_zc_{tag}",
-            "rmsnorm_zc",
-            (seq_len, h),
-            make_rmsnorm_kernel(seq_len, h, eps=c.rms_norm_eps, zero_centered=True),
-            rms_samples,
-        )
+        p_rms = self._ensure_rmsnorm_zc(seq_len)
         p_gu = self._compile_and_register(
             f"p2_ffn_gate_up_linear_{tag}",
             "ffn_gate_up_proj",
@@ -2265,6 +2278,17 @@ class PyPTOMlpNormRunner:
         if prefill:
             self.prepare_prefill()
 
+    def prepare_rmsnorm_only(self, *, prefill: bool = True, decode: bool = True) -> None:
+        """Compile only zero-centered RMSNorm callables + workspaces (for layer composite mode)."""
+        self._require_open()
+        if decode:
+            self._ensure_rmsnorm_zc(1)
+            self._ensure_workspace(1)
+        if prefill:
+            cap = self._prefill_chunk_tokens
+            self._ensure_rmsnorm_zc(cap)
+            self._ensure_workspace(cap)
+
     def registered_program_handles(self) -> dict[str, CompiledProgramHandle]:
         """Return currently registered shared program handles owned/used by this runner."""
         return {k: v for k, v in self._registered_handles.items() if v.is_registered}
@@ -2341,8 +2365,11 @@ class PyPTOMlpNormRunner:
                 if eff_t > mode_t:
                     raise UnsupportedShapeError(f"valid_t={eff_t} exceeds buffer capacity {mode_t}")
                 ws = self._ensure_workspace(mode_t)
-                programs = self._ensure_mode_programs(mode_t)
-                prog = programs.rmsnorm_zc if zero_centered else self._ensure_rmsnorm_1c(mode_t)
+                prog = (
+                    self._ensure_rmsnorm_zc(mode_t)
+                    if zero_centered
+                    else self._ensure_rmsnorm_1c(mode_t)
+                )
                 target_out = ws.out if out is None else out
                 if (
                     not isinstance(target_out, BufferHandle)
@@ -2388,8 +2415,7 @@ class PyPTOMlpNormRunner:
             total_t = int(host_x.shape[0])
             if total_t == 1:
                 ws = self._ensure_workspace(1)
-                programs = None if self._use_composite else self._ensure_mode_programs(1)
-                prog = programs.rmsnorm_zc if zero_centered else self._ensure_rmsnorm_1c(1)
+                prog = self._ensure_rmsnorm_zc(1) if zero_centered else self._ensure_rmsnorm_1c(1)
                 self._backend.copy_h2d(ws.x, host_x)
                 h2d_bytes = int(host_x.numel() * host_x.element_size())
                 res = self._backend.run(prog, [ws.x, w_buf], [ws.out])
@@ -2409,8 +2435,7 @@ class PyPTOMlpNormRunner:
 
             cap = self._prefill_chunk_tokens
             ws = self._ensure_workspace(cap)
-            programs = None if self._use_composite else self._ensure_mode_programs(cap)
-            prog = programs.rmsnorm_zc if zero_centered else self._ensure_rmsnorm_1c(cap)
+            prog = self._ensure_rmsnorm_zc(cap) if zero_centered else self._ensure_rmsnorm_1c(cap)
             chunks: list[torch.Tensor] = []
             h2d_bytes = 0
             d2h_bytes = 0
@@ -3037,6 +3062,7 @@ class PyPTOMlpNormRunner:
                     self._backend.free_buffer(handle)
         self._workspaces.clear()
         self._mode_programs.clear()
+        self._rmsnorm_zc_programs.clear()
         self._rmsnorm_1c_programs.clear()
         self._composite_programs.clear()
         self._res_rmsnorm_programs.clear()

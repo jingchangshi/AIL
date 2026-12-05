@@ -551,9 +551,9 @@ def test_p2_1_runner_synthetic_64l_lifecycle_callables_capture_and_profile(
     try:
         runner.prepare()
         cids_after_prepare = runner.registered_callable_count()
-        assert cids_after_prepare == 23
+        assert cids_after_prepare == 10
         assert cids_after_prepare < MAX_REGISTERED_CALLABLE_IDS
-        assert int(backend.stats()["aicpu_dlopen_count"]) == 23
+        assert int(backend.stats()["aicpu_dlopen_count"]) == 10
 
         res_w = runner.load_weights(model_w)
         assert res_w.tensor_count == FULL_MODEL_TEXT_TENSOR_COUNT
@@ -584,8 +584,8 @@ def test_p2_1_runner_synthetic_64l_lifecycle_callables_capture_and_profile(
             assert runner.last_execution_result.metadata["inter_layer_h2d_bytes"] == 0
             assert runner.last_execution_result.metadata["inter_layer_d2h_bytes"] == 0
 
-        assert runner.registered_callable_count() == 23
-        assert int(backend.stats()["aicpu_dlopen_count"]) == 23
+        assert runner.registered_callable_count() == 10
+        assert int(backend.stats()["aicpu_dlopen_count"]) == 10
 
         # Overflow at seq_pos=160 -> ValueError & state invalidated -> RuntimeError -> reset recovers.
         with pytest.raises(ValueError, match="capacity overflow"):
@@ -624,7 +624,7 @@ def test_p2_1_runner_synthetic_64l_lifecycle_callables_capture_and_profile(
             "device_occupancy",
         }
         assert not (required_keys - set(summary))
-        assert int(summary["registered_callable_count"]) == 23
+        assert int(summary["registered_callable_count"]) == 10
         assert int(summary["inter_layer_h2d_bytes"]) == 0
         assert int(summary["inter_layer_d2h_bytes"]) == 0
         assert int(summary["host_launch_count"]) > 0

@@ -230,20 +230,45 @@ def _make_cpu_contract_backend(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
         is_conv = spec.kernel_name == "gdn_prefill_conv_norm_gate"
         is_delta = spec.kernel_name == "gdn_delta_rule_prefill"
         is_gdn_dec = spec.kernel_name == "gdn_decode_step_kernel"
-        is_gdn_comp = spec.kernel_name == "gdn_prefill_chunk_composite" or spec.kernel_name in (
-            "gdn_decode_auto_jit",
-            "gdn_decode_coarse_dag",
-            "gdn_decode_fine_manual_dag",
+        is_layer_cng = spec.kernel_name == "gdn_layer_prefill_conv_norm_gate"
+        is_layer_df = spec.kernel_name == "gdn_layer_prefill_delta_ffn"
+        is_two_inout_one_out = (
+            spec.kernel_name
+            in (
+                "gdn_prefill_chunk_composite",
+                "gdn_decode_auto_jit",
+                "gdn_decode_coarse_dag",
+                "gdn_decode_fine_manual_dag",
+                "gdn_decoder_layer_decode",
+                "gdn_decoder_layer_prefill",
+                "attn_decoder_layer_decode",
+                "attn_decoder_layer_prefill",
+            )
+            or spec.kernel_name.startswith("attn_composite_")
         )
         tensor_indices = [
             i for i, a in enumerate(sample_args) if hasattr(a, "shape") and hasattr(a, "dtype")
         ]
         for idx, arg in enumerate(sample_args):
             if hasattr(arg, "shape") and hasattr(arg, "dtype"):
-                if is_qkn or is_gdn_comp:
-                    if idx == tensor_indices[-1] if is_gdn_comp else idx == tensor_indices[-3]:
+                if is_qkn or is_two_inout_one_out:
+                    if idx == tensor_indices[-1] if is_two_inout_one_out else idx == tensor_indices[-3]:
                         direction = "Out"
-                    elif idx in (tensor_indices[-3:-1] if is_gdn_comp else tensor_indices[-2:]):
+                    elif idx in (tensor_indices[-3:-1] if is_two_inout_one_out else tensor_indices[-2:]):
+                        direction = "InOut"
+                    else:
+                        direction = "In"
+                elif is_layer_cng:
+                    if idx in tensor_indices[-6:]:
+                        direction = "Out"
+                    elif idx == tensor_indices[-7]:
+                        direction = "InOut"
+                    else:
+                        direction = "In"
+                elif is_layer_df:
+                    if idx == tensor_indices[-1]:
+                        direction = "Out"
+                    elif idx == tensor_indices[-2]:
                         direction = "InOut"
                     else:
                         direction = "In"
@@ -638,7 +663,14 @@ def test_m3_shared_callables_budget_and_invariance_cpu(
     backend = _make_cpu_contract_backend(monkeypatch, tmp_path)
     cfg = QWEN3_8_27B_FULL_CONFIG
     runner = PyPTODecoderLayerRunner(
-        backend, cfg, prefill_chunk_tokens=64, max_seq=192, use_gdn_composite=False
+        backend,
+        cfg,
+        prefill_chunk_tokens=64,
+        max_seq=192,
+        use_gdn_composite=False,
+        use_layer_composite=False,
+        use_attn_composite=False,
+        use_mlp_composite=False,
     )
     try:
         runner.prepare(prefill=True, decode=True)

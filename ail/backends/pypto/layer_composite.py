@@ -1333,16 +1333,16 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
         pl.Tensor[[1, hs], pl.BF16],
     ]:
         normed = pl.create_tensor([1, hs], dtype=pl.BF16)
-        qkv_raw = pl.create_tensor([1, qkv_w], dtype=pl.BF16)
-        z_raw = pl.create_tensor([1, val_w], dtype=pl.BF16)
-        a_raw = pl.create_tensor([1, h_v], dtype=pl.BF16)
-        b_raw = pl.create_tensor([1, h_v], dtype=pl.BF16)
+        qkv_raw = pl.create_tensor([1, qkv_w], dtype=pl.FP32)
+        z_raw = pl.create_tensor([1, val_w], dtype=pl.FP32)
+        a_raw = pl.create_tensor([1, h_v], dtype=pl.FP32)
+        b_raw = pl.create_tensor([1, h_v], dtype=pl.FP32)
         qkv_conv = pl.create_tensor([qkv_w // dk, dk], dtype=pl.FP32)
         q_norm = pl.create_tensor([hg, dk], dtype=pl.FP32)
         k_norm = pl.create_tensor([hg, dk], dtype=pl.FP32)
         beta_t = pl.create_tensor([1, h_v], dtype=pl.FP32)
         g_t = pl.create_tensor([1, h_v], dtype=pl.FP32)
-        gdn_o = pl.create_tensor([1, val_w], dtype=pl.BF16)
+        gdn_o = pl.create_tensor([1, val_w], dtype=pl.FP32)
         gdn_y = pl.create_tensor([1, val_w], dtype=pl.BF16)
         res1 = pl.create_tensor([1, hs], dtype=pl.BF16)
         normed2 = pl.create_tensor([1, hs], dtype=pl.BF16)
@@ -1409,9 +1409,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
                     pl.slice(w_qkv, [n_qkv, k_hs], [n0, k0], valid_shape=[n_qkv, k_hs], clamp=True),
                     b_trans=True,
                 )
-            qkv_raw = pl.assemble(
-                qkv_raw, pl.set_validshape(pl.cast(acc_qkv, pl.BF16, mode="rint"), 1, n_qkv), [0, n0]
-            )
+            qkv_raw = pl.assemble(qkv_raw, pl.set_validshape(acc_qkv, 1, n_qkv), [0, n0])
 
         for blk in pl.spmd(
             val_w // n_val,
@@ -1434,9 +1432,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
                     pl.slice(w_z, [n_val, k_hs], [n0, k0], valid_shape=[n_val, k_hs], clamp=True),
                     b_trans=True,
                 )
-            z_raw = pl.assemble(
-                z_raw, pl.set_validshape(pl.cast(acc_z, pl.BF16, mode="rint"), 1, n_val), [0, n0]
-            )
+            z_raw = pl.assemble(z_raw, pl.set_validshape(acc_z, 1, n_val), [0, n0])
 
         for blk in pl.spmd(
             n_hv_16,
@@ -1472,12 +1468,8 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
                     pl.slice(w_b, [h_ab_tile, k_hs], [n0, k0], valid_shape=[h_ab_tile, k_hs], clamp=True),
                     b_trans=True,
                 )
-            a_raw = pl.assemble(
-                a_raw, pl.set_validshape(pl.cast(acc_a, pl.BF16, mode="rint"), 1, h_ab_tile), [0, n0]
-            )
-            b_raw = pl.assemble(
-                b_raw, pl.set_validshape(pl.cast(acc_b, pl.BF16, mode="rint"), 1, h_ab_tile), [0, n0]
-            )
+            a_raw = pl.assemble(a_raw, pl.set_validshape(acc_a, 1, h_ab_tile), [0, n0])
+            b_raw = pl.assemble(b_raw, pl.set_validshape(acc_b, 1, h_ab_tile), [0, n0])
 
         w_2d = pl.reshape(conv1d_weight, [qkv_w, k_conv])
         for blk in pl.spmd(qkv_w // dk, name_hint="gdn_dec_short_conv"):
@@ -1485,7 +1477,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
             w_tile = pl.load(w_2d, [c0, 0], [dk, k_conv_pad], valid_shape=[dk, k_conv], clamp=True)
             w_t = pl.tile.transpose(pl.tile.cast(w_tile, pl.FP32), 0, 1)
             hist_buf = pl.load(conv_state, [0, c0], [hist_rows, dk])
-            x_cur = pl.tile.cast(pl.load(qkv_raw, [0, c0], [1, dk]), pl.FP32)
+            x_cur = pl.load(qkv_raw, [0, c0], [1, dk])
             acc_c = pl.tile.full([1, dk], dtype=pl.FP32, value=0.0)
             for j in pl.unroll(hist_rows):
                 acc_c = pl.tile.add(
@@ -1498,7 +1490,8 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
                     pl.tile.slice(hist_buf, [hist_rows - 1, dk], [1, 0]), [0, c0], conv_state
                 )
             conv_state = pl.store(x_cur, [hist_rows - 1, c0], conv_state)
-            silu = pl.tile.div(acc_c, pl.tile.add(pl.tile.exp(pl.tile.neg(acc_c)), 1.0))
+            den = pl.tile.add(pl.tile.exp(pl.tile.neg(acc_c)), 1.0)
+            silu = pl.tile.mul(acc_c, pl.tile.recip(den, high_precision=True))
             qkv_conv = pl.store(silu, [blk, 0], qkv_conv)
 
         q_2d = qkv_conv[0:hg, 0:dk]
@@ -1537,19 +1530,21 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
                 pl.load(dt_bias_2d, [0, 0], [1, h_pad_gdn], valid_shape=[1, h_v], clamp=True), pl.FP32
             )
             decay_row = pl.tile.neg(pl.tile.exp(log_row))
-            bf = pl.tile.cast(
-                pl.load(b_raw, [0, 0], [1, h_pad_gdn], valid_shape=[1, h_v], clamp=True), pl.FP32
+            bf = pl.load(b_raw, [0, 0], [1, h_pad_gdn], valid_shape=[1, h_v], clamp=True)
+            beta_t = pl.store(
+                pl.tile.recip(pl.tile.add(pl.tile.exp(pl.tile.neg(bf)), 1.0), high_precision=True),
+                [0, 0],
+                beta_t,
             )
-            beta_t = pl.store(pl.tile.recip(pl.tile.add(pl.tile.exp(pl.tile.neg(bf)), 1.0)), [0, 0], beta_t)
-            af = pl.tile.cast(
-                pl.load(a_raw, [0, 0], [1, h_pad_gdn], valid_shape=[1, h_v], clamp=True), pl.FP32
-            )
+            af = pl.load(a_raw, [0, 0], [1, h_pad_gdn], valid_shape=[1, h_v], clamp=True)
             shifted = pl.tile.add(af, bias_row)
-            cap = pl.tile.set_validshape(
-                pl.tile.full([1, h_pad_gdn], dtype=pl.FP32, value=_SOFTPLUS_LINEAR), 1, h_v
-            )
-            soft = pl.tile.maximum(
-                pl.tile.log(pl.tile.add(pl.tile.exp(pl.tile.minimum(shifted, cap)), 1.0)), shifted
+            zero_h = pl.tile.full([1, h_pad_gdn], dtype=pl.FP32, value=0.0)
+            soft = pl.tile.add(
+                pl.tile.maximum(shifted, zero_h),
+                pl.tile.log(
+                    pl.tile.add(pl.tile.exp(pl.tile.neg(pl.tile.abs(shifted))), 1.0),
+                    high_precision=True,
+                ),
             )
             g_t = pl.store(pl.tile.mul(soft, decay_row), [0, 0], g_t)
 
@@ -1588,19 +1583,17 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
                 0,
                 1,
             )
-            gdn_o[0:1, v_col_off : v_col_off + dv_tile_dec] = pl.cast(
-                pl.col_sum(pl.mul(s_new, q_mat)), pl.BF16, mode="rint"
-            )
+            gdn_o[0:1, v_col_off : v_col_off + dv_tile_dec] = pl.col_sum(pl.mul(s_new, q_mat))
 
         for blk in pl.spmd(1, name_hint="gdn_dec_gated_rmsnorm"):
             if blk == 0:
                 w_gr = pl.cast(pl.reshape(norm_w[:], [1, dv]), target_type=pl.FP32)
-                of = pl.reshape(pl.cast(gdn_o[0:1, :], target_type=pl.FP32), [h_v, dv])
+                of = pl.reshape(gdn_o[0:1, :], [h_v, dv])
                 inv_rms_gr = pl.rsqrt(
                     pl.add(pl.mul(pl.row_sum(pl.mul(of, of)), inv_dv), eps_f), high_precision=True
                 )
                 weighted = pl.col_expand_mul(pl.row_expand_mul(of, inv_rms_gr), w_gr)
-                zf = pl.reshape(pl.cast(z_raw[0:1, :], target_type=pl.FP32), [h_v, dv])
+                zf = pl.reshape(z_raw[0:1, :], [h_v, dv])
                 gate_gr = pl.mul(zf, pl.recip(pl.add(pl.exp(pl.neg(zf)), 1.0), high_precision=True))
                 gdn_y[0:1, :] = pl.reshape(
                     pl.cast(pl.mul(weighted, gate_gr), target_type=pl.BF16, mode="rint"), [1, val_w]
