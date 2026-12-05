@@ -183,9 +183,9 @@ S0：单请求 Prefill/Decode。S1：Continuous Batching + Paged KV + GDN Slot�
 PyPTO 负责 Tensor/Tile Lowering、Orchestration、设备代码生成。Simpler 负责 DAG 任务派发和依赖执行。任务依赖以 Buffer 契约为基础；`manual_scope` 和显式 `deps` 只在 Profiling 证明有收益后启用。手工依赖应覆盖 RAW/WAR/WAW 与状态复用，不能只核对数学数据流。对 stateful Program 做 Profiling replay 时先恢复初始状态；不得重复更新真实请求状态。
 
 在 P2-PERF 中，AIL 已将多算子分散发射收敛为 **64 层统一 Layer-Composite 执行架构**：
-- `PyPTODecoderLayerRunner` 通过 `PyPTOCompositeLayerExecutor`（`use_layer_composite=True` 默认开启，支持 `percounter`、`tensormap_and_ringbuffer` 与 `host_build_graph` 三种 Runtime）将 GDN 层（48 层）与 Attention 层（16 层）分别编排为 Decoder Layer 级 Program，使单请求 **Decode 从 ~2001 次发射收敛至 67 次发射（Token IO / GDN / Attn 各 1-launch/step，Prefill 341 次）**，端到端 `T=134` Prefill 达 `713.14 ms`（`32.10x` vs R0）、Decode 达 `77.94 ms/tok`（`12.83 tok/s`，`36.98x` vs R0）。
+- `PyPTODecoderLayerRunner` 通过 `PyPTOCompositeLayerExecutor`（`use_layer_composite=True` 默认开启，支持 `percounter`、`tensormap_and_ringbuffer` 与 `host_build_graph` 三种 Runtime）将 GDN 层（48 层）与 Attention 层（16 层）分别编排为 Decoder Layer 级 Program，使单请求 **Decode 从 947 次发射收敛至 67 次发射（64 个 Decoder Layer 各 1-launch/step + Token IO/final_norm 共 3-launch/step），`T=134` Prefill 从 7,658 次收敛至 197 次（`percounter` 默认 1-launch/layer；`TMR` GDN 2-split 路径为 341 次）**，端到端 `T=134` Prefill 达 `713.14 ms`（`32.10x` vs R0）、Decode 达 `77.94 ms/tok`（`12.83 tok/s`，`36.98x` vs R0）。
 - **Resident Tail Prefill**：GDN/Attn Prefill 在 `physical_capacity=64` 静态编译常驻空间下引入逻辑有效长度 `valid_t`（覆盖 `T % 64 != 0` 尾部块与短提示词，避免重编译与尾块回退单步 Decode，`tail_decode_steps=0`），实现 64 层 `worker_occupied_cids = 9` 稳定常驻（`64-chunk` 固定 Program 集合）。
-- **Non-overlapping `[STRACE]` Telemetry 契约**：`ail/backends/pypto/strace.py` 与 `experiments/megakernel/timing.py` 严格划分不重叠时间片（`host_wrapper_ms` / `runtime_prepare_ms` / `runtime_launch_ms` / `runtime_sync_ms` / `device_kernel_ms` / `d2h_ms`），防止在 `launch`/`sync` 边界重复计入时间。
+- **Non-overlapping `[STRACE]` Telemetry 契约**：`ail/backends/pypto/strace.py`、`ail/backends/pypto/qwen3_8_runner.py` 与 `experiments/megakernel/timing.py` 严格划分不重叠时间片（`python_loop_glue_ms` / `output_token_selection_ms` / `sync_wait_ms` / `host_dispatch_overhead_ms` / `device_wall_ms` / `aicore_wall_ms` / `device_init_teardown_ms`），防止在 `launch`/`sync` 边界重复计入时间。
 
 | 优化层 | 首选工作 |
 |---|---|
@@ -223,7 +223,7 @@ Megakernel 是一条可选编译优化路径，不是 AIL 的启动依赖。AIL 
 | MK6 | 动态 Batch、MTP、MoE | 动态数据依赖及状态提交正确 |
 | MK7 | 多模型联合任务图 | 私有模型状态；仅在资源互补时启用 |
 
-MK1 不要求获得加速。若 HBG 无法运行，保留 TMR 或普通 Program 结果，明确 MK0 的 HBG 子项阻塞。P0 基础必需项与研究探针分别验收，详见 `P0_TEAMWORK.md`。记录粗粒度依赖与细粒度依赖，不将源码中的可达分支当作执行证据。先测单算子、相同算子的组合执行、TMR、HBG；若设备支持，则增加 ACLGraph 对照。在 P2-PERF 三 Runtime 全量 64 层真机实测中，**`percounter` + `PyPTOCompositeLayerExecutor` 综合胜出并成为 64 层生产默认路径**（64L Decode `77.94 ms/tok`、`12.83 tok/s`，`T=134` Prefill `713.14 ms`，`worker_occupied_cids = 9`，`TMR` 为 `199.78 ms` Decode / `1785.62 ms` Prefill，`HBG` 虽在静态 64L 下仍能单卡运行但 `runtime_prepare_ms` 与 Graph 重建开销高于 `percounter`，留作动态调度研究路径）。比较需固定精度、Layout、工作量和 Tile；报告 Host 时间、设备时间、Task 数量、同步、GM 流量（若可测）、Workspace。无硬件计数器时标记 NOT_RUN，不用估算值替代。
+MK1 不要求获得加速。若 HBG 无法运行，保留 TMR 或普通 Program 结果，明确 MK0 的 HBG 子项阻塞。P0 基础必需项与研究探针分别验收，详见 `P0_TEAMWORK.md`。记录粗粒度依赖与细粒度依赖，不将源码中的可达分支当作执行证据。先测单算子、相同算子的组合执行、TMR、HBG；若设备支持，则增加 ACLGraph 对照。在 P2-PERF 三 Runtime 全量 64 层真机实测中，**`percounter` + `PyPTOCompositeLayerExecutor` 综合胜出并成为 64 层生产默认路径**（64L Decode `77.94 ms/tok`、`12.83 tok/s`，`T=134` Prefill `713.14 ms`，`worker_occupied_cids = 9`；`TMR` layer-composite 在 `R4 Step 4` 为 `288.83 ms` Decode / `1,793.44 ms` Prefill，`R5 tmr_layer_strace` 为 `286.95 ms` Decode / `1,752.42 ms` Prefill，uninstrumented `tmr_layer` 在 `generate()` 复现 NaN 失败；`HBG` 为 `90.39 ms` Decode、`11.06 tok/s` / `791.64 ms` Prefill、`aicore_wall` `44.06 ms`，单卡可运行但整体开销高于 `percounter`，留作动态调度研究路径）。比较需固定精度、Layout、工作量和 Tile；报告 Host 时间、设备时间、Task 数量、同步、GM 流量（若可测）、Workspace。无硬件计数器时标记 NOT_RUN，不用估算值替代。
 
 参考：
 - https://www.pypto.ai/simpler/zh-cn/a5-hbg-aicore-walkthrough/
