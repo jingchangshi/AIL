@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import time
+from typing import Literal, Protocol
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import torch
@@ -1145,6 +1146,27 @@ class _DecoderActivationBuffers:
         return (self.hidden, self.residual, self.normed, self.mixer_out)
 
 
+@dataclass(frozen=True)
+class LayerExecutionEvent:
+    """Per-stage execution telemetry emitted by `PyPTODecoderLayerRunner`."""
+
+    layer_idx: int
+    layer_type: Literal["linear_attention", "full_attention"]
+    stage: Literal["norm1", "mixer", "res1", "norm2", "ffn", "res2", "decoder_block"]
+    host_wall_ms: float
+    h2d_bytes: int
+    d2h_bytes: int
+    launch_count: int
+
+
+class DecoderLayerObserver(Protocol):
+    """Observer hook for per-stage telemetry and per-layer resident output inspection."""
+
+    def on_layer_event(self, event: LayerExecutionEvent) -> None: ...
+
+    def on_layer_output(self, layer_idx: int, out_buf: BufferHandle) -> None: ...
+
+
 @dataclass
 class HybridDeviceState:
     """Device-resident single-request state across a sequence of GDN + FullAttn layers."""
@@ -1603,6 +1625,206 @@ class PyPTODecoderLayerRunner:
             f"Expected ResidentAttnLayerWeights or AttnDecoderLayerWeights, got {type(layer_weights).__name__}"
         )
 
+    def _run_layer_block_device(
+        self,
+        hidden_buf: BufferHandle,
+        *,
+        layer_idx: int,
+        layer_type: Literal["linear_attention", "full_attention"],
+        weights: ResidentGdnLayerWeights | ResidentAttnLayerWeights,
+        conv_state: BufferHandle | None = None,
+        recurrent_state: BufferHandle | None = None,
+        k_cache: BufferHandle | None = None,
+        v_cache: BufferHandle | None = None,
+        seq_pos: int = 0,
+        valid_tokens: int,
+        physical_capacity: int,
+        out_buf: BufferHandle | None = None,
+        observer: DecoderLayerObserver | None = None,
+        fuse_mlp_residual: bool = False,
+    ) -> tuple[BufferHandle, int, int, int]:
+        """Run one GDN or FullAttn Decoder Layer completely on device."""
+        ws = self._ensure_activation_buffers(physical_capacity)
+        target_out = hidden_buf if out_buf is None else out_buf
+        h2d = 0
+        d2h = 0
+        launches = 0
+
+        def _emit(
+            stage: Literal["norm1", "mixer", "res1", "norm2", "ffn", "res2", "decoder_block"],
+            t_start: float,
+            r_start: int,
+            step_h2d: int,
+            step_d2h: int,
+        ) -> None:
+            if observer is not None:
+                observer.on_layer_event(
+                    LayerExecutionEvent(
+                        layer_idx=layer_idx,
+                        layer_type=layer_type,
+                        stage=stage,
+                        host_wall_ms=(time.perf_counter() - t_start) * 1000.0,
+                        h2d_bytes=step_h2d,
+                        d2h_bytes=step_d2h,
+                        launch_count=int(getattr(self._backend, "run_count", 0)) - r_start,
+                    )
+                )
+
+        # 1. Input RMSNorm
+        t_s = time.perf_counter()
+        r0 = int(getattr(self._backend, "run_count", 0))
+        _, r1 = self._mlp_norm.rmsnorm_zero_centered(
+            hidden_buf,
+            weights.norms.input_layernorm,
+            out=ws.normed,
+            valid_t=valid_tokens,
+            zero_centered=self._config.zero_centered_rmsnorm,
+            return_device_buffer=True,
+        )
+        s_h2d, s_d2h = int(r1.copy_bytes_h2d), int(r1.copy_bytes_d2h)
+        h2d += s_h2d
+        d2h += s_d2h
+        launches += int(getattr(self._backend, "run_count", 0)) - r0
+        _emit("norm1", t_s, r0, s_h2d, s_d2h)
+
+        # 2. Sequence Mixer (GDN or FullAttn)
+        t_s = time.perf_counter()
+        r0 = int(getattr(self._backend, "run_count", 0))
+        if layer_type == "linear_attention":
+            if not isinstance(weights, ResidentGdnLayerWeights):
+                raise TypeError(
+                    f"Layer {layer_idx} expects ResidentGdnLayerWeights, got {type(weights).__name__}"
+                )
+            if conv_state is None or recurrent_state is None:
+                raise ValueError("GDN layer execution requires conv_state and recurrent_state")
+            if physical_capacity == 1:
+                _, r2 = self._gdn_executor.forward_decode_step(
+                    ws.normed,
+                    weights.linear_attn,
+                    conv_state=conv_state,
+                    recurrent_state=recurrent_state,
+                    out_buf=ws.mixer_out,
+                    return_device_buffer=True,
+                )
+            else:
+                _, r2 = self._gdn_executor.forward_prefill_chunk(
+                    ws.normed,
+                    weights.linear_attn,
+                    conv_state=conv_state,
+                    recurrent_state=recurrent_state,
+                    out_buf=ws.mixer_out,
+                    return_device_buffer=True,
+                )
+        else:
+            if not isinstance(weights, ResidentAttnLayerWeights):
+                raise TypeError(
+                    f"Layer {layer_idx} expects ResidentAttnLayerWeights, got {type(weights).__name__}"
+                )
+            if k_cache is None or v_cache is None:
+                raise ValueError("FullAttn layer execution requires k_cache and v_cache")
+            attn = self._ensure_attn_runner()
+            if physical_capacity == 1:
+                _, r2 = attn.forward_decode_step(
+                    ws.normed,
+                    weights=weights.self_attn,
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    seq_pos=seq_pos,
+                    out_buf=ws.mixer_out,
+                    return_device_buffer=True,
+                )
+            else:
+                _, r2 = attn.forward_prefill(
+                    ws.normed,
+                    weights=weights.self_attn,
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    seq_pos=seq_pos,
+                    out_buf=ws.mixer_out,
+                    return_device_buffer=True,
+                )
+        s_h2d, s_d2h = int(r2.copy_bytes_h2d), int(r2.copy_bytes_d2h)
+        h2d += s_h2d
+        d2h += s_d2h
+        launches += int(getattr(self._backend, "run_count", 0)) - r0
+        _emit("mixer", t_s, r0, s_h2d, s_d2h)
+
+        # 3. First Residual Add
+        t_s = time.perf_counter()
+        r0 = int(getattr(self._backend, "run_count", 0))
+        _, r3 = self._mlp_norm.residual_add(
+            hidden_buf, ws.mixer_out, out=ws.residual, return_device_buffer=True
+        )
+        s_h2d, s_d2h = int(r3.copy_bytes_h2d), int(r3.copy_bytes_d2h)
+        h2d += s_h2d
+        d2h += s_d2h
+        launches += int(getattr(self._backend, "run_count", 0)) - r0
+        _emit("res1", t_s, r0, s_h2d, s_d2h)
+
+        # 4. Post-Attention RMSNorm
+        t_s = time.perf_counter()
+        r0 = int(getattr(self._backend, "run_count", 0))
+        _, r4 = self._mlp_norm.rmsnorm_zero_centered(
+            ws.residual,
+            weights.norms.post_attention_layernorm,
+            out=ws.normed,
+            valid_t=valid_tokens,
+            zero_centered=self._config.zero_centered_rmsnorm,
+            return_device_buffer=True,
+        )
+        s_h2d, s_d2h = int(r4.copy_bytes_h2d), int(r4.copy_bytes_d2h)
+        h2d += s_h2d
+        d2h += s_d2h
+        launches += int(getattr(self._backend, "run_count", 0)) - r0
+        _emit("norm2", t_s, r0, s_h2d, s_d2h)
+
+        # 5. SwiGLU MLP + Second Residual Add
+        if fuse_mlp_residual:
+            t_s = time.perf_counter()
+            r0 = int(getattr(self._backend, "run_count", 0))
+            _, r5 = self._mlp_norm.swiglu_mlp(
+                ws.normed,
+                weights.mlp,
+                residual=ws.residual,
+                out=target_out,
+                valid_t=valid_tokens,
+                return_device_buffer=True,
+            )
+            s_h2d, s_d2h = int(r5.copy_bytes_h2d), int(r5.copy_bytes_d2h)
+            h2d += s_h2d
+            d2h += s_d2h
+            launches += int(getattr(self._backend, "run_count", 0)) - r0
+            _emit("ffn", t_s, r0, s_h2d, s_d2h)
+        else:
+            t_s = time.perf_counter()
+            r0 = int(getattr(self._backend, "run_count", 0))
+            _, r5 = self._mlp_norm.swiglu_mlp(
+                ws.normed,
+                weights.mlp,
+                residual=None,
+                out=ws.mixer_out,
+                valid_t=valid_tokens,
+                return_device_buffer=True,
+            )
+            s_h2d, s_d2h = int(r5.copy_bytes_h2d), int(r5.copy_bytes_d2h)
+            h2d += s_h2d
+            d2h += s_d2h
+            launches += int(getattr(self._backend, "run_count", 0)) - r0
+            _emit("ffn", t_s, r0, s_h2d, s_d2h)
+
+            t_s = time.perf_counter()
+            r0 = int(getattr(self._backend, "run_count", 0))
+            _, r6 = self._mlp_norm.residual_add(
+                ws.residual, ws.mixer_out, out=target_out, return_device_buffer=True
+            )
+            s_h2d, s_d2h = int(r6.copy_bytes_h2d), int(r6.copy_bytes_d2h)
+            h2d += s_h2d
+            d2h += s_d2h
+            launches += int(getattr(self._backend, "run_count", 0)) - r0
+            _emit("res2", t_s, r0, s_h2d, s_d2h)
+
+        return target_out, h2d, d2h, launches
+
     def _run_gdn_decoder_block_device(
         self,
         hidden_buf: BufferHandle,
@@ -1614,72 +1836,19 @@ class PyPTODecoderLayerRunner:
         out_buf: BufferHandle | None = None,
     ) -> tuple[BufferHandle, int, int]:
         """Run one GDN Decoder Layer completely on device using distinct workspace handles."""
-        ws = self._ensure_activation_buffers(tokens)
-        target_out = hidden_buf if out_buf is None else out_buf
-        h2d = 0
-        d2h = 0
-
-        _, r1 = self._mlp_norm.rmsnorm_zero_centered(
+        out_h, h2d, d2h, _ = self._run_layer_block_device(
             hidden_buf,
-            weights.norms.input_layernorm,
-            out=ws.normed,
-            valid_t=tokens,
-            zero_centered=self._config.zero_centered_rmsnorm,
-            return_device_buffer=True,
+            layer_idx=0,
+            layer_type="linear_attention",
+            weights=weights,
+            conv_state=conv_state,
+            recurrent_state=recurrent_state,
+            valid_tokens=tokens,
+            physical_capacity=tokens,
+            out_buf=out_buf,
+            fuse_mlp_residual=False,
         )
-        h2d += int(r1.copy_bytes_h2d)
-        d2h += int(r1.copy_bytes_d2h)
-
-        if tokens == 1:
-            _, r2 = self._gdn_executor.forward_decode_step(
-                ws.normed,
-                weights.linear_attn,
-                conv_state=conv_state,
-                recurrent_state=recurrent_state,
-                out_buf=ws.mixer_out,
-                return_device_buffer=True,
-            )
-        else:
-            _, r2 = self._gdn_executor.forward_prefill_chunk(
-                ws.normed,
-                weights.linear_attn,
-                conv_state=conv_state,
-                recurrent_state=recurrent_state,
-                out_buf=ws.mixer_out,
-                return_device_buffer=True,
-            )
-        h2d += int(r2.copy_bytes_h2d)
-        d2h += int(r2.copy_bytes_d2h)
-
-        _, r3 = self._mlp_norm.residual_add(
-            hidden_buf, ws.mixer_out, out=ws.residual, return_device_buffer=True
-        )
-        h2d += int(r3.copy_bytes_h2d)
-        d2h += int(r3.copy_bytes_d2h)
-
-        _, r4 = self._mlp_norm.rmsnorm_zero_centered(
-            ws.residual,
-            weights.norms.post_attention_layernorm,
-            out=ws.normed,
-            valid_t=tokens,
-            zero_centered=self._config.zero_centered_rmsnorm,
-            return_device_buffer=True,
-        )
-        h2d += int(r4.copy_bytes_h2d)
-        d2h += int(r4.copy_bytes_d2h)
-
-        _, r5 = self._mlp_norm.swiglu_mlp(
-            ws.normed,
-            weights.mlp,
-            residual=ws.residual,
-            out=target_out,
-            valid_t=tokens,
-            return_device_buffer=True,
-        )
-        h2d += int(r5.copy_bytes_h2d)
-        d2h += int(r5.copy_bytes_d2h)
-
-        return target_out, h2d, d2h
+        return out_h, h2d, d2h
 
     def _run_attn_decoder_block_device(
         self,
@@ -1693,75 +1862,20 @@ class PyPTODecoderLayerRunner:
         out_buf: BufferHandle | None = None,
     ) -> tuple[BufferHandle, int, int]:
         """Run one Full Attention Decoder Layer completely on device using distinct handles."""
-        ws = self._ensure_activation_buffers(tokens)
-        attn = self._ensure_attn_runner()
-        target_out = hidden_buf if out_buf is None else out_buf
-        h2d = 0
-        d2h = 0
-
-        _, r1 = self._mlp_norm.rmsnorm_zero_centered(
+        out_h, h2d, d2h, _ = self._run_layer_block_device(
             hidden_buf,
-            weights.norms.input_layernorm,
-            out=ws.normed,
-            valid_t=tokens,
-            zero_centered=self._config.zero_centered_rmsnorm,
-            return_device_buffer=True,
+            layer_idx=0,
+            layer_type="full_attention",
+            weights=weights,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            seq_pos=seq_pos,
+            valid_tokens=tokens,
+            physical_capacity=tokens,
+            out_buf=out_buf,
+            fuse_mlp_residual=False,
         )
-        h2d += int(r1.copy_bytes_h2d)
-        d2h += int(r1.copy_bytes_d2h)
-
-        if tokens == 1:
-            _, r2 = attn.forward_decode_step(
-                ws.normed,
-                weights=weights.self_attn,
-                k_cache=k_cache,
-                v_cache=v_cache,
-                seq_pos=seq_pos,
-                out_buf=ws.mixer_out,
-                return_device_buffer=True,
-            )
-        else:
-            _, r2 = attn.forward_prefill(
-                ws.normed,
-                weights=weights.self_attn,
-                k_cache=k_cache,
-                v_cache=v_cache,
-                seq_pos=seq_pos,
-                out_buf=ws.mixer_out,
-                return_device_buffer=True,
-            )
-        h2d += int(r2.copy_bytes_h2d)
-        d2h += int(r2.copy_bytes_d2h)
-
-        _, r3 = self._mlp_norm.residual_add(
-            hidden_buf, ws.mixer_out, out=ws.residual, return_device_buffer=True
-        )
-        h2d += int(r3.copy_bytes_h2d)
-        d2h += int(r3.copy_bytes_d2h)
-
-        _, r4 = self._mlp_norm.rmsnorm_zero_centered(
-            ws.residual,
-            weights.norms.post_attention_layernorm,
-            out=ws.normed,
-            valid_t=tokens,
-            zero_centered=self._config.zero_centered_rmsnorm,
-            return_device_buffer=True,
-        )
-        h2d += int(r4.copy_bytes_h2d)
-        d2h += int(r4.copy_bytes_d2h)
-
-        _, r5 = self._mlp_norm.swiglu_mlp(
-            ws.normed,
-            weights.mlp,
-            residual=ws.residual,
-            out=target_out,
-            valid_t=tokens,
-            return_device_buffer=True,
-        )
-        h2d += int(r5.copy_bytes_h2d)
-        d2h += int(r5.copy_bytes_d2h)
-
-        return target_out, h2d, d2h
+        return out_h, h2d, d2h
 
     def run_gdn_layer_prefill(
         self,
@@ -2317,6 +2431,132 @@ class PyPTODecoderLayerRunner:
             )
             raise UnsupportedShapeError(state.invalid_reason)
 
+    def forward_layers_resident(
+        self,
+        x_buf: BufferHandle,
+        layers_weights: Sequence[ResidentGdnLayerWeights | ResidentAttnLayerWeights],
+        state: HybridDeviceState,
+        *,
+        valid_tokens: int,
+        physical_capacity: int,
+        out_buf: BufferHandle | None = None,
+        capture_layer_outputs: bool = False,
+        observer: DecoderLayerObserver | None = None,
+        fuse_mlp_residual: bool = False,
+    ) -> tuple[BufferHandle, dict[int, torch.Tensor] | None, ExecutionResult]:
+        """Run all hybrid decoder layers sequentially on device-resident buffers."""
+        self._require_open()
+        _validate_positive_int("physical_capacity", physical_capacity)
+        if physical_capacity not in (1, self._chunk_tokens):
+            raise UnsupportedShapeError(
+                f"physical_capacity must be 1 or {self._chunk_tokens}, got {physical_capacity}"
+            )
+        _validate_positive_int("valid_tokens", valid_tokens)
+        if valid_tokens > physical_capacity:
+            raise UnsupportedShapeError(
+                f"valid_tokens ({valid_tokens}) exceeds physical_capacity ({physical_capacity})"
+            )
+        if valid_tokens != physical_capacity:
+            raise UnsupportedShapeError(
+                f"PERF-R1 requires valid_tokens == physical_capacity ({physical_capacity}), "
+                f"got valid_tokens={valid_tokens}"
+            )
+        cfg = self._config
+        _validate_handle(x_buf, "x_buf", (physical_capacity, cfg.hidden_size), "bf16")
+        if out_buf is not None:
+            _validate_handle(out_buf, "out_buf", (physical_capacity, cfg.hidden_size), "bf16")
+
+        self._validate_layers_and_state(layers_weights, state, valid_tokens)
+
+        try:
+            t0 = time.perf_counter()
+            if physical_capacity == 1:
+                self.prepare_decode(max_seq=state.max_seq)
+            else:
+                self.prepare_prefill(max_seq=state.max_seq)
+            ws = self._ensure_activation_buffers(physical_capacity)
+            target_out = ws.hidden if out_buf is None else out_buf
+
+            cur_pos = state.seq_pos
+            cur_buf = target_out
+            inter_h2d = 0
+            inter_d2h = 0
+            capture_d2h = 0
+            total_launches = 0
+            captured: dict[int, torch.Tensor] | None = {} if capture_layer_outputs else None
+
+            for idx, (lt, lw) in enumerate(zip(state.layer_types, layers_weights)):
+                src_buf = x_buf if idx == 0 else cur_buf
+                if lt == "linear_attention":
+                    assert isinstance(lw, ResidentGdnLayerWeights)
+                    cur_buf, h2d, d2h, l_cnt = self._run_layer_block_device(
+                        src_buf,
+                        layer_idx=idx,
+                        layer_type="linear_attention",
+                        weights=lw,
+                        conv_state=state.gdn_conv_states[idx],
+                        recurrent_state=state.gdn_recurrent_states[idx],
+                        valid_tokens=valid_tokens,
+                        physical_capacity=physical_capacity,
+                        out_buf=target_out,
+                        observer=observer,
+                        fuse_mlp_residual=fuse_mlp_residual,
+                    )
+                else:
+                    assert isinstance(lw, ResidentAttnLayerWeights)
+                    cur_buf, h2d, d2h, l_cnt = self._run_layer_block_device(
+                        src_buf,
+                        layer_idx=idx,
+                        layer_type="full_attention",
+                        weights=lw,
+                        k_cache=state.attn_k_caches[idx],
+                        v_cache=state.attn_v_caches[idx],
+                        seq_pos=cur_pos,
+                        valid_tokens=valid_tokens,
+                        physical_capacity=physical_capacity,
+                        out_buf=target_out,
+                        observer=observer,
+                        fuse_mlp_residual=fuse_mlp_residual,
+                    )
+                inter_h2d += h2d
+                inter_d2h += d2h
+                total_launches += l_cnt
+                if observer is not None:
+                    observer.on_layer_output(idx, cur_buf)
+                if captured is not None:
+                    layer_out = to_host_torch_tensor(
+                        self._backend.copy_d2h(cur_buf),
+                        expected_shape=(physical_capacity, cfg.hidden_size),
+                        expected_dtype="bf16",
+                    )
+                    capture_d2h += int(layer_out.numel() * layer_out.element_size())
+                    captured[idx] = layer_out[:valid_tokens].detach().cpu().clone()
+
+            state.seq_pos += valid_tokens
+            stats = self._backend.stats()
+            return cur_buf, captured, ExecutionResult(
+                outputs={"out": cur_buf},
+                host_time_ms=(time.perf_counter() - t0) * 1000.0,
+                device_time_ms=None,
+                copy_bytes_h2d=inter_h2d,
+                copy_bytes_d2h=inter_d2h + capture_d2h,
+                metadata={
+                    "mode": "forward_layers_resident",
+                    "valid_tokens": valid_tokens,
+                    "physical_capacity": physical_capacity,
+                    "seq_pos": state.seq_pos,
+                    "layer_count": len(layers_weights),
+                    "host_launch_count": total_launches,
+                    "inter_layer_h2d_bytes": inter_h2d,
+                    "inter_layer_d2h_bytes": inter_d2h,
+                    "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
+                },
+            )
+        except Exception as exc:
+            state.is_valid = False
+            state.invalid_reason = f"{type(exc).__name__}: {exc}"
+            raise
+
     def _run_all_layers_device_step(
         self,
         hidden_buf: BufferHandle,
@@ -2333,23 +2573,29 @@ class PyPTODecoderLayerRunner:
         for idx, (lt, lw) in enumerate(zip(state.layer_types, layers_weights)):
             if lt == "linear_attention":
                 assert isinstance(lw, ResidentGdnLayerWeights)
-                cur, h2d, d2h = self._run_gdn_decoder_block_device(
+                cur, h2d, d2h, _ = self._run_layer_block_device(
                     cur,
-                    lw,
-                    state.gdn_conv_states[idx],
-                    state.gdn_recurrent_states[idx],
-                    tokens=tokens,
+                    layer_idx=idx,
+                    layer_type="linear_attention",
+                    weights=lw,
+                    conv_state=state.gdn_conv_states[idx],
+                    recurrent_state=state.gdn_recurrent_states[idx],
+                    valid_tokens=tokens,
+                    physical_capacity=tokens,
                     out_buf=cur,
                 )
             else:
                 assert isinstance(lw, ResidentAttnLayerWeights)
-                cur, h2d, d2h = self._run_attn_decoder_block_device(
+                cur, h2d, d2h, _ = self._run_layer_block_device(
                     cur,
-                    lw,
-                    state.attn_k_caches[idx],
-                    state.attn_v_caches[idx],
+                    layer_idx=idx,
+                    layer_type="full_attention",
+                    weights=lw,
+                    k_cache=state.attn_k_caches[idx],
+                    v_cache=state.attn_v_caches[idx],
                     seq_pos=seq_pos,
-                    tokens=tokens,
+                    valid_tokens=tokens,
+                    physical_capacity=tokens,
                     out_buf=cur,
                 )
             inter_h2d += h2d
@@ -2391,56 +2637,26 @@ class PyPTODecoderLayerRunner:
                         raise UnsupportedShapeError(
                             f"return_device_buffer=True requires T in (1, {ct}), got {seq_len}"
                         )
-                    self.prepare_decode(max_seq=state.max_seq) if seq_len == 1 else self.prepare_prefill(max_seq=state.max_seq)
-                    ws = self._ensure_activation_buffers(seq_len)
-                    # Copy into ws.hidden only if x is not already ws.hidden? No: run in-place on ws.hidden or x!
-                    # To keep caller's input BufferHandle untouched if desired, stage into ws.hidden if x != ws.hidden?
-                    # Actually, running directly from x into ws.hidden on layer 0 preserves caller's x AND avoids H2D!
-                    first_out = ws.hidden
-                    cur = first_out
-                    inter_h2d = 0
-                    inter_d2h = 0
-                    for idx, (lt, lw) in enumerate(zip(state.layer_types, layers_weights)):
-                        src_buf = x if idx == 0 else cur
-                        if lt == "linear_attention":
-                            assert isinstance(lw, ResidentGdnLayerWeights)
-                            cur, h2d, d2h = self._run_gdn_decoder_block_device(
-                                src_buf,
-                                lw,
-                                state.gdn_conv_states[idx],
-                                state.gdn_recurrent_states[idx],
-                                tokens=seq_len,
-                                out_buf=first_out,
-                            )
-                        else:
-                            assert isinstance(lw, ResidentAttnLayerWeights)
-                            cur, h2d, d2h = self._run_attn_decoder_block_device(
-                                src_buf,
-                                lw,
-                                state.attn_k_caches[idx],
-                                state.attn_v_caches[idx],
-                                seq_pos=state.seq_pos,
-                                tokens=seq_len,
-                                out_buf=first_out,
-                            )
-                        inter_h2d += h2d
-                        inter_d2h += d2h
-                    state.seq_pos += seq_len
-                    stats = self._backend.stats()
+                    cur, _, res = self.forward_layers_resident(
+                        x,
+                        layers_weights,
+                        state,
+                        valid_tokens=seq_len,
+                        physical_capacity=seq_len,
+                        out_buf=None,
+                        capture_layer_outputs=False,
+                        fuse_mlp_residual=False,
+                    )
+                    meta = dict(res.metadata)
+                    meta["mode"] = "layers_prefill"
+                    meta["seq_len"] = seq_len
                     return cur, ExecutionResult(
                         outputs={"out": cur},
                         host_time_ms=(time.perf_counter() - t0) * 1000.0,
                         device_time_ms=None,
-                        copy_bytes_h2d=inter_h2d,
-                        copy_bytes_d2h=inter_d2h,
-                        metadata={
-                            "mode": "layers_prefill",
-                            "seq_len": seq_len,
-                            "seq_pos": state.seq_pos,
-                            "inter_layer_h2d_bytes": inter_h2d,
-                            "inter_layer_d2h_bytes": inter_d2h,
-                            "aicpu_dlopen_count": int(stats.get("aicpu_dlopen_count", 0)),
-                        },
+                        copy_bytes_h2d=res.copy_bytes_h2d,
+                        copy_bytes_d2h=res.copy_bytes_d2h,
+                        metadata=meta,
                     )
                 host_x = to_host_torch_tensor(
                     self._backend.copy_d2h(x),
@@ -2463,7 +2679,6 @@ class PyPTODecoderLayerRunner:
             boundary_d2h = 0
             inter_h2d_total = 0
             inter_d2h_total = 0
-            cur_pos = state.seq_pos
 
             if full_end > 0:
                 ws_c = self._ensure_activation_buffers(ct)
@@ -2471,11 +2686,18 @@ class PyPTODecoderLayerRunner:
                     chunk_host = host_x[off : off + ct].contiguous()
                     self._backend.copy_h2d(ws_c.hidden, chunk_host)
                     boundary_h2d += int(chunk_host.numel() * chunk_host.element_size())
-                    out_b, ih2d, id2h = self._run_all_layers_device_step(
-                        ws_c.hidden, layers_weights, state, seq_pos=cur_pos, tokens=ct
+                    out_b, _, step_res = self.forward_layers_resident(
+                        ws_c.hidden,
+                        layers_weights,
+                        state,
+                        valid_tokens=ct,
+                        physical_capacity=ct,
+                        out_buf=ws_c.hidden,
+                        capture_layer_outputs=False,
+                        fuse_mlp_residual=False,
                     )
-                    inter_h2d_total += ih2d
-                    inter_d2h_total += id2h
+                    inter_h2d_total += int(step_res.metadata["inter_layer_h2d_bytes"])
+                    inter_d2h_total += int(step_res.metadata["inter_layer_d2h_bytes"])
                     out_t = to_host_torch_tensor(
                         self._backend.copy_d2h(out_b),
                         expected_shape=(ct, cfg.hidden_size),
@@ -2483,7 +2705,6 @@ class PyPTODecoderLayerRunner:
                     )
                     boundary_d2h += int(out_t.numel() * out_t.element_size())
                     chunks_out.append(out_t)
-                    cur_pos += ct
 
             if full_end < seq_len:
                 ws_1 = self._ensure_activation_buffers(1)
@@ -2491,11 +2712,18 @@ class PyPTODecoderLayerRunner:
                     tok_host = host_x[pos : pos + 1].contiguous()
                     self._backend.copy_h2d(ws_1.hidden, tok_host)
                     boundary_h2d += int(tok_host.numel() * tok_host.element_size())
-                    out_b, ih2d, id2h = self._run_all_layers_device_step(
-                        ws_1.hidden, layers_weights, state, seq_pos=cur_pos, tokens=1
+                    out_b, _, step_res = self.forward_layers_resident(
+                        ws_1.hidden,
+                        layers_weights,
+                        state,
+                        valid_tokens=1,
+                        physical_capacity=1,
+                        out_buf=ws_1.hidden,
+                        capture_layer_outputs=False,
+                        fuse_mlp_residual=False,
                     )
-                    inter_h2d_total += ih2d
-                    inter_d2h_total += id2h
+                    inter_h2d_total += int(step_res.metadata["inter_layer_h2d_bytes"])
+                    inter_d2h_total += int(step_res.metadata["inter_layer_d2h_bytes"])
                     out_t = to_host_torch_tensor(
                         self._backend.copy_d2h(out_b),
                         expected_shape=(1, cfg.hidden_size),
@@ -2503,9 +2731,7 @@ class PyPTODecoderLayerRunner:
                     )
                     boundary_d2h += int(out_t.numel() * out_t.element_size())
                     chunks_out.append(out_t)
-                    cur_pos += 1
 
-            state.seq_pos = cur_pos
             out_full = torch.cat(chunks_out, dim=0)
             stats = self._backend.stats()
             return out_full, ExecutionResult(
@@ -2557,36 +2783,19 @@ class PyPTODecoderLayerRunner:
                 first_in = ws_1.hidden
 
             t0 = time.perf_counter()
-            cur = ws_1.hidden
-            inter_h2d = 0
-            inter_d2h = 0
-            for idx, (lt, lw) in enumerate(zip(state.layer_types, layers_weights)):
-                src_buf = first_in if idx == 0 else cur
-                if lt == "linear_attention":
-                    assert isinstance(lw, ResidentGdnLayerWeights)
-                    cur, h2d, d2h = self._run_gdn_decoder_block_device(
-                        src_buf,
-                        lw,
-                        state.gdn_conv_states[idx],
-                        state.gdn_recurrent_states[idx],
-                        tokens=1,
-                        out_buf=ws_1.hidden,
-                    )
-                else:
-                    assert isinstance(lw, ResidentAttnLayerWeights)
-                    cur, h2d, d2h = self._run_attn_decoder_block_device(
-                        src_buf,
-                        lw,
-                        state.attn_k_caches[idx],
-                        state.attn_v_caches[idx],
-                        seq_pos=state.seq_pos,
-                        tokens=1,
-                        out_buf=ws_1.hidden,
-                    )
-                inter_h2d += h2d
-                inter_d2h += d2h
+            cur, _, step_res = self.forward_layers_resident(
+                first_in,
+                layers_weights,
+                state,
+                valid_tokens=1,
+                physical_capacity=1,
+                out_buf=ws_1.hidden,
+                capture_layer_outputs=False,
+                fuse_mlp_residual=False,
+            )
+            inter_h2d = int(step_res.metadata["inter_layer_h2d_bytes"])
+            inter_d2h = int(step_res.metadata["inter_layer_d2h_bytes"])
 
-            state.seq_pos += 1
             boundary_d2h = 0
             if return_device_buffer:
                 result_out: torch.Tensor | BufferHandle = cur
@@ -2646,7 +2855,9 @@ class PyPTODecoderLayerRunner:
 
 __all__ = [
     "DEFAULT_DECODER_CHUNK_TOKENS",
+    "DecoderLayerObserver",
     "HybridDeviceState",
+    "LayerExecutionEvent",
     "PyPTODecoderLayerRunner",
     "PyPTOGdnSharedExecutor",
     "ResidentAttnLayerWeights",

@@ -26,6 +26,7 @@ from ail.backends.pypto.checkpoint import (
 from ail.backends.pypto.decoder_layer import (
     DEFAULT_DECODER_CHUNK_TOKENS,
     HybridDeviceState,
+    LayerExecutionEvent,
     PyPTODecoderLayerRunner,
     _validate_resident_gdn_weights,
     alloc_decoder_layer_weights,
@@ -666,6 +667,58 @@ class _DecodeBreakdownAccumulator:
             self.last_step_ms = self.step_host_ms_series[-1]
             self.min_step_ms = min(self.min_step_ms, self.last_step_ms)
             self.max_step_ms = max(self.max_step_ms, self.last_step_ms)
+
+
+class _QwenRunnerLayerObserver:
+    """Lightweight `DecoderLayerObserver` aggregating stage wall time, launches, and [STRACE]."""
+
+    def __init__(self, backend: PyPTOBackend) -> None:
+        self._backend = backend
+        self._strace_on = backend.strace_active
+        self._last_strace = backend.strace_snapshot() if self._strace_on else None
+        self.t_gdn = 0.0
+        self.t_attn = 0.0
+        self.t_ffn = 0.0
+        self.t_norm_res = 0.0
+        self.s_gdn = StraceAggregate()
+        self.s_attn = StraceAggregate()
+        self.s_ffn = StraceAggregate()
+        self.s_norm_res = StraceAggregate()
+        self.l_gdn = 0
+        self.l_attn = 0
+        self.l_ffn = 0
+        self.l_norm_res = 0
+
+    def on_layer_event(self, event: LayerExecutionEvent) -> None:
+        delta_s: StraceAggregate | None = None
+        if self._strace_on:
+            cur_s = self._backend.strace_snapshot()
+            assert self._last_strace is not None
+            delta_s = cur_s.diff(self._last_strace)
+            self._last_strace = cur_s
+        if event.stage in ("norm1", "res1", "norm2", "res2"):
+            self.t_norm_res += event.host_wall_ms
+            self.l_norm_res += event.launch_count
+            if delta_s is not None:
+                self.s_norm_res = _add_strace_agg(self.s_norm_res, delta_s)
+        elif event.stage == "ffn":
+            self.t_ffn += event.host_wall_ms
+            self.l_ffn += event.launch_count
+            if delta_s is not None:
+                self.s_ffn = _add_strace_agg(self.s_ffn, delta_s)
+        elif event.layer_type == "linear_attention":
+            self.t_gdn += event.host_wall_ms
+            self.l_gdn += event.launch_count
+            if delta_s is not None:
+                self.s_gdn = _add_strace_agg(self.s_gdn, delta_s)
+        else:
+            self.t_attn += event.host_wall_ms
+            self.l_attn += event.launch_count
+            if delta_s is not None:
+                self.s_attn = _add_strace_agg(self.s_attn, delta_s)
+
+    def on_layer_output(self, layer_idx: int, out_buf: BufferHandle) -> None:
+        del layer_idx, out_buf
 
 
 class PyPTOQwen38Runner:
@@ -1316,28 +1369,11 @@ class PyPTOQwen38Runner:
 
         cfg = self._config
         mlp_norm = self._decoder_runner.mlp_norm_runner
-        gdn_exec = self._decoder_runner.gdn_executor
-        attn = self._decoder_runner.attn_runner
         ws = self._decoder_runner._ensure_activation_buffers(chunk_t)
         ids_buf = self._ensure_token_ids_buf(chunk_t)
 
-        t_gdn = 0.0
-        t_attn = 0.0
-        t_ffn = 0.0
-        t_norm_res = 0.0
         t_lm_emb = 0.0
-        inter_h2d = 0
-        inter_d2h = 0
-
-        s_gdn = StraceAggregate()
-        s_attn = StraceAggregate()
-        s_ffn = StraceAggregate()
-        s_norm_res = StraceAggregate()
         s_lm_emb = StraceAggregate()
-        l_gdn = 0
-        l_attn = 0
-        l_ffn = 0
-        l_norm_res = 0
         l_lm_emb = 0
 
         pre_stats = self._backend.stats()
@@ -1361,147 +1397,33 @@ class PyPTOQwen38Runner:
         if s0 is not None:
             s_lm_emb = _add_strace_agg(s_lm_emb, self._backend.strace_snapshot().diff(s0))
 
-        # 2. All 64 Decoder Layers strictly resident on device (`inter_layer h2d/d2h == 0`).
-        cur_buf = ws.hidden
-        cur_pos = state.seq_pos
-        captured: dict[int, torch.Tensor] | None = {} if capture_layer_outputs else None
-
-        for idx, (ltype, lw) in enumerate(zip(state.layer_types, weights.layers)):
-            t_s = time.perf_counter()
-            s0 = self._backend.strace_snapshot() if strace_on else None
-            r0 = self._backend.run_count
-            _, r_n1 = mlp_norm.rmsnorm_zero_centered(
-                cur_buf,
-                lw.norms.input_layernorm,
-                out=ws.normed,
-                valid_t=chunk_t,
-                zero_centered=cfg.zero_centered_rmsnorm,
-                return_device_buffer=True,
-            )
-            t_norm_res += (time.perf_counter() - t_s) * 1000.0
-            l_norm_res += self._backend.run_count - r0
-            if s0 is not None:
-                s_norm_res = _add_strace_agg(s_norm_res, self._backend.strace_snapshot().diff(s0))
-            inter_h2d += int(r_n1.copy_bytes_h2d)
-            inter_d2h += int(r_n1.copy_bytes_d2h)
-
-            t_s = time.perf_counter()
-            s0 = self._backend.strace_snapshot() if strace_on else None
-            r0 = self._backend.run_count
-            if ltype == "linear_attention":
-                if not isinstance(lw, ResidentGdnLayerWeights):
-                    raise TypeError(f"Layer {idx} expects ResidentGdnLayerWeights, got {type(lw).__name__}")
-                if chunk_t == 1:
-                    _, r_mix = gdn_exec.forward_decode_step(
-                        ws.normed,
-                        lw.linear_attn,
-                        conv_state=state.gdn_conv_states[idx],
-                        recurrent_state=state.gdn_recurrent_states[idx],
-                        out_buf=ws.mixer_out,
-                        return_device_buffer=True,
-                    )
-                else:
-                    _, r_mix = gdn_exec.forward_prefill_chunk(
-                        ws.normed,
-                        lw.linear_attn,
-                        conv_state=state.gdn_conv_states[idx],
-                        recurrent_state=state.gdn_recurrent_states[idx],
-                        out_buf=ws.mixer_out,
-                        return_device_buffer=True,
-                    )
-                t_gdn += (time.perf_counter() - t_s) * 1000.0
-                l_gdn += self._backend.run_count - r0
-                if s0 is not None:
-                    s_gdn = _add_strace_agg(s_gdn, self._backend.strace_snapshot().diff(s0))
-            else:
-                if not isinstance(lw, ResidentAttnLayerWeights):
-                    raise TypeError(f"Layer {idx} expects ResidentAttnLayerWeights, got {type(lw).__name__}")
-                if chunk_t == 1:
-                    _, r_mix = attn.forward_decode_step(
-                        ws.normed,
-                        weights=lw.self_attn,
-                        k_cache=state.attn_k_caches[idx],
-                        v_cache=state.attn_v_caches[idx],
-                        seq_pos=cur_pos,
-                        out_buf=ws.mixer_out,
-                        return_device_buffer=True,
-                    )
-                else:
-                    _, r_mix = attn.forward_prefill(
-                        ws.normed,
-                        weights=lw.self_attn,
-                        k_cache=state.attn_k_caches[idx],
-                        v_cache=state.attn_v_caches[idx],
-                        seq_pos=cur_pos,
-                        out_buf=ws.mixer_out,
-                        return_device_buffer=True,
-                    )
-                t_attn += (time.perf_counter() - t_s) * 1000.0
-                l_attn += self._backend.run_count - r0
-                if s0 is not None:
-                    s_attn = _add_strace_agg(s_attn, self._backend.strace_snapshot().diff(s0))
-            inter_h2d += int(r_mix.copy_bytes_h2d)
-            inter_d2h += int(r_mix.copy_bytes_d2h)
-
-            t_s = time.perf_counter()
-            s0 = self._backend.strace_snapshot() if strace_on else None
-            r0 = self._backend.run_count
-            _, r_res1 = mlp_norm.residual_add(
-                cur_buf, ws.mixer_out, out=ws.residual, return_device_buffer=True
-            )
-            _, r_n2 = mlp_norm.rmsnorm_zero_centered(
-                ws.residual,
-                lw.norms.post_attention_layernorm,
-                out=ws.normed,
-                valid_t=chunk_t,
-                zero_centered=cfg.zero_centered_rmsnorm,
-                return_device_buffer=True,
-            )
-            t_norm_res += (time.perf_counter() - t_s) * 1000.0
-            l_norm_res += self._backend.run_count - r0
-            if s0 is not None:
-                s_norm_res = _add_strace_agg(s_norm_res, self._backend.strace_snapshot().diff(s0))
-            inter_h2d += int(r_res1.copy_bytes_h2d) + int(r_n2.copy_bytes_h2d)
-            inter_d2h += int(r_res1.copy_bytes_d2h) + int(r_n2.copy_bytes_d2h)
-
-            t_s = time.perf_counter()
-            s0 = self._backend.strace_snapshot() if strace_on else None
-            r0 = self._backend.run_count
-            _, r_ffn = mlp_norm.swiglu_mlp(
-                ws.normed,
-                lw.mlp,
-                residual=None,
-                out=ws.mixer_out,
-                valid_t=chunk_t,
-                return_device_buffer=True,
-            )
-            t_ffn += (time.perf_counter() - t_s) * 1000.0
-            l_ffn += self._backend.run_count - r0
-            if s0 is not None:
-                s_ffn = _add_strace_agg(s_ffn, self._backend.strace_snapshot().diff(s0))
-            inter_h2d += int(r_ffn.copy_bytes_h2d)
-            inter_d2h += int(r_ffn.copy_bytes_d2h)
-
-            t_s = time.perf_counter()
-            s0 = self._backend.strace_snapshot() if strace_on else None
-            r0 = self._backend.run_count
-            _, r_res2 = mlp_norm.residual_add(
-                ws.residual, ws.mixer_out, out=cur_buf, return_device_buffer=True
-            )
-            t_norm_res += (time.perf_counter() - t_s) * 1000.0
-            l_norm_res += self._backend.run_count - r0
-            if s0 is not None:
-                s_norm_res = _add_strace_agg(s_norm_res, self._backend.strace_snapshot().diff(s0))
-            inter_h2d += int(r_res2.copy_bytes_h2d)
-            inter_d2h += int(r_res2.copy_bytes_d2h)
-
-            if captured is not None:
-                layer_out = self._backend.copy_d2h(cur_buf)
-                if not isinstance(layer_out, torch.Tensor):
-                    layer_out = torch.as_tensor(layer_out)
-                captured[idx] = layer_out.detach().cpu().clone()
-
-        state.seq_pos += chunk_t
+        # 2. All 64 Decoder Layers strictly resident on device via unified `forward_layers_resident`.
+        layer_obs = _QwenRunnerLayerObserver(self._backend)
+        cur_buf, captured, layer_res = self._decoder_runner.forward_layers_resident(
+            ws.hidden,
+            weights.layers,
+            state,
+            valid_tokens=chunk_t,
+            physical_capacity=chunk_t,
+            out_buf=ws.hidden,
+            capture_layer_outputs=capture_layer_outputs,
+            observer=layer_obs,
+            fuse_mlp_residual=False,
+        )
+        t_gdn = layer_obs.t_gdn
+        t_attn = layer_obs.t_attn
+        t_ffn = layer_obs.t_ffn
+        t_norm_res = layer_obs.t_norm_res
+        s_gdn = layer_obs.s_gdn
+        s_attn = layer_obs.s_attn
+        s_ffn = layer_obs.s_ffn
+        s_norm_res = layer_obs.s_norm_res
+        l_gdn = layer_obs.l_gdn
+        l_attn = layer_obs.l_attn
+        l_ffn = layer_obs.l_ffn
+        l_norm_res = layer_obs.l_norm_res
+        inter_h2d = int(layer_res.metadata["inter_layer_h2d_bytes"])
+        inter_d2h = int(layer_res.metadata["inter_layer_d2h_bytes"])
 
         # 3. Final RMSNorm + LM Head (only on requested rows).
         logits_out: torch.Tensor | None = None
