@@ -746,6 +746,7 @@ class PyPTOAttnRunner:
 
         h2d_bytes = 0
         d2h_bytes = 0
+        launch_count = 0
         chunk_outputs: list[torch.Tensor] = []
         last_exec_path = ""
         last_meta: dict[str, Any] = {}
@@ -804,6 +805,7 @@ class PyPTOAttnRunner:
                 )
             h2d_bytes += int(step_res.copy_bytes_h2d)
             d2h_bytes += int(step_res.copy_bytes_d2h)
+            launch_count += int(step_res.metadata.get("launch_count", 1 if self._use_composite else 6))
             last_exec_path = str(step_res.metadata.get("execution_path", ""))
             last_meta = step_res.metadata
 
@@ -837,6 +839,7 @@ class PyPTOAttnRunner:
                 "seq_pos_end": seq_pos + seq_len,
                 "chunk_tokens": ct,
                 "num_chunks": (seq_len + ct - 1) // ct,
+                "launch_count": launch_count,
                 "kv_proj_shared_program_id": last_meta.get("kv_proj_shared_program_id", ""),
                 "o_proj_program_id": last_meta.get("o_proj_program_id", ""),
                 "programs": last_meta.get("programs", ()),
@@ -971,6 +974,9 @@ class PyPTOAttnRunner:
                 "seq_len": 1,
                 "seq_pos": seq_pos,
                 "next_seq_pos": seq_pos + 1,
+                "launch_count": int(
+                    step_res.metadata.get("launch_count", 1 if self._use_composite else 6)
+                ),
                 "kv_proj_shared_program_id": step_res.metadata.get(
                     "kv_proj_shared_program_id", ""
                 ),

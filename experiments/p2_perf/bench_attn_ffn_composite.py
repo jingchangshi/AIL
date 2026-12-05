@@ -310,6 +310,16 @@ def _prepare_case(case_name: str, backend: PyPTOBackend, rt_name: str) -> _Prepa
             )
 
     progs = layer_exec.registered_programs()
+    is_gdn_prefill = (not is_dec) and case_name.startswith("gdn_decoder_layer")
+    launches_per_round = (
+        2 if (is_gdn_prefill and rt_name == "tensormap_and_ringbuffer") else 1
+    )
+    if is_gdn_prefill:
+        extra["gdn_prefill_granularity"] = (
+            "2-launch split (TMR single-scope race mitigation)"
+            if rt_name == "tensormap_and_ringbuffer"
+            else "1-launch single program"
+        )
 
     def _cleanup_layer() -> None:
         for b in bufs:
@@ -317,7 +327,7 @@ def _prepare_case(case_name: str, backend: PyPTOBackend, rt_name: str) -> _Prepa
                 backend.free_buffer(b)
         layer_exec.close()
 
-    return _PreparedBench(1, progs, run_fn, _cleanup_layer, extra)
+    return _PreparedBench(launches_per_round, progs, run_fn, _cleanup_layer, extra)
 
 
 def benchmark_case_runtime(
@@ -372,16 +382,10 @@ def benchmark_case_runtime(
 
         stats_summary = series.stats_dict()
         host_med = float(stats_summary["host_wall_us"]["median"])
-        dev_med = (
-            float(stats_summary["device_wall_us"]["median"])
-            if stats_summary.get("device_wall_us")
-            else None
-        )
-        aicore_med = (
-            float(stats_summary["aicore_wall_us"]["median"])
-            if stats_summary.get("aicore_wall_us")
-            else None
-        )
+        dev_stats = stats_summary.get("device_wall_us")
+        dev_med = float(dev_stats["median"]) if isinstance(dev_stats, dict) else None
+        aicore_stats = stats_summary.get("aicore_wall_us")
+        aicore_med = float(aicore_stats["median"]) if isinstance(aicore_stats, dict) else None
         aicore_util_pct = (
             round(100.0 * aicore_med / dev_med, 2)
             if (aicore_med is not None and dev_med and dev_med > 0.0)
@@ -467,9 +471,12 @@ def run_composite_benchmarks(
                 )
                 results.append(res)
                 t_info = res.get("timing_us", {})
-                hw = t_info.get("host_wall_us", {}).get("median") if t_info else None
-                dw = (t_info.get("device_wall_us") or {}).get("median") if t_info else None
-                aw = (t_info.get("aicore_wall_us") or {}).get("median") if t_info else None
+                hw_v = t_info.get("host_wall_us") if isinstance(t_info, dict) else None
+                dw_v = t_info.get("device_wall_us") if isinstance(t_info, dict) else None
+                aw_v = t_info.get("aicore_wall_us") if isinstance(t_info, dict) else None
+                hw = hw_v.get("median") if isinstance(hw_v, dict) else None
+                dw = dw_v.get("median") if isinstance(dw_v, dict) else None
+                aw = aw_v.get("median") if isinstance(aw_v, dict) else None
                 print(
                     f"R2_BENCH case={case_name} runtime={rt_name} status={res['status']} "
                     f"host_us={hw} dev_us={dw} aicore_us={aw}",

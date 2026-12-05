@@ -40,6 +40,7 @@ from ail.backends.pypto.layer_composite import (
     make_attn_decoder_layer_prefill_kernel,
     make_gdn_decoder_layer_decode_kernel,
     make_gdn_decoder_layer_prefill_kernel,
+    make_gdn_decoder_layer_prefill_split_kernels,
 )
 from ail.backends.pypto.mlp_norm import (
     PyPTOMlpNormRunner,
@@ -289,14 +290,38 @@ def _randn_bf16(shape: tuple[int, ...], *, seed: int, std: float = 0.2) -> torch
     return (torch.randn(shape, generator=gen, dtype=torch.float32) * std).to(torch.bfloat16)
 
 
-def _assert_frozen_thresholds(label: str, actual: torch.Tensor, golden: torch.Tensor) -> None:
-    metrics = eval_tensor_metrics(actual.float(), golden.float())
-    th = FROZEN_P2_THRESHOLDS
-    assert metrics["cos"] >= th.cos_min, f"{label}: cos={metrics['cos']:.6f} < {th.cos_min}"
-    assert metrics["rel_l2"] <= th.rel_l2_max, f"{label}: rel_l2={metrics['rel_l2']:.6f} > {th.rel_l2_max}"
-    assert metrics["max_abs"] <= th.max_abs_max, (
-        f"{label}: max_abs={metrics['max_abs']:.6f} > {th.max_abs_max}"
+def _assert_frozen_thresholds(
+    label: str, actual: torch.Tensor, golden: torch.Tensor, *, mode: str = "decode"
+) -> None:
+    t = FROZEN_P2_THRESHOLDS
+    if mode == "prefill":
+        max_rel_l2 = t.prefill_max_rel_l2
+        min_cos = t.prefill_min_cos
+    elif mode == "decode":
+        max_rel_l2 = t.decode_step_max_rel_l2
+        min_cos = t.decode_step_min_cos
+    elif mode == "multi_step":
+        max_rel_l2 = t.multi_step_max_rel_l2
+        min_cos = t.multi_step_min_cos
+    else:
+        raise ValueError(f"Unknown mode {mode!r}")
+    metrics = eval_tensor_metrics(
+        actual,
+        golden,
+        rtol=t.rtol,
+        atol=t.atol,
+        max_rel_l2=max_rel_l2,
+        min_cos_sim=min_cos,
+        max_mismatch_ratio=t.real_bf16_max_mismatch_ratio,
     )
+    print(
+        f"[R2_METRIC] {label} ({mode}): "
+        f"mismatch={metrics['mismatch_count']}/{metrics['numel']} "
+        f"(ratio={metrics['mismatch_ratio']:.6f}, limit={metrics['max_mismatch_ratio']:.6f}), "
+        f"rel_l2={metrics['rel_l2']:.6f}, cos_sim={metrics['cos_sim']:.8f}, max_abs={metrics['max_abs']:.6g}"
+    )
+    assert metrics["nan_inf_count"] == 0, f"{label}: NaN/Inf detected: {metrics}"
+    assert metrics["passed"] is True, f"{label} ({mode}) failed FROZEN_P2_THRESHOLDS: {metrics}"
 
 
 def test_r2_ast_hygiene_and_no_forbidden_imports() -> None:
@@ -514,6 +539,51 @@ def test_r2_cpu_compile_ptoas_all_composite_kernels(
         ),
         "layer_gdn_pre",
     )
+    cng_fn, df_fn = make_gdn_decoder_layer_prefill_split_kernels(cfg, chunk_tokens=ct)
+    _compile(
+        cng_fn,
+        (
+            torch.empty((ct, hs), dtype=torch.bfloat16), wn,
+            torch.empty((g.qkv_width, hs), dtype=torch.bfloat16),
+            torch.empty((g.value_width, hs), dtype=torch.bfloat16),
+            torch.empty((g.linear_num_value_heads, hs), dtype=torch.bfloat16),
+            torch.empty((g.linear_num_value_heads, hs), dtype=torch.bfloat16),
+            torch.empty((g.qkv_width, 1, g.linear_conv_kernel_dim), dtype=torch.bfloat16),
+            torch.empty((g.linear_num_value_heads,), dtype=torch.bfloat16),
+            torch.empty((g.linear_num_value_heads,), dtype=torch.bfloat16),
+            ct,
+            torch.empty((g.linear_conv_kernel_dim - 1, g.qkv_width), dtype=torch.float32),
+            torch.empty((ct, g.value_width), dtype=torch.bfloat16),
+            torch.empty((CHUNK_TILE, g.linear_num_key_heads, g.linear_key_head_dim), dtype=torch.float16),
+            torch.empty((CHUNK_TILE, g.linear_num_key_heads, g.linear_key_head_dim), dtype=torch.float16),
+            torch.empty((CHUNK_TILE, g.linear_num_value_heads, g.linear_value_head_dim), dtype=torch.float16),
+            torch.empty((g.linear_num_value_heads, CHUNK_TILE), dtype=torch.float32),
+            torch.empty((CHUNK_TILE, g.linear_num_value_heads), dtype=torch.float32),
+        ),
+        "layer_gdn_pre_cng",
+    )
+    _compile(
+        df_fn,
+        (
+            torch.empty((ct, hs), dtype=torch.bfloat16),
+            torch.empty((ct, g.value_width), dtype=torch.bfloat16),
+            torch.empty((CHUNK_TILE, g.linear_num_key_heads, g.linear_key_head_dim), dtype=torch.float16),
+            torch.empty((CHUNK_TILE, g.linear_num_key_heads, g.linear_key_head_dim), dtype=torch.float16),
+            torch.empty((CHUNK_TILE, g.linear_num_value_heads, g.linear_value_head_dim), dtype=torch.float16),
+            torch.empty((g.linear_num_value_heads, CHUNK_TILE), dtype=torch.float32),
+            torch.empty((CHUNK_TILE, g.linear_num_value_heads), dtype=torch.float32),
+            torch.empty((g.linear_value_head_dim,), dtype=torch.bfloat16),
+            torch.empty((hs, g.value_width), dtype=torch.bfloat16),
+            wn, wg, wu, wd,
+            torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float32),
+            torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float32),
+            torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float16),
+            torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float16),
+            torch.empty((g.linear_num_value_heads, g.linear_key_head_dim, g.linear_value_head_dim), dtype=torch.float32),
+            torch.empty((ct, hs), dtype=torch.bfloat16),
+        ),
+        "layer_gdn_pre_df",
+    )
 
 
 def test_r2_cpu_runner_callable_budgets_and_compatibility(
@@ -538,7 +608,7 @@ def test_r2_cpu_runner_callable_budgets_and_compatibility(
             assert attn_r.registered_program_count() == 2
             attn_r.close()
 
-            # Composite Layer Executor compiles <= 4 callables across all 64 layers!
+            # Composite Layer Executor compiles <= 5 callables across all 64 layers!
             layer_exec = PyPTOCompositeLayerExecutor(
                 backend,
                 cfg,
@@ -548,7 +618,8 @@ def test_r2_cpu_runner_callable_budgets_and_compatibility(
             )
             layer_exec.prepare(prefill=True, decode=True)
             progs = layer_exec.registered_programs()
-            assert len(progs) == 4
+            expected_layer_progs = 5 if runtime == "tensormap_and_ringbuffer" else 4
+            assert len(progs) == expected_layer_progs
             assert len(progs) <= TARGET_P2_PERF_CALLABLE_BUDGET
             layer_exec.close()
         finally:
@@ -582,7 +653,7 @@ def test_npu_r2_attn_ffn_and_decoder_layers_real_weights(tmp_path: Path) -> None
     assert isinstance(l3, AttnDecoderLayerWeights)
 
     cfg = QWEN3_8_27B_FULL_CONFIG
-    max_seq = 128
+    max_seq = 256
 
     for rt_name in RUNTIMES:
         backend = _make_npu_backend(evidence_dir, rt_name)
@@ -605,15 +676,17 @@ def test_npu_r2_attn_ffn_and_decoder_layers_real_weights(tmp_path: Path) -> None
 
             k_gold = torch.zeros((max_seq, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
             v_gold = torch.zeros((max_seq, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
-            out_pre_gold = full_attn_prefill(x_pre, l3.self_attn, cfg, k_cache=k_gold, v_cache=v_gold, seq_pos=0)
-            _assert_frozen_thresholds(f"attn_comp_prefill_valid19/{rt_name}", out_pre_npu, out_pre_gold)
+            out_pre_gold, k_gold, v_gold = full_attn_prefill(x_pre, l3.self_attn, cfg, k_cache=k_gold, v_cache=v_gold, seq_pos=0)
+            _assert_frozen_thresholds(
+                f"attn_comp_prefill_valid19/{rt_name}", out_pre_npu, out_pre_gold, mode="prefill"
+            )
 
             # Nonzero KV cache continuous decode step
             x_dec = _randn_bf16((1, cfg.hidden_size), seed=102, std=0.1)
             out_dec_npu, r_dec = attn_r.decode_step(slot, x_dec)
             assert int(r_dec.metadata.get("launch_count", 0)) == 1
             assert attn_r.registered_program_count() == 2
-            out_dec_gold = full_attn_decode_step(x_dec, l3.self_attn, cfg, k_cache=k_gold, v_cache=v_gold, seq_pos=19)
+            out_dec_gold, k_gold, v_gold = full_attn_decode_step(x_dec, l3.self_attn, cfg, k_cache=k_gold, v_cache=v_gold, seq_pos=19)
             _assert_frozen_thresholds(f"attn_comp_decode_pos19/{rt_name}", out_dec_npu, out_dec_gold)
             attn_r.close()
 
@@ -698,10 +771,13 @@ def test_npu_r2_attn_ffn_and_decoder_layers_real_weights(tmp_path: Path) -> None
                 out0_pre, r0_pre = exec_comp.run_gdn_layer_prefill_chunk(
                     x0_pre, rw0, conv_state=s0_c, recurrent_state=s0_r, valid_t=64
                 )
-                assert int(r0_pre.metadata.get("launch_count", 0)) == 1
+                expected_gdn_pre_launches = 2 if rt_name == "tensormap_and_ringbuffer" else 1
+                assert int(r0_pre.metadata.get("launch_count", 0)) == expected_gdn_pre_launches
                 assert isinstance(out0_pre, torch.Tensor)
-                g0_pre = gdn_decoder_layer_prefill(x0_pre, l0, cfg, s0_gold.gdn_states[0])
-                _assert_frozen_thresholds(f"layer0_gdn_prefill64/{rt_name}", out0_pre, g0_pre)
+                g0_pre, ns0_pre = gdn_decoder_layer_prefill(x0_pre, l0, cfg, s0_gold.gdn_state(0))
+                s0_gold.conv_states[0].copy_(ns0_pre.conv_state)
+                s0_gold.recurrent_states[0].copy_(ns0_pre.recurrent_state)
+                _assert_frozen_thresholds(f"layer0_gdn_prefill64/{rt_name}", out0_pre, g0_pre, mode="prefill")
 
                 x0_dec = _randn_bf16((1, cfg.hidden_size), seed=292, std=0.08)
                 out0_dec, r0_dec = exec_comp.run_gdn_layer_decode_step(
@@ -709,7 +785,9 @@ def test_npu_r2_attn_ffn_and_decoder_layers_real_weights(tmp_path: Path) -> None
                 )
                 assert int(r0_dec.metadata.get("launch_count", 0)) == 1
                 assert isinstance(out0_dec, torch.Tensor)
-                g0_dec = gdn_decoder_layer_decode_step(x0_dec, l0, cfg, s0_gold.gdn_states[0])
+                g0_dec, ns0_dec = gdn_decoder_layer_decode_step(x0_dec, l0, cfg, s0_gold.gdn_state(0))
+                s0_gold.conv_states[0].copy_(ns0_dec.conv_state)
+                s0_gold.recurrent_states[0].copy_(ns0_dec.recurrent_state)
                 _assert_frozen_thresholds(f"layer0_gdn_decode/{rt_name}", out0_dec, g0_dec)
                 backend.free_buffer(s0_c)
                 backend.free_buffer(s0_r)
@@ -724,10 +802,10 @@ def test_npu_r2_attn_ffn_and_decoder_layers_real_weights(tmp_path: Path) -> None
                 )
                 assert int(r3_pre.metadata.get("launch_count", 0)) == 1
                 assert isinstance(out3_pre, torch.Tensor)
-                g3_pre = attn_decoder_layer_prefill(
-                    x3_pre, l3, cfg, k_cache=s0_gold.attn_k_caches[3], v_cache=s0_gold.attn_v_caches[3], seq_pos=0
+                g3_pre, s0_gold.k_caches[3], s0_gold.v_caches[3] = attn_decoder_layer_prefill(
+                    x3_pre, l3, cfg, k_cache=s0_gold.k_caches[3], v_cache=s0_gold.v_caches[3], seq_pos=0
                 )
-                _assert_frozen_thresholds(f"layer3_attn_prefill64/{rt_name}", out3_pre, g3_pre)
+                _assert_frozen_thresholds(f"layer3_attn_prefill64/{rt_name}", out3_pre, g3_pre, mode="prefill")
 
                 x3_dec = _randn_bf16((1, cfg.hidden_size), seed=294, std=0.08)
                 out3_dec, r3_dec = exec_comp.run_attn_layer_decode_step(
@@ -735,8 +813,8 @@ def test_npu_r2_attn_ffn_and_decoder_layers_real_weights(tmp_path: Path) -> None
                 )
                 assert int(r3_dec.metadata.get("launch_count", 0)) == 1
                 assert isinstance(out3_dec, torch.Tensor)
-                g3_dec = attn_decoder_layer_decode_step(
-                    x3_dec, l3, cfg, k_cache=s0_gold.attn_k_caches[3], v_cache=s0_gold.attn_v_caches[3], seq_pos=64
+                g3_dec, s0_gold.k_caches[3], s0_gold.v_caches[3] = attn_decoder_layer_decode_step(
+                    x3_dec, l3, cfg, k_cache=s0_gold.k_caches[3], v_cache=s0_gold.v_caches[3], seq_pos=64
                 )
                 _assert_frozen_thresholds(f"layer3_attn_decode/{rt_name}", out3_dec, g3_dec)
                 backend.free_buffer(s3_k)
@@ -754,7 +832,8 @@ def test_npu_r2_attn_ffn_and_decoder_layers_real_weights(tmp_path: Path) -> None
                     valid_tokens=37,
                     physical_capacity=64,
                 )
-                assert int(r_llla_pre.metadata.get("launch_count", 0)) == 4
+                expected_llla_pre_launches = 7 if rt_name == "tensormap_and_ringbuffer" else 4
+                assert int(r_llla_pre.metadata.get("launch_count", 0)) == expected_llla_pre_launches
                 assert dev_state.seq_pos == 37
                 got_llla_pre = backend.copy_d2h(out_pre_b)[:37]
                 backend.free_buffer(in_pre_b)
@@ -763,18 +842,24 @@ def test_npu_r2_attn_ffn_and_decoder_layers_real_weights(tmp_path: Path) -> None
                 for idx in (0, 1, 2, 3):
                     lw = loaded[idx]
                     if isinstance(lw, GdnDecoderLayerWeights):
-                        g_cur = gdn_decoder_layer_prefill(g_cur, lw, cfg, gold_state.gdn_states[idx])
+                        g_cur, ns_pre = gdn_decoder_layer_prefill(
+                            g_cur, lw, cfg, gold_state.gdn_state(idx)
+                        )
+                        gold_state.conv_states[idx].copy_(ns_pre.conv_state)
+                        gold_state.recurrent_states[idx].copy_(ns_pre.recurrent_state)
                     else:
-                        g_cur = attn_decoder_layer_prefill(
+                        g_cur, gold_state.k_caches[idx], gold_state.v_caches[idx] = attn_decoder_layer_prefill(
                             g_cur,
                             lw,
                             cfg,
-                            k_cache=gold_state.attn_k_caches[idx],
-                            v_cache=gold_state.attn_v_caches[idx],
+                            k_cache=gold_state.k_caches[idx],
+                            v_cache=gold_state.v_caches[idx],
                             seq_pos=0,
                         )
                 gold_state.seq_pos = 37
-                _assert_frozen_thresholds(f"llla_prefill_valid37/{rt_name}", got_llla_pre, g_cur)
+                _assert_frozen_thresholds(
+                    f"llla_prefill_valid37/{rt_name}", got_llla_pre, g_cur, mode="prefill"
+                )
 
                 # 3b. Multi-step nonzero-state Decode (3 steps) across Real Layers 0-3 LLLA in 4 launches/step!
                 for step_i in range(3):
@@ -795,21 +880,30 @@ def test_npu_r2_attn_ffn_and_decoder_layers_real_weights(tmp_path: Path) -> None
                     for idx in (0, 1, 2, 3):
                         lw = loaded[idx]
                         if isinstance(lw, GdnDecoderLayerWeights):
-                            gs = gdn_decoder_layer_decode_step(gs, lw, cfg, gold_state.gdn_states[idx])
+                            gs, ns_dec = gdn_decoder_layer_decode_step(
+                                gs, lw, cfg, gold_state.gdn_state(idx)
+                            )
+                            gold_state.conv_states[idx].copy_(ns_dec.conv_state)
+                            gold_state.recurrent_states[idx].copy_(ns_dec.recurrent_state)
                         else:
-                            gs = attn_decoder_layer_decode_step(
-                                gs,
-                                lw,
-                                cfg,
-                                k_cache=gold_state.attn_k_caches[idx],
-                                v_cache=gold_state.attn_v_caches[idx],
-                                seq_pos=gold_state.seq_pos,
+                            gs, gold_state.k_caches[idx], gold_state.v_caches[idx] = (
+                                attn_decoder_layer_decode_step(
+                                    gs,
+                                    lw,
+                                    cfg,
+                                    k_cache=gold_state.k_caches[idx],
+                                    v_cache=gold_state.v_caches[idx],
+                                    seq_pos=gold_state.seq_pos,
+                                )
                             )
                     gold_state.seq_pos += 1
-                    _assert_frozen_thresholds(f"llla_decode_step{step_i}/{rt_name}", got_step, gs)
+                    _assert_frozen_thresholds(
+                        f"llla_decode_step{step_i}/{rt_name}", got_step, gs, mode="multi_step"
+                    )
 
                 # Callable budget check across Prefill+Decode
-                assert len(exec_comp.registered_programs()) == 4
+                expected_layer_progs = 5 if rt_name == "tensormap_and_ringbuffer" else 4
+                assert len(exec_comp.registered_programs()) == expected_layer_progs
             finally:
                 exec_comp.free_model_state(dev_state)
                 for rw in res_layers.values():

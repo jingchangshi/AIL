@@ -1,10 +1,16 @@
-"""Single-program full decoder layer composition for Ascend950 (P2-PERF).
+"""Composite full decoder layer execution for Ascend950 (P2-PERF).
 
 Collapses each complete GDN Decoder Layer (``in_norm + GDN + res1 + post_norm + FFN + res2``)
 and Full Attention Decoder Layer (``in_norm + Attn + res1 + post_norm + FFN + res2``) into a
 single multi-stage ``@pl.jit`` program per execution mode (``T=1`` Decode and ``T_chunk=64``
 Prefill with dynamic ``valid_t`` and ``seq_pos`` scalars), swapping per-layer ``BufferHandle``
-weights and state buffers across all 64 layers with zero recompilation (``<= 4`` callables total).
+weights and state buffers across all 64 layers with zero recompilation.
+
+On ``tensormap_and_ringbuffer``, GDN Decoder Layer Prefill uses a verified 2-program split
+(``conv_norm_gate`` -> ``delta_rule_ffn`` across resident HBM scratch tensors) because a
+single-program GDN prefill graph exposes a non-deterministic TMR runtime race across
+conv/norm/delta/FFN stages; ``percounter`` and ``host_build_graph`` execute GDN prefill
+deterministically in 1 launch, and Decode + FullAttn Prefill use 1 launch on all 3 runtimes.
 """
 
 from __future__ import annotations
@@ -1746,81 +1752,26 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
     return gdn_decoder_layer_decode
 
 
-def make_gdn_decoder_layer_prefill_kernel(
+def _make_gdn_prefill_delta_ops(
     cfg: Qwen38FullConfig,
     *,
-    chunk_tokens: int = ATTN_PREFILL_CHUNK_TOKENS,
-) -> Callable[..., object]:
-    """Build 1-launch @pl.jit DAG for GDN Decoder Layer Prefill chunks with runtime `valid_t`."""
+    chunk_tokens: int,
+) -> tuple[Callable[..., object], ...]:
+    """Build shared @pl.jit.inline GDN chunked delta-rule stages for layer prefill."""
     gdn_cfg = _validate_gdn_layer_a5_config(cfg)
-    _validate_positive_int("chunk_tokens", chunk_tokens)
-    if chunk_tokens > CHUNK_TILE or chunk_tokens % 16 != 0:
-        raise UnsupportedShapeError(
-            f"A5 composite GDN prefill requires chunk_tokens % 16 == 0 and <= {CHUNK_TILE}, got {chunk_tokens}"
-        )
-
-    hs = cfg.hidden_size
-    inter_dim = cfg.intermediate_size
-    eps_f = float(cfg.rms_norm_eps)
-    inv_hs = 1.0 / float(hs)
-    zero_centered = bool(cfg.zero_centered_rmsnorm)
-
     h_v = gdn_cfg.linear_num_value_heads
     hg = gdn_cfg.linear_num_key_heads
     grp = gdn_cfg.head_groups
     dk = gdn_cfg.linear_key_head_dim
     dv = gdn_cfg.linear_value_head_dim
-    qkv_w = gdn_cfg.qkv_width
     key_w = gdn_cfg.key_width
     val_w = gdn_cfg.value_width
-    k_conv = gdn_cfg.linear_conv_kernel_dim
-    hist_rows = k_conv - 1
-    inv_dv = 1.0 / float(dv)
-    scale_gdn = float(dk ** -0.5)
-
-    m_tile = min(64, chunk_tokens)
-    m_blocks = chunk_tokens // m_tile
-    k_hs = math.gcd(256, hs)
-    k_hs_steps = hs // k_hs
-    k_val = math.gcd(256, val_w)
-    k_val_steps = val_w // k_val
-    k_inter = math.gcd(256, inter_dim)
-    k_inter_steps = inter_dim // k_inter
-    n_qkv = math.gcd(128, qkv_w)
-    n_qkv_blocks = qkv_w // n_qkv
-    n_val = math.gcd(128, val_w)
-    n_val_blocks = val_w // n_val
-    n_hs = math.gcd(128, hs)
-    n_hs_blocks = hs // n_hs
-    n_inter = math.gcd(128, inter_dim)
-    n_inter_blocks = inter_dim // n_inter
-    h_ab_tile = 16
-    n_hv_16 = h_v // h_ab_tile
-    h_norm_tile = math.gcd(512, hs)
-    n_h_norm = hs // h_norm_tile
-    norm_row_tile = 16
-    n_norm_blk = chunk_tokens // norm_row_tile
-
     t_pad_gdn = CHUNK_TILE
     nchunk_delta = 1
     cumsum_group = 1
     dispatch_tokens = CHUNK_TILE
-    state_tile_conv = math.gcd(64, dk)
-    n_state_conv = qkv_w // state_tile_conv
-    ch_tile_conv = math.gcd(64, qkv_w)
-    tok_tile_conv = 16
-    n_tok_tiles_conv = chunk_tokens // tok_tile_conv
-    n_pad_tiles_conv = t_pad_gdn // tok_tile_conv
-    n_ch_blocks_conv = qkv_w // ch_tile_conv
-    k_align_conv = _ceil_align(k_conv, 16)
-    qk_rows_gdn = t_pad_gdn * hg
-    norm_row_tile_gdn = math.gcd(16, qk_rows_gdn)
-    norm_group_gdn = math.gcd(4, qk_rows_gdn // norm_row_tile_gdn)
-    norm_rows_tile_gdn = norm_row_tile_gdn * norm_group_gdn
     state_tile_delta = dk // _AIV_LANES
     a_width_delta = h_v * CHUNK_TILE
-    norm_tok_tile_gr = math.gcd(8, chunk_tokens)
-    n_gr_blk = chunk_tokens // norm_tok_tile_gr
 
     @pl.jit.inline
     def _chunk_cumsum(
@@ -2138,6 +2089,258 @@ def make_gdn_decoder_layer_prefill_kernel(
                         o_out = pl.assemble(o_out, pl.set_validshape(o_val, valid_rows, dv), [lane_t0, dv0])
         return o_out
 
+    return (_chunk_cumsum, _scaled_dot_kkt, _solve_tril, _wy_fast, _chunk_h, _chunk_o)
+
+
+def _make_gdn_prefill_tail_op(
+    cfg: Qwen38FullConfig,
+    *,
+    chunk_tokens: int,
+) -> Callable[..., object]:
+    """Build shared @pl.jit.inline GDN gated-norm + out_proj + res1 + post_norm + FFN + res2."""
+    gdn_cfg = _validate_gdn_layer_a5_config(cfg)
+    hs = cfg.hidden_size
+    inter_dim = cfg.intermediate_size
+    eps_f = float(cfg.rms_norm_eps)
+    inv_hs = 1.0 / float(hs)
+    zero_centered = bool(cfg.zero_centered_rmsnorm)
+    h_v = gdn_cfg.linear_num_value_heads
+    dv = gdn_cfg.linear_value_head_dim
+    val_w = gdn_cfg.value_width
+    inv_dv = 1.0 / float(dv)
+
+    m_tile = min(64, chunk_tokens)
+    m_blocks = chunk_tokens // m_tile
+    k_hs = math.gcd(256, hs)
+    k_hs_steps = hs // k_hs
+    k_val = math.gcd(256, val_w)
+    k_val_steps = val_w // k_val
+    k_inter = math.gcd(256, inter_dim)
+    k_inter_steps = inter_dim // k_inter
+    n_hs = math.gcd(128, hs)
+    n_hs_blocks = hs // n_hs
+    n_inter = math.gcd(128, inter_dim)
+    n_inter_blocks = inter_dim // n_inter
+    h_norm_tile = math.gcd(512, hs)
+    n_h_norm = hs // h_norm_tile
+    norm_row_tile = 16
+    n_norm_blk = chunk_tokens // norm_row_tile
+    norm_tok_tile_gr = math.gcd(8, chunk_tokens)
+    n_gr_blk = chunk_tokens // norm_tok_tile_gr
+
+    @pl.jit.inline
+    def _gdn_prefill_out_ffn(
+        x: pl.Tensor[[chunk_tokens, hs], pl.BF16],
+        gdn_o: pl.Tensor[[chunk_tokens, val_w], pl.BF16],
+        z_raw: pl.Tensor[[chunk_tokens, val_w], pl.BF16],
+        norm_w: pl.Tensor[[dv], pl.BF16],
+        w_out_proj: pl.Tensor[[hs, val_w], pl.BF16],
+        post_ln_w: pl.Tensor[[hs], pl.BF16],
+        w_gate: pl.Tensor[[inter_dim, hs], pl.BF16],
+        w_up: pl.Tensor[[inter_dim, hs], pl.BF16],
+        w_down: pl.Tensor[[hs, inter_dim], pl.BF16],
+        out: pl.Tensor[[chunk_tokens, hs], pl.BF16],
+    ) -> pl.Tensor[[chunk_tokens, hs], pl.BF16]:
+        gdn_y = pl.create_tensor([chunk_tokens, val_w], dtype=pl.BF16)
+        res1 = pl.create_tensor([chunk_tokens, hs], dtype=pl.BF16)
+        normed2 = pl.create_tensor([chunk_tokens, hs], dtype=pl.BF16)
+        ffn_act = pl.create_tensor([chunk_tokens, inter_dim], dtype=pl.BF16)
+
+        for blk in pl.spmd(n_gr_blk, name_hint="gdn_p_gated_rmsnorm"):
+            t0 = blk * norm_tok_tile_gr
+            w_gr = pl.cast(pl.reshape(norm_w[:], [1, dv]), target_type=pl.FP32)
+            for i in pl.pipeline(norm_tok_tile_gr, stage=2):
+                r0 = t0 + i
+                of = pl.reshape(pl.cast(gdn_o[r0 : r0 + 1, :], target_type=pl.FP32), [h_v, dv])
+                inv_rms_gr = pl.rsqrt(
+                    pl.add(pl.mul(pl.row_sum(pl.mul(of, of)), inv_dv), eps_f), high_precision=True
+                )
+                weighted = pl.col_expand_mul(pl.row_expand_mul(of, inv_rms_gr), w_gr)
+                zf = pl.reshape(pl.cast(z_raw[r0 : r0 + 1, :], target_type=pl.FP32), [h_v, dv])
+                gate_gr = pl.mul(zf, pl.recip(pl.add(pl.exp(pl.neg(zf)), 1.0), high_precision=True))
+                gdn_y[r0 : r0 + 1, :] = pl.reshape(
+                    pl.cast(pl.mul(weighted, gate_gr), target_type=pl.BF16, mode="rint"), [1, val_w]
+                )
+
+        for blk in pl.spmd(
+            m_blocks * n_hs_blocks,
+            name_hint="gdn_p_out_proj_res1",
+            optimizations=[pl.cross_core_slot(slot_num=1)],
+        ):
+            mb = blk // n_hs_blocks
+            nb = blk % n_hs_blocks
+            m0 = mb * m_tile
+            n0 = nb * n_hs
+            acc_o = pl.matmul(
+                gdn_y[m0 : m0 + m_tile, 0:k_val],
+                w_out_proj[n0 : n0 + n_hs, 0:k_val],
+                b_trans=True,
+                out_dtype=pl.FP32,
+            )
+            for kb in pl.pipeline(1, k_val_steps, stage=2):
+                k0 = kb * k_val
+                acc_o = pl.matmul_acc(
+                    acc_o,
+                    gdn_y[m0 : m0 + m_tile, k0 : k0 + k_val],
+                    w_out_proj[n0 : n0 + n_hs, k0 : k0 + k_val],
+                    b_trans=True,
+                )
+            rv1 = pl.cast(x[m0 : m0 + m_tile, n0 : n0 + n_hs], target_type=pl.FP32)
+            res1[m0 : m0 + m_tile, n0 : n0 + n_hs] = pl.cast(
+                pl.add(acc_o, rv1), target_type=pl.BF16, mode="rint"
+            )
+
+        post_w_2d = pl.reshape(post_ln_w, [1, hs])
+        for blk in pl.spmd(n_norm_blk, name_hint="gdn_p_post_norm"):
+            t0 = blk * norm_row_tile
+            sq_sum2 = pl.full([1, norm_row_tile], dtype=pl.FP32, value=0.0)
+            for hb in pl.range(n_h_norm):
+                h0 = hb * h_norm_tile
+                xf2 = pl.cast(res1[t0 : t0 + norm_row_tile, h0 : h0 + h_norm_tile], target_type=pl.FP32)
+                sq_sum2 = pl.add(sq_sum2, pl.reshape(pl.row_sum(pl.mul(xf2, xf2)), [1, norm_row_tile]))
+            inv_rms2 = pl.reshape(
+                pl.rsqrt(pl.add(pl.mul(sq_sum2, inv_hs), eps_f), high_precision=True),
+                [norm_row_tile, 1],
+            )
+            for hb in pl.range(n_h_norm):
+                h0 = hb * h_norm_tile
+                xf2 = pl.cast(res1[t0 : t0 + norm_row_tile, h0 : h0 + h_norm_tile], target_type=pl.FP32)
+                w2 = pl.cast(post_w_2d[0:1, h0 : h0 + h_norm_tile], target_type=pl.FP32)
+                if zero_centered:
+                    sc2 = pl.add(w2, 1.0)
+                else:
+                    sc2 = w2
+                normed2[t0 : t0 + norm_row_tile, h0 : h0 + h_norm_tile] = pl.cast(
+                    pl.col_expand_mul(pl.row_expand_mul(xf2, inv_rms2), sc2),
+                    target_type=pl.BF16,
+                    mode="rint",
+                )
+
+        for blk in pl.spmd(
+            m_blocks * n_inter_blocks,
+            name_hint="gdn_p_ffn_gu",
+            optimizations=[pl.cross_core_slot(slot_num=1)],
+        ):
+            mb = blk // n_inter_blocks
+            nb = blk % n_inter_blocks
+            m0 = mb * m_tile
+            n0 = nb * n_inter
+            xv0 = normed2[m0 : m0 + m_tile, 0:k_hs]
+            acc_g = pl.matmul(
+                xv0, w_gate[n0 : n0 + n_inter, 0:k_hs], b_trans=True, out_dtype=pl.FP32
+            )
+            acc_u = pl.matmul(
+                xv0, w_up[n0 : n0 + n_inter, 0:k_hs], b_trans=True, out_dtype=pl.FP32
+            )
+            for kb in pl.pipeline(1, k_hs_steps, stage=2):
+                k0 = kb * k_hs
+                xv = normed2[m0 : m0 + m_tile, k0 : k0 + k_hs]
+                acc_g = pl.matmul_acc(acc_g, xv, w_gate[n0 : n0 + n_inter, k0 : k0 + k_hs], b_trans=True)
+                acc_u = pl.matmul_acc(acc_u, xv, w_up[n0 : n0 + n_inter, k0 : k0 + k_hs], b_trans=True)
+            sig_ffn = pl.recip(pl.add(pl.exp(pl.neg(acc_g)), 1.0), high_precision=True)
+            ffn_act[m0 : m0 + m_tile, n0 : n0 + n_inter] = pl.cast(
+                pl.mul(pl.mul(acc_g, sig_ffn), acc_u), target_type=pl.BF16, mode="rint"
+            )
+
+        for blk in pl.spmd(
+            m_blocks * n_hs_blocks,
+            name_hint="gdn_p_ffn_down_res2",
+            optimizations=[pl.cross_core_slot(slot_num=1)],
+        ):
+            mb = blk // n_hs_blocks
+            nb = blk % n_hs_blocks
+            m0 = mb * m_tile
+            n0 = nb * n_hs
+            acc_d = pl.matmul(
+                ffn_act[m0 : m0 + m_tile, 0:k_inter],
+                w_down[n0 : n0 + n_hs, 0:k_inter],
+                b_trans=True,
+                out_dtype=pl.FP32,
+            )
+            for kb in pl.pipeline(1, k_inter_steps, stage=2):
+                k0 = kb * k_inter
+                acc_d = pl.matmul_acc(
+                    acc_d,
+                    ffn_act[m0 : m0 + m_tile, k0 : k0 + k_inter],
+                    w_down[n0 : n0 + n_hs, k0 : k0 + k_inter],
+                    b_trans=True,
+                )
+            rv2 = pl.cast(res1[m0 : m0 + m_tile, n0 : n0 + n_hs], target_type=pl.FP32)
+            out[m0 : m0 + m_tile, n0 : n0 + n_hs] = pl.cast(
+                pl.add(acc_d, rv2), target_type=pl.BF16, mode="rint"
+            )
+
+        return out
+
+    return _gdn_prefill_out_ffn
+
+
+def make_gdn_decoder_layer_prefill_kernel(
+    cfg: Qwen38FullConfig,
+    *,
+    chunk_tokens: int = ATTN_PREFILL_CHUNK_TOKENS,
+) -> Callable[..., object]:
+    """Build 1-launch @pl.jit DAG for GDN Decoder Layer Prefill chunks with runtime `valid_t`."""
+    gdn_cfg = _validate_gdn_layer_a5_config(cfg)
+    _validate_positive_int("chunk_tokens", chunk_tokens)
+    if chunk_tokens > CHUNK_TILE or chunk_tokens % 16 != 0:
+        raise UnsupportedShapeError(
+            f"A5 composite GDN prefill requires chunk_tokens % 16 == 0 and <= {CHUNK_TILE}, got {chunk_tokens}"
+        )
+
+    hs = cfg.hidden_size
+    inter_dim = cfg.intermediate_size
+    eps_f = float(cfg.rms_norm_eps)
+    inv_hs = 1.0 / float(hs)
+    zero_centered = bool(cfg.zero_centered_rmsnorm)
+
+    h_v = gdn_cfg.linear_num_value_heads
+    hg = gdn_cfg.linear_num_key_heads
+    dk = gdn_cfg.linear_key_head_dim
+    dv = gdn_cfg.linear_value_head_dim
+    qkv_w = gdn_cfg.qkv_width
+    key_w = gdn_cfg.key_width
+    val_w = gdn_cfg.value_width
+    k_conv = gdn_cfg.linear_conv_kernel_dim
+    hist_rows = k_conv - 1
+    scale_gdn = float(dk ** -0.5)
+
+    m_tile = min(64, chunk_tokens)
+    m_blocks = chunk_tokens // m_tile
+    k_hs = math.gcd(256, hs)
+    k_hs_steps = hs // k_hs
+    n_qkv = math.gcd(128, qkv_w)
+    n_qkv_blocks = qkv_w // n_qkv
+    n_val = math.gcd(128, val_w)
+    n_val_blocks = val_w // n_val
+    h_ab_tile = 16
+    n_hv_16 = h_v // h_ab_tile
+    h_norm_tile = math.gcd(512, hs)
+    n_h_norm = hs // h_norm_tile
+    norm_row_tile = 16
+    n_norm_blk = chunk_tokens // norm_row_tile
+
+    t_pad_gdn = CHUNK_TILE
+    nchunk_delta = 1
+    state_tile_conv = math.gcd(128, dk)
+    n_state_conv = qkv_w // state_tile_conv
+    ch_tile_conv = math.gcd(128, math.gcd(key_w, val_w))
+    tok_tile_conv = 16
+    n_tok_tiles_conv = chunk_tokens // tok_tile_conv
+    n_pad_tiles_conv = t_pad_gdn // tok_tile_conv
+    n_ch_blocks_conv = qkv_w // ch_tile_conv
+    k_align_conv = _ceil_align(k_conv, 16)
+    qk_rows_gdn = t_pad_gdn * hg
+    norm_row_tile_gdn = math.gcd(16, qk_rows_gdn)
+    norm_group_gdn = math.gcd(4, qk_rows_gdn // norm_row_tile_gdn)
+    norm_rows_tile_gdn = norm_row_tile_gdn * norm_group_gdn
+    a_width_delta = h_v * CHUNK_TILE
+
+    _chunk_cumsum, _scaled_dot_kkt, _solve_tril, _wy_fast, _chunk_h, _chunk_o = (
+        _make_gdn_prefill_delta_ops(cfg, chunk_tokens=chunk_tokens)
+    )
+    _gdn_prefill_out_ffn = _make_gdn_prefill_tail_op(cfg, chunk_tokens=chunk_tokens)
+
     @pl.jit
     def gdn_decoder_layer_prefill(
         x: pl.Tensor[[chunk_tokens, hs], pl.BF16],
@@ -2190,10 +2393,6 @@ def make_gdn_decoder_layer_prefill_kernel(
         state_snap = pl.create_tensor([nchunk_delta * h_v * dk, dv], dtype=pl.FP16)
         v_new = pl.create_tensor([t_pad_gdn, h_v, dv], dtype=pl.FP16)
         gdn_o = pl.create_tensor([chunk_tokens, val_w], dtype=pl.BF16)
-        gdn_y = pl.create_tensor([chunk_tokens, val_w], dtype=pl.BF16)
-        res1 = pl.create_tensor([chunk_tokens, hs], dtype=pl.BF16)
-        normed2 = pl.create_tensor([chunk_tokens, hs], dtype=pl.BF16)
-        ffn_act = pl.create_tensor([chunk_tokens, inter_dim], dtype=pl.BF16)
 
         in_w_2d = pl.reshape(in_ln_w, [1, hs])
         for blk in pl.spmd(n_norm_blk, name_hint="gdn_p_in_norm"):
@@ -2321,54 +2520,79 @@ def make_gdn_decoder_layer_prefill_kernel(
                     valid_t + jj : valid_t + jj + 1, c0 : c0 + state_tile_conv
                 ]
 
-        for blk in pl.spmd(n_ch_blocks_conv * n_pad_tiles_conv, name_hint="gdn_p_short_conv"):
-            ti = blk // n_ch_blocks_conv
-            cb = blk % n_ch_blocks_conv
-            t0 = ti * tok_tile_conv
+        for cb in pl.spmd(n_ch_blocks_conv, name_hint="gdn_p_short_conv"):
             c0 = cb * ch_tile_conv
-            if t0 < valid_t:
-                w_pad = pl.cast(
-                    pl.slice(
-                        w_2d,
-                        [ch_tile_conv, k_align_conv],
-                        [c0, 0],
-                        valid_shape=[ch_tile_conv, k_conv],
-                        pad_value=0,
-                        clamp=True,
-                    ),
-                    target_type=pl.FP32,
-                )
-                w_t = pl.transpose(w_pad, 0, 1)
-                acc_c = pl.full([tok_tile_conv, ch_tile_conv], dtype=pl.FP32, value=0.0)
-                for j in pl.unroll(k_conv):
-                    acc_c = pl.add(
-                        acc_c,
-                        pl.col_expand_mul(qkv_pad[t0 + j : t0 + j + tok_tile_conv, c0 : c0 + ch_tile_conv], w_t[j : j + 1, :]),
-                    )
-                y_tile = pl.div(acc_c, pl.add(pl.exp(pl.neg(acc_c)), 1.0))
-            else:
-                y_tile = pl.full([tok_tile_conv, ch_tile_conv], dtype=pl.FP32, value=0.0)
-
-            if c0 < key_w:
-                q_conv[t0 : t0 + tok_tile_conv, c0 : c0 + ch_tile_conv] = y_tile
-            elif c0 < 2 * key_w:
-                k_conv_t[t0 : t0 + tok_tile_conv, c0 - key_w : c0 - key_w + ch_tile_conv] = y_tile
-            else:
-                v_flat[t0 : t0 + tok_tile_conv, c0 - 2 * key_w : c0 - 2 * key_w + ch_tile_conv] = pl.cast(
-                    y_tile, target_type=pl.FP16, mode="rint"
-                )
-            if t0 < valid_t:
-                if t0 + tok_tile_conv > valid_t:
-                    z_ch_f32 = pl.full([1, ch_tile_conv], dtype=pl.FP32, value=0.0)
-                    z_ch_f16 = pl.full([1, ch_tile_conv], dtype=pl.FP16, value=0.0)
-                    for ii in pl.range(tok_tile_conv):
-                        if t0 + ii >= valid_t:
-                            if c0 < key_w:
-                                q_conv[t0 + ii : t0 + ii + 1, c0 : c0 + ch_tile_conv] = z_ch_f32
-                            elif c0 < 2 * key_w:
-                                k_conv_t[t0 + ii : t0 + ii + 1, c0 - key_w : c0 - key_w + ch_tile_conv] = z_ch_f32
-                            else:
-                                v_flat[t0 + ii : t0 + ii + 1, c0 - 2 * key_w : c0 - 2 * key_w + ch_tile_conv] = z_ch_f16
+            w_pad = pl.cast(
+                pl.slice(
+                    w_2d,
+                    [ch_tile_conv, k_align_conv],
+                    [c0, 0],
+                    valid_shape=[ch_tile_conv, k_conv],
+                    pad_value=0,
+                    clamp=True,
+                ),
+                target_type=pl.FP32,
+            )
+            w_t = pl.transpose(w_pad, 0, 1)
+            z_tile_f32 = pl.full([tok_tile_conv, ch_tile_conv], dtype=pl.FP32, value=0.0)
+            z_tile_f16 = pl.full([tok_tile_conv, ch_tile_conv], dtype=pl.FP16, value=0.0)
+            z_ch_f32 = pl.full([1, ch_tile_conv], dtype=pl.FP32, value=0.0)
+            z_ch_f16 = pl.full([1, ch_tile_conv], dtype=pl.FP16, value=0.0)
+            for ti in pl.range(n_pad_tiles_conv):
+                t0 = ti * tok_tile_conv
+                if t0 < valid_t:
+                    acc_c = pl.full([tok_tile_conv, ch_tile_conv], dtype=pl.FP32, value=0.0)
+                    for j in pl.unroll(k_conv):
+                        acc_c = pl.add(
+                            acc_c,
+                            pl.col_expand_mul(
+                                qkv_pad[t0 + j : t0 + j + tok_tile_conv, c0 : c0 + ch_tile_conv],
+                                w_t[j : j + 1, :],
+                            ),
+                        )
+                    y_tile = pl.div(acc_c, pl.add(pl.exp(pl.neg(acc_c)), 1.0))
+                    if t0 + tok_tile_conv <= valid_t:
+                        if c0 < key_w:
+                            q_conv[t0 : t0 + tok_tile_conv, c0 : c0 + ch_tile_conv] = y_tile
+                        elif c0 < 2 * key_w:
+                            k_conv_t[t0 : t0 + tok_tile_conv, c0 - key_w : c0 - key_w + ch_tile_conv] = y_tile
+                        else:
+                            v_flat[t0 : t0 + tok_tile_conv, c0 - 2 * key_w : c0 - 2 * key_w + ch_tile_conv] = pl.cast(
+                                y_tile, target_type=pl.FP16, mode="rint"
+                            )
+                    else:
+                        if c0 < key_w:
+                            for ii in pl.range(tok_tile_conv):
+                                if t0 + ii < valid_t:
+                                    q_conv[t0 + ii : t0 + ii + 1, c0 : c0 + ch_tile_conv] = y_tile[ii : ii + 1, :]
+                                else:
+                                    q_conv[t0 + ii : t0 + ii + 1, c0 : c0 + ch_tile_conv] = z_ch_f32
+                        elif c0 < 2 * key_w:
+                            for ii in pl.range(tok_tile_conv):
+                                if t0 + ii < valid_t:
+                                    k_conv_t[t0 + ii : t0 + ii + 1, c0 - key_w : c0 - key_w + ch_tile_conv] = y_tile[
+                                        ii : ii + 1, :
+                                    ]
+                                else:
+                                    k_conv_t[t0 + ii : t0 + ii + 1, c0 - key_w : c0 - key_w + ch_tile_conv] = z_ch_f32
+                        else:
+                            y_f16 = pl.cast(y_tile, target_type=pl.FP16, mode="rint")
+                            for ii in pl.range(tok_tile_conv):
+                                if t0 + ii < valid_t:
+                                    v_flat[t0 + ii : t0 + ii + 1, c0 - 2 * key_w : c0 - 2 * key_w + ch_tile_conv] = (
+                                        y_f16[ii : ii + 1, :]
+                                    )
+                                else:
+                                    v_flat[t0 + ii : t0 + ii + 1, c0 - 2 * key_w : c0 - 2 * key_w + ch_tile_conv] = (
+                                        z_ch_f16
+                                    )
+                else:
+                    if c0 < key_w:
+                        q_conv[t0 : t0 + tok_tile_conv, c0 : c0 + ch_tile_conv] = z_tile_f32
+                    elif c0 < 2 * key_w:
+                        k_conv_t[t0 : t0 + tok_tile_conv, c0 - key_w : c0 - key_w + ch_tile_conv] = z_tile_f32
+                    else:
+                        v_flat[t0 : t0 + tok_tile_conv, c0 - 2 * key_w : c0 - 2 * key_w + ch_tile_conv] = z_tile_f16
 
         qo_rows = pl.reshape(q_p, [qk_rows_gdn, dk])
         ko_rows = pl.reshape(k_p, [qk_rows_gdn, dk])
@@ -2425,134 +2649,415 @@ def make_gdn_decoder_layer_prefill_kernel(
             k_p, w_wy, u_wy, g_sum, state_snap, v_new, recurrent_state
         )
         gdn_o = _chunk_o(q_p, k_p, v_new, state_snap, g_sum, tril, gdn_o)
+        out = _gdn_prefill_out_ffn(
+            x, gdn_o, z_raw, norm_w, w_out_proj, post_ln_w, w_gate, w_up, w_down, out
+        )
 
-        for blk in pl.spmd(n_gr_blk, name_hint="gdn_p_gated_rmsnorm"):
-            t0 = blk * norm_tok_tile_gr
-            w_gr = pl.cast(pl.reshape(norm_w[:], [1, dv]), target_type=pl.FP32)
-            for i in pl.pipeline(norm_tok_tile_gr, stage=2):
-                r0 = t0 + i
-                of = pl.reshape(pl.cast(gdn_o[r0 : r0 + 1, :], target_type=pl.FP32), [h_v, dv])
-                inv_rms_gr = pl.rsqrt(
-                    pl.add(pl.mul(pl.row_sum(pl.mul(of, of)), inv_dv), eps_f), high_precision=True
-                )
-                weighted = pl.col_expand_mul(pl.row_expand_mul(of, inv_rms_gr), w_gr)
-                zf = pl.reshape(pl.cast(z_raw[r0 : r0 + 1, :], target_type=pl.FP32), [h_v, dv])
-                gate_gr = pl.mul(zf, pl.recip(pl.add(pl.exp(pl.neg(zf)), 1.0), high_precision=True))
-                gdn_y[r0 : r0 + 1, :] = pl.reshape(
-                    pl.cast(pl.mul(weighted, gate_gr), target_type=pl.BF16, mode="rint"), [1, val_w]
-                )
+        return conv_state, recurrent_state, out
 
-        for blk in pl.spmd(
-            m_blocks * n_hs_blocks,
-            name_hint="gdn_p_out_proj_res1",
-            optimizations=[pl.cross_core_slot(slot_num=1)],
-        ):
-            mb = blk // n_hs_blocks
-            nb = blk % n_hs_blocks
-            m0 = mb * m_tile
-            n0 = nb * n_hs
-            acc_o = pl.matmul(
-                gdn_y[m0 : m0 + m_tile, 0:k_val],
-                w_out_proj[n0 : n0 + n_hs, 0:k_val],
-                b_trans=True,
-                out_dtype=pl.FP32,
-            )
-            for kb in pl.pipeline(1, k_val_steps, stage=2):
-                k0 = kb * k_val
-                acc_o = pl.matmul_acc(
-                    acc_o,
-                    gdn_y[m0 : m0 + m_tile, k0 : k0 + k_val],
-                    w_out_proj[n0 : n0 + n_hs, k0 : k0 + k_val],
-                    b_trans=True,
-                )
-            rv1 = pl.cast(x[m0 : m0 + m_tile, n0 : n0 + n_hs], target_type=pl.FP32)
-            res1[m0 : m0 + m_tile, n0 : n0 + n_hs] = pl.cast(
-                pl.add(acc_o, rv1), target_type=pl.BF16, mode="rint"
-            )
+    return gdn_decoder_layer_prefill
 
-        post_w_2d = pl.reshape(post_ln_w, [1, hs])
-        for blk in pl.spmd(n_norm_blk, name_hint="gdn_p_post_norm"):
+
+def make_gdn_decoder_layer_prefill_split_kernels(
+    cfg: Qwen38FullConfig,
+    *,
+    chunk_tokens: int = ATTN_PREFILL_CHUNK_TOKENS,
+) -> tuple[Callable[..., object], Callable[..., object]]:
+    """Build verified 2-program GDN Decoder Layer Prefill kernels for TMR runtime."""
+    gdn_cfg = _validate_gdn_layer_a5_config(cfg)
+    _validate_positive_int("chunk_tokens", chunk_tokens)
+    if chunk_tokens > CHUNK_TILE or chunk_tokens % 16 != 0:
+        raise UnsupportedShapeError(
+            f"A5 composite GDN prefill requires chunk_tokens % 16 == 0 and <= {CHUNK_TILE}, got {chunk_tokens}"
+        )
+
+    hs = cfg.hidden_size
+    inter_dim = cfg.intermediate_size
+    eps_f = float(cfg.rms_norm_eps)
+    inv_hs = 1.0 / float(hs)
+    zero_centered = bool(cfg.zero_centered_rmsnorm)
+
+    h_v = gdn_cfg.linear_num_value_heads
+    hg = gdn_cfg.linear_num_key_heads
+    dk = gdn_cfg.linear_key_head_dim
+    dv = gdn_cfg.linear_value_head_dim
+    qkv_w = gdn_cfg.qkv_width
+    key_w = gdn_cfg.key_width
+    val_w = gdn_cfg.value_width
+    k_conv = gdn_cfg.linear_conv_kernel_dim
+    hist_rows = k_conv - 1
+    scale_gdn = float(dk ** -0.5)
+
+    m_tile = min(64, chunk_tokens)
+    m_blocks = chunk_tokens // m_tile
+    k_hs = math.gcd(256, hs)
+    k_hs_steps = hs // k_hs
+    n_qkv = math.gcd(128, qkv_w)
+    n_qkv_blocks = qkv_w // n_qkv
+    n_val = math.gcd(128, val_w)
+    n_val_blocks = val_w // n_val
+    h_ab_tile = 16
+    n_hv_16 = h_v // h_ab_tile
+    h_norm_tile = math.gcd(512, hs)
+    n_h_norm = hs // h_norm_tile
+    norm_row_tile = 16
+    n_norm_blk = chunk_tokens // norm_row_tile
+
+    t_pad_gdn = CHUNK_TILE
+    nchunk_delta = 1
+    state_tile_conv = math.gcd(128, dk)
+    n_state_conv = qkv_w // state_tile_conv
+    ch_tile_conv = math.gcd(128, math.gcd(key_w, val_w))
+    tok_tile_conv = 16
+    n_tok_tiles_conv = chunk_tokens // tok_tile_conv
+    n_pad_tiles_conv = t_pad_gdn // tok_tile_conv
+    n_ch_blocks_conv = qkv_w // ch_tile_conv
+    k_align_conv = _ceil_align(k_conv, 16)
+    qk_rows_gdn = t_pad_gdn * hg
+    norm_row_tile_gdn = math.gcd(16, qk_rows_gdn)
+    norm_group_gdn = math.gcd(4, qk_rows_gdn // norm_row_tile_gdn)
+    norm_rows_tile_gdn = norm_row_tile_gdn * norm_group_gdn
+    a_width_delta = h_v * CHUNK_TILE
+
+    _chunk_cumsum, _scaled_dot_kkt, _solve_tril, _wy_fast, _chunk_h, _chunk_o = (
+        _make_gdn_prefill_delta_ops(cfg, chunk_tokens=chunk_tokens)
+    )
+    _gdn_prefill_out_ffn = _make_gdn_prefill_tail_op(cfg, chunk_tokens=chunk_tokens)
+
+    @pl.jit
+    def gdn_layer_prefill_conv_norm_gate(
+        x: pl.Tensor[[chunk_tokens, hs], pl.BF16],
+        in_ln_w: pl.Tensor[[hs], pl.BF16],
+        w_qkv: pl.Tensor[[qkv_w, hs], pl.BF16],
+        w_z: pl.Tensor[[val_w, hs], pl.BF16],
+        w_a: pl.Tensor[[h_v, hs], pl.BF16],
+        w_b: pl.Tensor[[h_v, hs], pl.BF16],
+        conv1d_weight: pl.Tensor[[qkv_w, 1, k_conv], pl.BF16],
+        a_log: pl.Tensor[[h_v], pl.BF16],
+        dt_bias: pl.Tensor[[h_v], pl.BF16],
+        valid_t: pl.Scalar[pl.INT32],
+        conv_state: pl.InOut[pl.Tensor[[hist_rows, qkv_w], pl.FP32]],
+        z_raw: pl.Out[pl.Tensor[[chunk_tokens, val_w], pl.BF16]],
+        q_p: pl.Out[pl.Tensor[[t_pad_gdn, hg, dk], pl.FP16]],
+        k_p: pl.Out[pl.Tensor[[t_pad_gdn, hg, dk], pl.FP16]],
+        v_p: pl.Out[pl.Tensor[[t_pad_gdn, h_v, dv], pl.FP16]],
+        beta_p: pl.Out[pl.Tensor[[h_v, t_pad_gdn], pl.FP32]],
+        g_p: pl.Out[pl.Tensor[[t_pad_gdn, h_v], pl.FP32]],
+    ) -> tuple[
+        pl.Tensor[[hist_rows, qkv_w], pl.FP32],
+        pl.Tensor[[chunk_tokens, val_w], pl.BF16],
+        pl.Tensor[[t_pad_gdn, hg, dk], pl.FP16],
+        pl.Tensor[[t_pad_gdn, hg, dk], pl.FP16],
+        pl.Tensor[[t_pad_gdn, h_v, dv], pl.FP16],
+        pl.Tensor[[h_v, t_pad_gdn], pl.FP32],
+        pl.Tensor[[t_pad_gdn, h_v], pl.FP32],
+    ]:
+        normed = pl.create_tensor([chunk_tokens, hs], dtype=pl.BF16)
+        qkv_raw = pl.create_tensor([chunk_tokens, qkv_w], dtype=pl.BF16)
+        a_raw = pl.create_tensor([chunk_tokens, h_v], dtype=pl.BF16)
+        b_raw = pl.create_tensor([chunk_tokens, h_v], dtype=pl.BF16)
+        qkv_pad = pl.create_tensor([t_pad_gdn + hist_rows, qkv_w], dtype=pl.FP32)
+        q_conv = pl.create_tensor([t_pad_gdn, key_w], dtype=pl.FP32)
+        k_conv_t = pl.create_tensor([t_pad_gdn, key_w], dtype=pl.FP32)
+        beta_row_p = pl.create_tensor([t_pad_gdn, h_v], dtype=pl.FP32)
+
+        in_w_2d = pl.reshape(in_ln_w, [1, hs])
+        for blk in pl.spmd(n_norm_blk, name_hint="gdn_p1_in_norm"):
             t0 = blk * norm_row_tile
-            sq_sum2 = pl.full([1, norm_row_tile], dtype=pl.FP32, value=0.0)
+            sq_sum1 = pl.full([1, norm_row_tile], dtype=pl.FP32, value=0.0)
             for hb in pl.range(n_h_norm):
                 h0 = hb * h_norm_tile
-                xf2 = pl.cast(res1[t0 : t0 + norm_row_tile, h0 : h0 + h_norm_tile], target_type=pl.FP32)
-                sq_sum2 = pl.add(sq_sum2, pl.reshape(pl.row_sum(pl.mul(xf2, xf2)), [1, norm_row_tile]))
-            inv_rms2 = pl.reshape(
-                pl.rsqrt(pl.add(pl.mul(sq_sum2, inv_hs), eps_f), high_precision=True),
+                xf1 = pl.cast(x[t0 : t0 + norm_row_tile, h0 : h0 + h_norm_tile], target_type=pl.FP32)
+                sq_sum1 = pl.add(sq_sum1, pl.reshape(pl.row_sum(pl.mul(xf1, xf1)), [1, norm_row_tile]))
+            inv_rms1 = pl.reshape(
+                pl.rsqrt(pl.add(pl.mul(sq_sum1, inv_hs), eps_f), high_precision=True),
                 [norm_row_tile, 1],
             )
             for hb in pl.range(n_h_norm):
                 h0 = hb * h_norm_tile
-                xf2 = pl.cast(res1[t0 : t0 + norm_row_tile, h0 : h0 + h_norm_tile], target_type=pl.FP32)
-                w2 = pl.cast(post_w_2d[0:1, h0 : h0 + h_norm_tile], target_type=pl.FP32)
+                xf1 = pl.cast(x[t0 : t0 + norm_row_tile, h0 : h0 + h_norm_tile], target_type=pl.FP32)
+                w1 = pl.cast(in_w_2d[0:1, h0 : h0 + h_norm_tile], target_type=pl.FP32)
                 if zero_centered:
-                    sc2 = pl.add(w2, 1.0)
+                    sc1 = pl.add(w1, 1.0)
                 else:
-                    sc2 = w2
-                normed2[t0 : t0 + norm_row_tile, h0 : h0 + h_norm_tile] = pl.cast(
-                    pl.col_expand_mul(pl.row_expand_mul(xf2, inv_rms2), sc2),
+                    sc1 = w1
+                normed[t0 : t0 + norm_row_tile, h0 : h0 + h_norm_tile] = pl.cast(
+                    pl.col_expand_mul(pl.row_expand_mul(xf1, inv_rms1), sc1),
                     target_type=pl.BF16,
                     mode="rint",
                 )
 
         for blk in pl.spmd(
-            m_blocks * n_inter_blocks,
-            name_hint="gdn_p_ffn_gu",
+            m_blocks * n_qkv_blocks,
+            name_hint="gdn_p1_in_qkv",
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
-            mb = blk // n_inter_blocks
-            nb = blk % n_inter_blocks
+            mb = blk // n_qkv_blocks
+            nb = blk % n_qkv_blocks
             m0 = mb * m_tile
-            n0 = nb * n_inter
-            xv0 = normed2[m0 : m0 + m_tile, 0:k_hs]
-            acc_g = pl.matmul(
-                xv0, w_gate[n0 : n0 + n_inter, 0:k_hs], b_trans=True, out_dtype=pl.FP32
-            )
-            acc_u = pl.matmul(
-                xv0, w_up[n0 : n0 + n_inter, 0:k_hs], b_trans=True, out_dtype=pl.FP32
-            )
-            for kb in pl.pipeline(1, k_hs_steps, stage=2):
-                k0 = kb * k_hs
-                xv = normed2[m0 : m0 + m_tile, k0 : k0 + k_hs]
-                acc_g = pl.matmul_acc(acc_g, xv, w_gate[n0 : n0 + n_inter, k0 : k0 + k_hs], b_trans=True)
-                acc_u = pl.matmul_acc(acc_u, xv, w_up[n0 : n0 + n_inter, k0 : k0 + k_hs], b_trans=True)
-            sig_ffn = pl.recip(pl.add(pl.exp(pl.neg(acc_g)), 1.0), high_precision=True)
-            ffn_act[m0 : m0 + m_tile, n0 : n0 + n_inter] = pl.cast(
-                pl.mul(pl.mul(acc_g, sig_ffn), acc_u), target_type=pl.BF16, mode="rint"
-            )
-
-        for blk in pl.spmd(
-            m_blocks * n_hs_blocks,
-            name_hint="gdn_p_ffn_down_res2",
-            optimizations=[pl.cross_core_slot(slot_num=1)],
-        ):
-            mb = blk // n_hs_blocks
-            nb = blk % n_hs_blocks
-            m0 = mb * m_tile
-            n0 = nb * n_hs
-            acc_d = pl.matmul(
-                ffn_act[m0 : m0 + m_tile, 0:k_inter],
-                w_down[n0 : n0 + n_hs, 0:k_inter],
+            n0 = nb * n_qkv
+            acc_qkv = pl.matmul(
+                normed[m0 : m0 + m_tile, 0:k_hs],
+                w_qkv[n0 : n0 + n_qkv, 0:k_hs],
                 b_trans=True,
                 out_dtype=pl.FP32,
             )
-            for kb in pl.pipeline(1, k_inter_steps, stage=2):
-                k0 = kb * k_inter
-                acc_d = pl.matmul_acc(
-                    acc_d,
-                    ffn_act[m0 : m0 + m_tile, k0 : k0 + k_inter],
-                    w_down[n0 : n0 + n_hs, k0 : k0 + k_inter],
+            for kb in pl.pipeline(1, k_hs_steps, stage=2):
+                k0 = kb * k_hs
+                acc_qkv = pl.matmul_acc(
+                    acc_qkv,
+                    normed[m0 : m0 + m_tile, k0 : k0 + k_hs],
+                    w_qkv[n0 : n0 + n_qkv, k0 : k0 + k_hs],
                     b_trans=True,
                 )
-            rv2 = pl.cast(res1[m0 : m0 + m_tile, n0 : n0 + n_hs], target_type=pl.FP32)
-            out[m0 : m0 + m_tile, n0 : n0 + n_hs] = pl.cast(
-                pl.add(acc_d, rv2), target_type=pl.BF16, mode="rint"
+            qkv_raw[m0 : m0 + m_tile, n0 : n0 + n_qkv] = pl.cast(acc_qkv, pl.BF16, mode="rint")
+
+        for blk in pl.spmd(
+            m_blocks * n_val_blocks,
+            name_hint="gdn_p1_in_z",
+            optimizations=[pl.cross_core_slot(slot_num=1)],
+        ):
+            mb = blk // n_val_blocks
+            nb = blk % n_val_blocks
+            m0 = mb * m_tile
+            n0 = nb * n_val
+            acc_z = pl.matmul(
+                normed[m0 : m0 + m_tile, 0:k_hs],
+                w_z[n0 : n0 + n_val, 0:k_hs],
+                b_trans=True,
+                out_dtype=pl.FP32,
             )
+            for kb in pl.pipeline(1, k_hs_steps, stage=2):
+                k0 = kb * k_hs
+                acc_z = pl.matmul_acc(
+                    acc_z,
+                    normed[m0 : m0 + m_tile, k0 : k0 + k_hs],
+                    w_z[n0 : n0 + n_val, k0 : k0 + k_hs],
+                    b_trans=True,
+                )
+            z_raw[m0 : m0 + m_tile, n0 : n0 + n_val] = pl.cast(acc_z, pl.BF16, mode="rint")
 
-        return conv_state, recurrent_state, out
+        for blk in pl.spmd(
+            m_blocks * n_hv_16,
+            name_hint="gdn_p1_in_ab",
+            optimizations=[pl.cross_core_slot(slot_num=1)],
+        ):
+            mb = blk // n_hv_16
+            nb = blk % n_hv_16
+            m0 = mb * m_tile
+            n0 = nb * h_ab_tile
+            xv0 = normed[m0 : m0 + m_tile, 0:k_hs]
+            acc_a = pl.matmul(
+                xv0, w_a[n0 : n0 + h_ab_tile, 0:k_hs], b_trans=True, out_dtype=pl.FP32
+            )
+            acc_b = pl.matmul(
+                xv0, w_b[n0 : n0 + h_ab_tile, 0:k_hs], b_trans=True, out_dtype=pl.FP32
+            )
+            for kb in pl.pipeline(1, k_hs_steps, stage=2):
+                k0 = kb * k_hs
+                xv = normed[m0 : m0 + m_tile, k0 : k0 + k_hs]
+                acc_a = pl.matmul_acc(acc_a, xv, w_a[n0 : n0 + h_ab_tile, k0 : k0 + k_hs], b_trans=True)
+                acc_b = pl.matmul_acc(acc_b, xv, w_b[n0 : n0 + h_ab_tile, k0 : k0 + k_hs], b_trans=True)
+            a_raw[m0 : m0 + m_tile, n0 : n0 + h_ab_tile] = pl.cast(acc_a, pl.BF16, mode="rint")
+            b_raw[m0 : m0 + m_tile, n0 : n0 + h_ab_tile] = pl.cast(acc_b, pl.BF16, mode="rint")
 
-    return gdn_decoder_layer_prefill
+        v_flat = pl.reshape(v_p, [t_pad_gdn, val_w])
+        w_2d = pl.reshape(conv1d_weight, [qkv_w, k_conv])
+        for band in pl.spmd(n_state_conv, name_hint="gdn_p1_build_qkv_pad"):
+            c0 = band * state_tile_conv
+            qkv_pad[0:hist_rows, c0 : c0 + state_tile_conv] = conv_state[0:hist_rows, c0 : c0 + state_tile_conv]
+            for ti in pl.range(n_tok_tiles_conv):
+                r0 = ti * tok_tile_conv
+                if r0 + tok_tile_conv <= valid_t:
+                    qkv_pad[hist_rows + r0 : hist_rows + r0 + tok_tile_conv, c0 : c0 + state_tile_conv] = pl.cast(
+                        qkv_raw[r0 : r0 + tok_tile_conv, c0 : c0 + state_tile_conv], target_type=pl.FP32
+                    )
+                else:
+                    z1 = pl.full([1, state_tile_conv], dtype=pl.FP32, value=0.0)
+                    for ii in pl.range(tok_tile_conv):
+                        rr = r0 + ii
+                        if rr < valid_t:
+                            qkv_pad[hist_rows + rr : hist_rows + rr + 1, c0 : c0 + state_tile_conv] = pl.cast(
+                                qkv_raw[rr : rr + 1, c0 : c0 + state_tile_conv], target_type=pl.FP32
+                            )
+                        else:
+                            qkv_pad[hist_rows + rr : hist_rows + rr + 1, c0 : c0 + state_tile_conv] = z1
+            for jj in pl.range(hist_rows):
+                conv_state[jj : jj + 1, c0 : c0 + state_tile_conv] = qkv_pad[
+                    valid_t + jj : valid_t + jj + 1, c0 : c0 + state_tile_conv
+                ]
+
+        for cb in pl.spmd(n_ch_blocks_conv, name_hint="gdn_p1_short_conv"):
+            c0 = cb * ch_tile_conv
+            w_pad = pl.cast(
+                pl.slice(
+                    w_2d,
+                    [ch_tile_conv, k_align_conv],
+                    [c0, 0],
+                    valid_shape=[ch_tile_conv, k_conv],
+                    pad_value=0,
+                    clamp=True,
+                ),
+                target_type=pl.FP32,
+            )
+            w_t = pl.transpose(w_pad, 0, 1)
+            z_tile_f32 = pl.full([tok_tile_conv, ch_tile_conv], dtype=pl.FP32, value=0.0)
+            z_tile_f16 = pl.full([tok_tile_conv, ch_tile_conv], dtype=pl.FP16, value=0.0)
+            z_ch_f32 = pl.full([1, ch_tile_conv], dtype=pl.FP32, value=0.0)
+            z_ch_f16 = pl.full([1, ch_tile_conv], dtype=pl.FP16, value=0.0)
+            for ti in pl.range(n_pad_tiles_conv):
+                t0 = ti * tok_tile_conv
+                if t0 < valid_t:
+                    acc_c = pl.full([tok_tile_conv, ch_tile_conv], dtype=pl.FP32, value=0.0)
+                    for j in pl.unroll(k_conv):
+                        acc_c = pl.add(
+                            acc_c,
+                            pl.col_expand_mul(
+                                qkv_pad[t0 + j : t0 + j + tok_tile_conv, c0 : c0 + ch_tile_conv],
+                                w_t[j : j + 1, :],
+                            ),
+                        )
+                    y_tile = pl.div(acc_c, pl.add(pl.exp(pl.neg(acc_c)), 1.0))
+                    if t0 + tok_tile_conv <= valid_t:
+                        if c0 < key_w:
+                            q_conv[t0 : t0 + tok_tile_conv, c0 : c0 + ch_tile_conv] = y_tile
+                        elif c0 < 2 * key_w:
+                            k_conv_t[t0 : t0 + tok_tile_conv, c0 - key_w : c0 - key_w + ch_tile_conv] = y_tile
+                        else:
+                            v_flat[t0 : t0 + tok_tile_conv, c0 - 2 * key_w : c0 - 2 * key_w + ch_tile_conv] = pl.cast(
+                                y_tile, target_type=pl.FP16, mode="rint"
+                            )
+                    else:
+                        if c0 < key_w:
+                            for ii in pl.range(tok_tile_conv):
+                                if t0 + ii < valid_t:
+                                    q_conv[t0 + ii : t0 + ii + 1, c0 : c0 + ch_tile_conv] = y_tile[ii : ii + 1, :]
+                                else:
+                                    q_conv[t0 + ii : t0 + ii + 1, c0 : c0 + ch_tile_conv] = z_ch_f32
+                        elif c0 < 2 * key_w:
+                            for ii in pl.range(tok_tile_conv):
+                                if t0 + ii < valid_t:
+                                    k_conv_t[t0 + ii : t0 + ii + 1, c0 - key_w : c0 - key_w + ch_tile_conv] = y_tile[
+                                        ii : ii + 1, :
+                                    ]
+                                else:
+                                    k_conv_t[t0 + ii : t0 + ii + 1, c0 - key_w : c0 - key_w + ch_tile_conv] = z_ch_f32
+                        else:
+                            y_f16 = pl.cast(y_tile, target_type=pl.FP16, mode="rint")
+                            for ii in pl.range(tok_tile_conv):
+                                if t0 + ii < valid_t:
+                                    v_flat[t0 + ii : t0 + ii + 1, c0 - 2 * key_w : c0 - 2 * key_w + ch_tile_conv] = (
+                                        y_f16[ii : ii + 1, :]
+                                    )
+                                else:
+                                    v_flat[t0 + ii : t0 + ii + 1, c0 - 2 * key_w : c0 - 2 * key_w + ch_tile_conv] = (
+                                        z_ch_f16
+                                    )
+                else:
+                    if c0 < key_w:
+                        q_conv[t0 : t0 + tok_tile_conv, c0 : c0 + ch_tile_conv] = z_tile_f32
+                    elif c0 < 2 * key_w:
+                        k_conv_t[t0 : t0 + tok_tile_conv, c0 - key_w : c0 - key_w + ch_tile_conv] = z_tile_f32
+                    else:
+                        v_flat[t0 : t0 + tok_tile_conv, c0 - 2 * key_w : c0 - 2 * key_w + ch_tile_conv] = z_tile_f16
+
+        qo_rows = pl.reshape(q_p, [qk_rows_gdn, dk])
+        ko_rows = pl.reshape(k_p, [qk_rows_gdn, dk])
+        q_rows = pl.reshape(q_conv, [qk_rows_gdn, dk])
+        k_rows = pl.reshape(k_conv_t, [qk_rows_gdn, dk])
+        for blk in pl.spmd(qk_rows_gdn // norm_rows_tile_gdn, name_hint="gdn_p1_qk_norm"):
+            r00 = blk * norm_rows_tile_gdn
+            for i in pl.pipeline(norm_group_gdn, stage=2):
+                r0 = r00 + i * norm_row_tile_gdn
+                qf = q_rows[r0 : r0 + norm_row_tile_gdn, :]
+                q_inv = pl.rsqrt(pl.add(pl.row_sum(pl.mul(qf, qf)), eps_f), high_precision=True)
+                qo_rows[r0 : r0 + norm_row_tile_gdn, :] = pl.cast(
+                    pl.mul(pl.row_expand_mul(qf, q_inv), scale_gdn), target_type=pl.FP16, mode="rint"
+                )
+                kf = k_rows[r0 : r0 + norm_row_tile_gdn, :]
+                k_inv = pl.rsqrt(pl.add(pl.row_sum(pl.mul(kf, kf)), eps_f), high_precision=True)
+                ko_rows[r0 : r0 + norm_row_tile_gdn, :] = pl.cast(
+                    pl.row_expand_mul(kf, k_inv), target_type=pl.FP16, mode="rint"
+                )
+
+        for blk in pl.spmd(1, name_hint="gdn_p1_gate"):
+            if blk == 0:
+                log_row = pl.cast(pl.reshape(a_log[:], [1, h_v]), target_type=pl.FP32)
+                bias_row = pl.cast(pl.reshape(dt_bias[:], [1, h_v]), target_type=pl.FP32)
+                decay_row = pl.neg(pl.exp(log_row))
+                bf = pl.cast(
+                    pl.slice(b_raw, [CHUNK_TILE, h_v], [0, 0], valid_shape=[chunk_tokens, h_v], pad_value=0, clamp=True),
+                    target_type=pl.FP32,
+                )
+                af = pl.cast(
+                    pl.slice(a_raw, [CHUNK_TILE, h_v], [0, 0], valid_shape=[chunk_tokens, h_v], pad_value=0, clamp=True),
+                    target_type=pl.FP32,
+                )
+                beta_tile = pl.recip(pl.add(pl.exp(pl.neg(bf)), 1.0))
+                shifted = pl.col_expand_add(af, bias_row)
+                soft = pl.maximum(
+                    pl.log(pl.add(pl.exp(pl.minimum(shifted, _SOFTPLUS_LINEAR)), 1.0)), shifted
+                )
+                g_tile = pl.col_expand_mul(soft, decay_row)
+                beta_row_p[0:CHUNK_TILE, :] = beta_tile
+                g_p[0:CHUNK_TILE, :] = g_tile
+                z_g = pl.full([1, h_v], dtype=pl.FP32, value=0.0)
+                for rr in pl.range(CHUNK_TILE):
+                    if rr >= valid_t:
+                        g_p[rr : rr + 1, :] = z_g
+                        beta_row_p[rr : rr + 1, :] = z_g
+                beta_p[:, 0:CHUNK_TILE] = pl.transpose(beta_row_p[0:CHUNK_TILE, :], 0, 1)
+
+        return conv_state, z_raw, q_p, k_p, v_p, beta_p, g_p
+
+    @pl.jit
+    def gdn_layer_prefill_delta_ffn(
+        x: pl.Tensor[[chunk_tokens, hs], pl.BF16],
+        z_raw: pl.Tensor[[chunk_tokens, val_w], pl.BF16],
+        q_p: pl.Tensor[[t_pad_gdn, hg, dk], pl.FP16],
+        k_p: pl.Tensor[[t_pad_gdn, hg, dk], pl.FP16],
+        v_p: pl.Tensor[[t_pad_gdn, h_v, dv], pl.FP16],
+        beta_p: pl.Tensor[[h_v, t_pad_gdn], pl.FP32],
+        g_p: pl.Tensor[[t_pad_gdn, h_v], pl.FP32],
+        norm_w: pl.Tensor[[dv], pl.BF16],
+        w_out_proj: pl.Tensor[[hs, val_w], pl.BF16],
+        post_ln_w: pl.Tensor[[hs], pl.BF16],
+        w_gate: pl.Tensor[[inter_dim, hs], pl.BF16],
+        w_up: pl.Tensor[[inter_dim, hs], pl.BF16],
+        w_down: pl.Tensor[[hs, inter_dim], pl.BF16],
+        tril: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
+        mask_strict: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
+        eye: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
+        m_diag: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
+        recurrent_state: pl.InOut[pl.Tensor[[h_v, dk, dv], pl.FP32]],
+        out: pl.Out[pl.Tensor[[chunk_tokens, hs], pl.BF16]],
+    ) -> tuple[
+        pl.Tensor[[h_v, dk, dv], pl.FP32],
+        pl.Tensor[[chunk_tokens, hs], pl.BF16],
+    ]:
+        g_sum = pl.create_tensor([h_v, t_pad_gdn], dtype=pl.FP32)
+        a_mat = pl.create_tensor([t_pad_gdn, h_v, CHUNK_TILE], dtype=pl.FP16)
+        a_inv = pl.create_tensor([t_pad_gdn, h_v, CHUNK_TILE], dtype=pl.FP16)
+        w_wy = pl.create_tensor([t_pad_gdn, h_v, dk], dtype=pl.FP16)
+        u_wy = pl.create_tensor([t_pad_gdn, h_v, dv], dtype=pl.FP16)
+        state_snap = pl.create_tensor([nchunk_delta * h_v * dk, dv], dtype=pl.FP16)
+        v_new = pl.create_tensor([t_pad_gdn, h_v, dv], dtype=pl.FP16)
+        gdn_o = pl.create_tensor([chunk_tokens, val_w], dtype=pl.BF16)
+
+        g_sum = _chunk_cumsum(g_p, tril, g_sum)
+        a_mat = _scaled_dot_kkt(k_p, beta_p, g_sum, mask_strict, a_mat)
+        a_inv = _solve_tril(a_mat, eye, m_diag, a_inv)
+        w_wy, u_wy = _wy_fast(k_p, v_p, a_inv, beta_p, g_sum, w_wy, u_wy)
+        state_snap, v_new, recurrent_state = _chunk_h(
+            k_p, w_wy, u_wy, g_sum, state_snap, v_new, recurrent_state
+        )
+        gdn_o = _chunk_o(q_p, k_p, v_new, state_snap, g_sum, tril, gdn_o)
+        out = _gdn_prefill_out_ffn(
+            x, gdn_o, z_raw, norm_w, w_out_proj, post_ln_w, w_gate, w_up, w_down, out
+        )
+        return recurrent_state, out
+
+    return (gdn_layer_prefill_conv_norm_gate, gdn_layer_prefill_delta_ffn)
 
 
 @dataclass(frozen=True)
@@ -2565,14 +3070,30 @@ class _CompositeIOBuffers:
         return (self.hidden_a, self.hidden_b)
 
 
-class PyPTOCompositeLayerExecutor:
-    """Single-launch-per-layer composite Decoder Layer executor for Ascend950.
+@dataclass(frozen=True)
+class _GdnPrefillSplitBuffers:
+    tokens: int
+    z_raw: BufferHandle
+    q_p: BufferHandle
+    k_p: BufferHandle
+    v_p: BufferHandle
+    beta_p: BufferHandle
+    g_p: BufferHandle
 
-    Compiles and registers at most 4 reusable programs across all 64 layers:
-      - ``gdn_layer_decode`` (T=1 GDN layer)
-      - ``gdn_layer_prefill`` (T_chunk=64 GDN layer with runtime ``valid_t``)
-      - ``attn_layer_decode`` (T=1 FullAttn layer with runtime ``seq_pos``)
-      - ``attn_layer_prefill`` (T_chunk=64 FullAttn layer with runtime ``seq_pos``, ``valid_t``)
+    def all_handles(self) -> tuple[BufferHandle, ...]:
+        return (self.z_raw, self.q_p, self.k_p, self.v_p, self.beta_p, self.g_p)
+
+
+class PyPTOCompositeLayerExecutor:
+    """Composite full Decoder Layer executor for Ascend950.
+
+    Compiles and registers at most 5 reusable programs across all 64 layers:
+      - ``gdn_layer_decode`` (T=1 GDN layer, 1 launch on all runtimes)
+      - ``gdn_layer_prefill`` (T_chunk=64 GDN layer, 1 launch on ``percounter`` / ``host_build_graph``)
+      - ``gdn_layer_prefill_cng`` + ``gdn_layer_prefill_delta_ffn`` (verified 2-launch split
+        on ``tensormap_and_ringbuffer`` avoiding TMR's single-scope multi-stage race)
+      - ``attn_layer_decode`` (T=1 FullAttn layer with runtime ``seq_pos``, 1 launch on all runtimes)
+      - ``attn_layer_prefill`` (T_chunk=64 FullAttn layer with runtime ``seq_pos``, ``valid_t``, 1 launch)
     """
 
     def __init__(
@@ -2623,8 +3144,11 @@ class PyPTOCompositeLayerExecutor:
         self._inv_freq: BufferHandle | None = None
         self._gdn_constants: tuple[BufferHandle, BufferHandle, BufferHandle, BufferHandle] | None = None
         self._io_buffers: dict[int, _CompositeIOBuffers] = {}
+        self._gdn_split_buffers: _GdnPrefillSplitBuffers | None = None
         self._gdn_decode_prog: CompiledProgramHandle | None = None
         self._gdn_prefill_prog: CompiledProgramHandle | None = None
+        self._gdn_prefill_cng_prog: CompiledProgramHandle | None = None
+        self._gdn_prefill_df_prog: CompiledProgramHandle | None = None
         self._attn_decode_prog: CompiledProgramHandle | None = None
         self._attn_prefill_prog: CompiledProgramHandle | None = None
 
@@ -2843,6 +3367,130 @@ class PyPTOCompositeLayerExecutor:
         self._gdn_prefill_prog = handle
         return handle
 
+    def _ensure_gdn_prefill_split_buffers(self) -> _GdnPrefillSplitBuffers:
+        cached = self._gdn_split_buffers
+        if cached is not None and cached.tokens == self._chunk_tokens and all(
+            h.is_valid for h in cached.all_handles()
+        ):
+            return cached
+        c = self._config
+        g = c.gdn_config
+        ct = self._chunk_tokens
+        specs = (
+            BufferSpec((ct, g.value_width), "bf16", "io"),
+            BufferSpec((CHUNK_TILE, g.linear_num_key_heads, g.linear_key_head_dim), "fp16", "io"),
+            BufferSpec((CHUNK_TILE, g.linear_num_key_heads, g.linear_key_head_dim), "fp16", "io"),
+            BufferSpec((CHUNK_TILE, g.linear_num_value_heads, g.linear_value_head_dim), "fp16", "io"),
+            BufferSpec((g.linear_num_value_heads, CHUNK_TILE), "fp32", "io"),
+            BufferSpec((CHUNK_TILE, g.linear_num_value_heads), "fp32", "io"),
+        )
+        allocated: list[BufferHandle] = []
+        try:
+            for sp in specs:
+                allocated.append(self._backend.alloc_buffer(sp, slot_id=0))
+            bufs = _GdnPrefillSplitBuffers(
+                tokens=ct,
+                z_raw=allocated[0],
+                q_p=allocated[1],
+                k_p=allocated[2],
+                v_p=allocated[3],
+                beta_p=allocated[4],
+                g_p=allocated[5],
+            )
+            self._gdn_split_buffers = bufs
+            return bufs
+        except Exception:
+            for h in allocated:
+                if h.is_valid:
+                    try:
+                        self._backend.free_buffer(h)
+                    except Exception:
+                        pass
+            raise
+
+    def _ensure_gdn_prefill_split_progs(
+        self,
+    ) -> tuple[CompiledProgramHandle, CompiledProgramHandle]:
+        p1 = self._gdn_prefill_cng_prog
+        p2 = self._gdn_prefill_df_prog
+        if p1 is not None and p1.is_registered and p2 is not None and p2.is_registered:
+            return (p1, p2)
+        c = self._config
+        g = c.gdn_config
+        ct = self._chunk_tokens
+        tag = _config_tag(c)
+        hs, inter = c.hidden_size, c.intermediate_size
+        hv, hg = g.linear_num_value_heads, g.linear_num_key_heads
+        dk, dv = g.linear_key_head_dim, g.linear_value_head_dim
+        qkv_w, val_w = g.qkv_width, g.value_width
+        kc = g.linear_conv_kernel_dim
+        cng_fn, df_fn = make_gdn_decoder_layer_prefill_split_kernels(c, chunk_tokens=ct)
+        spec1 = ProgramSpec(
+            program_id=f"comp_gdn_layer_prefill_cng_{tag}_ct{ct}_rt_{self._runtime}",
+            kernel_name="gdn_layer_prefill_conv_norm_gate",
+            dtype="bf16",
+            shape_bucket=(ct, hs, inter),
+            extra_key=(f"rt={self._runtime}", f"ct={ct}", "comp_gdn_layer_prefill_cng"),
+        )
+        spec2 = ProgramSpec(
+            program_id=f"comp_gdn_layer_prefill_df_{tag}_ct{ct}_rt_{self._runtime}",
+            kernel_name="gdn_layer_prefill_delta_ffn",
+            dtype="bf16",
+            shape_bucket=(ct, hs, inter),
+            extra_key=(f"rt={self._runtime}", f"ct={ct}", "comp_gdn_layer_prefill_df"),
+        )
+        h1 = self._get_or_compile(
+            spec1,
+            lambda: cng_fn,
+            lambda: (
+                torch.empty((ct, hs), dtype=torch.bfloat16),
+                torch.empty((hs,), dtype=torch.bfloat16),
+                torch.empty((qkv_w, hs), dtype=torch.bfloat16),
+                torch.empty((val_w, hs), dtype=torch.bfloat16),
+                torch.empty((hv, hs), dtype=torch.bfloat16),
+                torch.empty((hv, hs), dtype=torch.bfloat16),
+                torch.empty((qkv_w, 1, kc), dtype=torch.bfloat16),
+                torch.empty((hv,), dtype=torch.bfloat16),
+                torch.empty((hv,), dtype=torch.bfloat16),
+                ct,
+                torch.empty((kc - 1, qkv_w), dtype=torch.float32),
+                torch.empty((ct, val_w), dtype=torch.bfloat16),
+                torch.empty((CHUNK_TILE, hg, dk), dtype=torch.float16),
+                torch.empty((CHUNK_TILE, hg, dk), dtype=torch.float16),
+                torch.empty((CHUNK_TILE, hv, dv), dtype=torch.float16),
+                torch.empty((hv, CHUNK_TILE), dtype=torch.float32),
+                torch.empty((CHUNK_TILE, hv), dtype=torch.float32),
+            ),
+        )
+        h2 = self._get_or_compile(
+            spec2,
+            lambda: df_fn,
+            lambda: (
+                torch.empty((ct, hs), dtype=torch.bfloat16),
+                torch.empty((ct, val_w), dtype=torch.bfloat16),
+                torch.empty((CHUNK_TILE, hg, dk), dtype=torch.float16),
+                torch.empty((CHUNK_TILE, hg, dk), dtype=torch.float16),
+                torch.empty((CHUNK_TILE, hv, dv), dtype=torch.float16),
+                torch.empty((hv, CHUNK_TILE), dtype=torch.float32),
+                torch.empty((CHUNK_TILE, hv), dtype=torch.float32),
+                torch.empty((dv,), dtype=torch.bfloat16),
+                torch.empty((hs, val_w), dtype=torch.bfloat16),
+                torch.empty((hs,), dtype=torch.bfloat16),
+                torch.empty((inter, hs), dtype=torch.bfloat16),
+                torch.empty((inter, hs), dtype=torch.bfloat16),
+                torch.empty((hs, inter), dtype=torch.bfloat16),
+                torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float32),
+                torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float32),
+                torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float16),
+                torch.empty((CHUNK_TILE, CHUNK_TILE), dtype=torch.float16),
+                torch.empty((hv, dk, dv), dtype=torch.float32),
+                torch.empty((ct, hs), dtype=torch.bfloat16),
+            ),
+        )
+        self._gdn_prefill_cng_prog = h1
+        self._gdn_prefill_df_prog = h2
+        return (h1, h2)
+
     def _ensure_attn_decode_prog(self) -> CompiledProgramHandle:
         if self._attn_decode_prog is not None and self._attn_decode_prog.is_registered:
             return self._attn_decode_prog
@@ -2941,7 +3589,11 @@ class PyPTOCompositeLayerExecutor:
         self._ensure_inv_freq()
         self._ensure_gdn_constants()
         self._ensure_io_buffers(self._chunk_tokens)
-        self._ensure_gdn_prefill_prog()
+        if self._runtime == "tensormap_and_ringbuffer":
+            self._ensure_gdn_prefill_split_buffers()
+            self._ensure_gdn_prefill_split_progs()
+        else:
+            self._ensure_gdn_prefill_prog()
         self._ensure_attn_prefill_prog()
 
     def prepare(self, *, prefill: bool = True, decode: bool = True) -> None:
@@ -2952,11 +3604,13 @@ class PyPTOCompositeLayerExecutor:
             self.prepare_prefill()
 
     def registered_programs(self) -> dict[str, CompiledProgramHandle]:
-        """Return currently registered composite layer programs (max 4 callables total)."""
+        """Return currently registered composite layer programs (max 5 callables total)."""
         out: dict[str, CompiledProgramHandle] = {}
         for name, prog in (
             ("gdn_layer_decode", self._gdn_decode_prog),
             ("gdn_layer_prefill", self._gdn_prefill_prog),
+            ("gdn_layer_prefill_cng", self._gdn_prefill_cng_prog),
+            ("gdn_layer_prefill_delta_ffn", self._gdn_prefill_df_prog),
             ("attn_layer_decode", self._attn_decode_prog),
             ("attn_layer_prefill", self._attn_prefill_prog),
         ):
@@ -3225,38 +3879,95 @@ class PyPTOCompositeLayerExecutor:
             if x_buf is target_out:
                 raise UnsupportedShapeError("out_buf must be distinct from input BufferHandle for 1-launch layer")
             b_tril, b_mask, b_eye, b_mdiag = self._ensure_gdn_constants()
-            prog = self._ensure_gdn_prefill_prog()
             t0 = time.perf_counter()
-            res = self._backend.run(
-                prog,
-                [
-                    x_buf,
-                    res_w.norms.input_layernorm,
-                    res_w.linear_attn.in_proj_qkv,
-                    res_w.linear_attn.in_proj_z,
-                    res_w.linear_attn.in_proj_a,
-                    res_w.linear_attn.in_proj_b,
-                    res_w.linear_attn.conv1d_weight,
-                    res_w.linear_attn.a_log,
-                    res_w.linear_attn.dt_bias,
-                    res_w.linear_attn.norm_weight,
-                    res_w.linear_attn.out_proj,
-                    res_w.norms.post_attention_layernorm,
-                    res_w.mlp.gate_proj,
-                    res_w.mlp.up_proj,
-                    res_w.mlp.down_proj,
-                    b_tril,
-                    b_mask,
-                    b_eye,
-                    b_mdiag,
-                    eff_t,
-                    conv_state,
-                    recurrent_state,
-                ],
-                [target_out],
-            )
-            h2d_bytes += int(res.copy_bytes_h2d)
-            d2h_bytes = int(res.copy_bytes_d2h)
+            if self._runtime == "tensormap_and_ringbuffer":
+                prog1, prog2 = self._ensure_gdn_prefill_split_progs()
+                sb = self._ensure_gdn_prefill_split_buffers()
+                res1 = self._backend.run(
+                    prog1,
+                    [
+                        x_buf,
+                        res_w.norms.input_layernorm,
+                        res_w.linear_attn.in_proj_qkv,
+                        res_w.linear_attn.in_proj_z,
+                        res_w.linear_attn.in_proj_a,
+                        res_w.linear_attn.in_proj_b,
+                        res_w.linear_attn.conv1d_weight,
+                        res_w.linear_attn.a_log,
+                        res_w.linear_attn.dt_bias,
+                        eff_t,
+                        conv_state,
+                    ],
+                    [sb.z_raw, sb.q_p, sb.k_p, sb.v_p, sb.beta_p, sb.g_p],
+                )
+                res = self._backend.run(
+                    prog2,
+                    [
+                        x_buf,
+                        sb.z_raw,
+                        sb.q_p,
+                        sb.k_p,
+                        sb.v_p,
+                        sb.beta_p,
+                        sb.g_p,
+                        res_w.linear_attn.norm_weight,
+                        res_w.linear_attn.out_proj,
+                        res_w.norms.post_attention_layernorm,
+                        res_w.mlp.gate_proj,
+                        res_w.mlp.up_proj,
+                        res_w.mlp.down_proj,
+                        b_tril,
+                        b_mask,
+                        b_eye,
+                        b_mdiag,
+                        recurrent_state,
+                    ],
+                    [target_out],
+                )
+                h2d_bytes += int(res1.copy_bytes_h2d) + int(res.copy_bytes_h2d)
+                d2h_bytes = int(res1.copy_bytes_d2h) + int(res.copy_bytes_d2h)
+                dev_ms = (
+                    (res1.device_time_ms + res.device_time_ms)
+                    if (res1.device_time_ms is not None and res.device_time_ms is not None)
+                    else None
+                )
+                launch_count = 2
+                progs_used: tuple[str, ...] = (prog1.program_id, prog2.program_id)
+            else:
+                prog = self._ensure_gdn_prefill_prog()
+                res = self._backend.run(
+                    prog,
+                    [
+                        x_buf,
+                        res_w.norms.input_layernorm,
+                        res_w.linear_attn.in_proj_qkv,
+                        res_w.linear_attn.in_proj_z,
+                        res_w.linear_attn.in_proj_a,
+                        res_w.linear_attn.in_proj_b,
+                        res_w.linear_attn.conv1d_weight,
+                        res_w.linear_attn.a_log,
+                        res_w.linear_attn.dt_bias,
+                        res_w.linear_attn.norm_weight,
+                        res_w.linear_attn.out_proj,
+                        res_w.norms.post_attention_layernorm,
+                        res_w.mlp.gate_proj,
+                        res_w.mlp.up_proj,
+                        res_w.mlp.down_proj,
+                        b_tril,
+                        b_mask,
+                        b_eye,
+                        b_mdiag,
+                        eff_t,
+                        conv_state,
+                        recurrent_state,
+                    ],
+                    [target_out],
+                )
+                h2d_bytes += int(res.copy_bytes_h2d)
+                d2h_bytes = int(res.copy_bytes_d2h)
+                dev_ms = res.device_time_ms
+                launch_count = 1
+                progs_used = (prog.program_id,)
             if return_device_buffer:
                 result_out: torch.Tensor | BufferHandle = target_out
             else:
@@ -3270,15 +3981,15 @@ class PyPTOCompositeLayerExecutor:
             return result_out, ExecutionResult(
                 outputs={"out": result_out},
                 host_time_ms=(time.perf_counter() - t0) * 1000.0,
-                device_time_ms=res.device_time_ms,
+                device_time_ms=dev_ms,
                 copy_bytes_h2d=h2d_bytes,
                 copy_bytes_d2h=d2h_bytes,
                 metadata={
                     "mode": "composite_gdn_layer_prefill",
                     "chunk_tokens": ct,
                     "valid_t": eff_t,
-                    "launch_count": 1,
-                    "programs": (prog.program_id,),
+                    "launch_count": launch_count,
+                    "programs": progs_used,
                 },
                 profile=res.profile,
             )
@@ -3541,7 +4252,7 @@ class PyPTOCompositeLayerExecutor:
                 chunks.append(chunk_out)
                 h2d_total += int(r_c.copy_bytes_h2d)
                 d2h_total += int(r_c.copy_bytes_d2h)
-                launches += 1
+                launches += int(r_c.metadata.get("launch_count", 1))
             full_out = torch.cat(chunks, dim=0)
             return full_out, ExecutionResult(
                 outputs={"out": full_out},
@@ -3613,7 +4324,7 @@ class PyPTOCompositeLayerExecutor:
                 chunks.append(chunk_out)
                 h2d_total += int(r_c.copy_bytes_h2d)
                 d2h_total += int(r_c.copy_bytes_d2h)
-                launches += 1
+                launches += int(r_c.metadata.get("launch_count", 1))
             full_out = torch.cat(chunks, dim=0)
             return full_out, ExecutionResult(
                 outputs={"out": full_out},
@@ -3675,7 +4386,7 @@ class PyPTOCompositeLayerExecutor:
         else:
             self.prepare_prefill()
         io = self._ensure_io_buffers(cap)
-        target_final = io.hidden_b if out_buf is None else _validate_handle(out_buf, "out_buf", (cap, c.hidden_size), "bf16")
+        target_final = None if out_buf is None else _validate_handle(out_buf, "out_buf", (cap, c.hidden_size), "bf16")
 
         n_layers = len(layers_weights)
         if n_layers == 0:
@@ -3695,13 +4406,16 @@ class PyPTOCompositeLayerExecutor:
         launches = 0
         try:
             for layer_idx, (l_type, l_w) in enumerate(zip(state.layer_types, layers_weights)):
-                is_last = layer_idx == n_layers - 1
-                if is_last:
+                steps_left = (n_layers - 1) - layer_idx
+                if target_final is None:
+                    cur_out = io.hidden_a if cur_in is not io.hidden_a else io.hidden_b
+                elif steps_left == 0:
                     cur_out = target_final
                 else:
-                    cur_out = io.hidden_b if cur_in is not io.hidden_b else io.hidden_a
-                    if cur_out is cur_in:
-                        cur_out = io.hidden_a
+                    odd_buf = io.hidden_a if target_final is not io.hidden_a else io.hidden_b
+                    even_buf = io.hidden_b if odd_buf is io.hidden_a else io.hidden_a
+                    preferred = odd_buf if (steps_left % 2 == 1) else even_buf
+                    cur_out = preferred if preferred is not cur_in else (even_buf if preferred is odd_buf else odd_buf)
                 if cur_out is cur_in:
                     raise UnsupportedShapeError("Ping-pong output handle collided with input handle")
 
@@ -3799,6 +4513,13 @@ class PyPTOCompositeLayerExecutor:
                                 self._backend.free_buffer(h)
                             except Exception:
                                 pass
+                if self._gdn_split_buffers is not None:
+                    for h in self._gdn_split_buffers.all_handles():
+                        if h.is_valid:
+                            try:
+                                self._backend.free_buffer(h)
+                            except Exception:
+                                pass
                 if self._inv_freq is not None and self._inv_freq.is_valid:
                     try:
                         self._backend.free_buffer(self._inv_freq)
@@ -3819,10 +4540,13 @@ class PyPTOCompositeLayerExecutor:
                             pass
         finally:
             self._io_buffers.clear()
+            self._gdn_split_buffers = None
             self._inv_freq = None
             self._gdn_constants = None
             self._gdn_decode_prog = None
             self._gdn_prefill_prog = None
+            self._gdn_prefill_cng_prog = None
+            self._gdn_prefill_df_prog = None
             self._attn_decode_prog = None
             self._attn_prefill_prog = None
             self._closed = True
@@ -3836,4 +4560,5 @@ __all__ = [
     "make_attn_decoder_layer_prefill_kernel",
     "make_gdn_decoder_layer_decode_kernel",
     "make_gdn_decoder_layer_prefill_kernel",
+    "make_gdn_decoder_layer_prefill_split_kernels",
 ]
