@@ -553,7 +553,7 @@ def test_r2_cpu_compile_ptoas_all_composite_kernels(
             torch.empty((g.linear_num_value_heads,), dtype=torch.bfloat16),
             ct,
             torch.empty((g.linear_conv_kernel_dim - 1, g.qkv_width), dtype=torch.float32),
-            torch.empty((ct, g.value_width), dtype=torch.bfloat16),
+            torch.empty((ct, g.value_width), dtype=torch.float32),
             torch.empty((CHUNK_TILE, g.linear_num_key_heads, g.linear_key_head_dim), dtype=torch.float16),
             torch.empty((CHUNK_TILE, g.linear_num_key_heads, g.linear_key_head_dim), dtype=torch.float16),
             torch.empty((CHUNK_TILE, g.linear_num_value_heads, g.linear_value_head_dim), dtype=torch.float16),
@@ -566,7 +566,7 @@ def test_r2_cpu_compile_ptoas_all_composite_kernels(
         df_fn,
         (
             torch.empty((ct, hs), dtype=torch.bfloat16),
-            torch.empty((ct, g.value_width), dtype=torch.bfloat16),
+            torch.empty((ct, g.value_width), dtype=torch.float32),
             torch.empty((CHUNK_TILE, g.linear_num_key_heads, g.linear_key_head_dim), dtype=torch.float16),
             torch.empty((CHUNK_TILE, g.linear_num_key_heads, g.linear_key_head_dim), dtype=torch.float16),
             torch.empty((CHUNK_TILE, g.linear_num_value_heads, g.linear_value_head_dim), dtype=torch.float16),

@@ -76,7 +76,6 @@ from ail.models.qwen3_8_gdn.full_weights import AttnDecoderLayerWeights, GdnDeco
 _AIV_LANES = 2
 _LANE_ROWS_GDN = CHUNK_TILE // _AIV_LANES
 _ND_IN = BLOCK_TILE.bit_length() - 2
-_SOFTPLUS_LINEAR = 20.0
 _SUPPORTED_RUNTIMES: tuple[str, ...] = (
     "tensormap_and_ringbuffer",
     "percounter",
@@ -2023,8 +2022,8 @@ def _make_gdn_prefill_delta_ops(
         state: pl.Tensor[[nchunk_delta * h_v * dk, dv], pl.FP16],
         g_sum: pl.Tensor[[h_v, t_pad_gdn], pl.FP32],
         mask_causal: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
-        o_out: pl.Tensor[[chunk_tokens, val_w], pl.BF16],
-    ) -> pl.Tensor[[chunk_tokens, val_w], pl.BF16]:
+        o_out: pl.Tensor[[chunk_tokens, val_w], pl.FP32],
+    ) -> pl.Tensor[[chunk_tokens, val_w], pl.FP32]:
         q_flat = pl.reshape(q, [t_pad_gdn, key_w])
         k_flat = pl.reshape(k, [t_pad_gdn, key_w])
         v_flat = pl.reshape(v, [t_pad_gdn, val_w])
@@ -2070,10 +2069,9 @@ def _make_gdn_prefill_delta_ops(
                 for lane in pl.split_aiv(_AIV_LANES, mode=pl.SplitMode.UP_DOWN):
                     r0 = lane * _LANE_ROWS_GDN
                     lane_t0 = t0 + r0
-                    o_val = pl.cast(
-                        pl.add(inter_buf[t0 + r0 : t0 + r0 + _LANE_ROWS_GDN, dv0 : dv0 + dv], pl.aiv_shard(intra)),
-                        target_type=pl.BF16,
-                        mode="rint",
+                    o_val = pl.add(
+                        inter_buf[t0 + r0 : t0 + r0 + _LANE_ROWS_GDN, dv0 : dv0 + dv],
+                        pl.aiv_shard(intra),
                     )
                     if lane_t0 + _LANE_ROWS_GDN <= chunk_tokens:
                         o_out[lane_t0 : lane_t0 + _LANE_ROWS_GDN, dv0 : dv0 + dv] = o_val
@@ -2124,8 +2122,8 @@ def _make_gdn_prefill_tail_op(
     @pl.jit.inline
     def _gdn_prefill_out_ffn(
         x: pl.Tensor[[chunk_tokens, hs], pl.BF16],
-        gdn_o: pl.Tensor[[chunk_tokens, val_w], pl.BF16],
-        z_raw: pl.Tensor[[chunk_tokens, val_w], pl.BF16],
+        gdn_o: pl.Tensor[[chunk_tokens, val_w], pl.FP32],
+        z_raw: pl.Tensor[[chunk_tokens, val_w], pl.FP32],
         norm_w: pl.Tensor[[dv], pl.BF16],
         w_out_proj: pl.Tensor[[hs, val_w], pl.BF16],
         post_ln_w: pl.Tensor[[hs], pl.BF16],
@@ -2144,12 +2142,12 @@ def _make_gdn_prefill_tail_op(
             w_gr = pl.cast(pl.reshape(norm_w[:], [1, dv]), target_type=pl.FP32)
             for i in pl.pipeline(norm_tok_tile_gr, stage=2):
                 r0 = t0 + i
-                of = pl.reshape(pl.cast(gdn_o[r0 : r0 + 1, :], target_type=pl.FP32), [h_v, dv])
+                of = pl.reshape(gdn_o[r0 : r0 + 1, :], [h_v, dv])
                 inv_rms_gr = pl.rsqrt(
                     pl.add(pl.mul(pl.row_sum(pl.mul(of, of)), inv_dv), eps_f), high_precision=True
                 )
                 weighted = pl.col_expand_mul(pl.row_expand_mul(of, inv_rms_gr), w_gr)
-                zf = pl.reshape(pl.cast(z_raw[r0 : r0 + 1, :], target_type=pl.FP32), [h_v, dv])
+                zf = pl.reshape(z_raw[r0 : r0 + 1, :], [h_v, dv])
                 gate_gr = pl.mul(zf, pl.recip(pl.add(pl.exp(pl.neg(zf)), 1.0), high_precision=True))
                 gdn_y[r0 : r0 + 1, :] = pl.reshape(
                     pl.cast(pl.mul(weighted, gate_gr), target_type=pl.BF16, mode="rint"), [1, val_w]
@@ -2365,10 +2363,10 @@ def make_gdn_decoder_layer_prefill_kernel(
         pl.Tensor[[chunk_tokens, hs], pl.BF16],
     ]:
         normed = pl.create_tensor([chunk_tokens, hs], dtype=pl.BF16)
-        qkv_raw = pl.create_tensor([chunk_tokens, qkv_w], dtype=pl.BF16)
-        z_raw = pl.create_tensor([chunk_tokens, val_w], dtype=pl.BF16)
-        a_raw = pl.create_tensor([chunk_tokens, h_v], dtype=pl.BF16)
-        b_raw = pl.create_tensor([chunk_tokens, h_v], dtype=pl.BF16)
+        qkv_raw = pl.create_tensor([chunk_tokens, qkv_w], dtype=pl.FP32)
+        z_raw = pl.create_tensor([chunk_tokens, val_w], dtype=pl.FP32)
+        a_raw = pl.create_tensor([chunk_tokens, h_v], dtype=pl.FP32)
+        b_raw = pl.create_tensor([chunk_tokens, h_v], dtype=pl.FP32)
         qkv_pad = pl.create_tensor([t_pad_gdn + hist_rows, qkv_w], dtype=pl.FP32)
         q_conv = pl.create_tensor([t_pad_gdn, key_w], dtype=pl.FP32)
         k_conv_t = pl.create_tensor([t_pad_gdn, key_w], dtype=pl.FP32)
@@ -2385,7 +2383,7 @@ def make_gdn_decoder_layer_prefill_kernel(
         u_wy = pl.create_tensor([t_pad_gdn, h_v, dv], dtype=pl.FP16)
         state_snap = pl.create_tensor([nchunk_delta * h_v * dk, dv], dtype=pl.FP16)
         v_new = pl.create_tensor([t_pad_gdn, h_v, dv], dtype=pl.FP16)
-        gdn_o = pl.create_tensor([chunk_tokens, val_w], dtype=pl.BF16)
+        gdn_o = pl.create_tensor([chunk_tokens, val_w], dtype=pl.FP32)
 
         in_w_2d = pl.reshape(in_ln_w, [1, hs])
         for blk in pl.spmd(n_norm_blk, name_hint="gdn_p_in_norm"):
@@ -2436,7 +2434,7 @@ def make_gdn_decoder_layer_prefill_kernel(
                     w_qkv[n0 : n0 + n_qkv, k0 : k0 + k_hs],
                     b_trans=True,
                 )
-            qkv_raw[m0 : m0 + m_tile, n0 : n0 + n_qkv] = pl.cast(acc_qkv, pl.BF16, mode="rint")
+            qkv_raw[m0 : m0 + m_tile, n0 : n0 + n_qkv] = acc_qkv
 
         for blk in pl.spmd(
             m_blocks * n_val_blocks,
@@ -2461,7 +2459,7 @@ def make_gdn_decoder_layer_prefill_kernel(
                     w_z[n0 : n0 + n_val, k0 : k0 + k_hs],
                     b_trans=True,
                 )
-            z_raw[m0 : m0 + m_tile, n0 : n0 + n_val] = pl.cast(acc_z, pl.BF16, mode="rint")
+            z_raw[m0 : m0 + m_tile, n0 : n0 + n_val] = acc_z
 
         for blk in pl.spmd(
             m_blocks * n_hv_16,
@@ -2484,8 +2482,8 @@ def make_gdn_decoder_layer_prefill_kernel(
                 xv = normed[m0 : m0 + m_tile, k0 : k0 + k_hs]
                 acc_a = pl.matmul_acc(acc_a, xv, w_a[n0 : n0 + h_ab_tile, k0 : k0 + k_hs], b_trans=True)
                 acc_b = pl.matmul_acc(acc_b, xv, w_b[n0 : n0 + h_ab_tile, k0 : k0 + k_hs], b_trans=True)
-            a_raw[m0 : m0 + m_tile, n0 : n0 + h_ab_tile] = pl.cast(acc_a, pl.BF16, mode="rint")
-            b_raw[m0 : m0 + m_tile, n0 : n0 + h_ab_tile] = pl.cast(acc_b, pl.BF16, mode="rint")
+            a_raw[m0 : m0 + m_tile, n0 : n0 + h_ab_tile] = acc_a
+            b_raw[m0 : m0 + m_tile, n0 : n0 + h_ab_tile] = acc_b
 
         v_flat = pl.reshape(v_p, [t_pad_gdn, val_w])
         w_2d = pl.reshape(conv1d_weight, [qkv_w, k_conv])
@@ -2495,17 +2493,17 @@ def make_gdn_decoder_layer_prefill_kernel(
             for ti in pl.range(n_tok_tiles_conv):
                 r0 = ti * tok_tile_conv
                 if r0 + tok_tile_conv <= valid_t:
-                    qkv_pad[hist_rows + r0 : hist_rows + r0 + tok_tile_conv, c0 : c0 + state_tile_conv] = pl.cast(
-                        qkv_raw[r0 : r0 + tok_tile_conv, c0 : c0 + state_tile_conv], target_type=pl.FP32
-                    )
+                    qkv_pad[hist_rows + r0 : hist_rows + r0 + tok_tile_conv, c0 : c0 + state_tile_conv] = qkv_raw[
+                        r0 : r0 + tok_tile_conv, c0 : c0 + state_tile_conv
+                    ]
                 else:
                     z1 = pl.full([1, state_tile_conv], dtype=pl.FP32, value=0.0)
                     for ii in pl.range(tok_tile_conv):
                         rr = r0 + ii
                         if rr < valid_t:
-                            qkv_pad[hist_rows + rr : hist_rows + rr + 1, c0 : c0 + state_tile_conv] = pl.cast(
-                                qkv_raw[rr : rr + 1, c0 : c0 + state_tile_conv], target_type=pl.FP32
-                            )
+                            qkv_pad[hist_rows + rr : hist_rows + rr + 1, c0 : c0 + state_tile_conv] = qkv_raw[
+                                rr : rr + 1, c0 : c0 + state_tile_conv
+                            ]
                         else:
                             qkv_pad[hist_rows + rr : hist_rows + rr + 1, c0 : c0 + state_tile_conv] = z1
             for jj in pl.range(hist_rows):
@@ -2543,7 +2541,9 @@ def make_gdn_decoder_layer_prefill_kernel(
                                 w_t[j : j + 1, :],
                             ),
                         )
-                    y_tile = pl.div(acc_c, pl.add(pl.exp(pl.neg(acc_c)), 1.0))
+                    y_tile = pl.mul(
+                        acc_c, pl.recip(pl.add(pl.exp(pl.neg(acc_c)), 1.0), high_precision=True)
+                    )
                     if t0 + tok_tile_conv <= valid_t:
                         if c0 < key_w:
                             q_conv[t0 : t0 + tok_tile_conv, c0 : c0 + ch_tile_conv] = y_tile
@@ -2611,18 +2611,18 @@ def make_gdn_decoder_layer_prefill_kernel(
                 log_row = pl.cast(pl.reshape(a_log[:], [1, h_v]), target_type=pl.FP32)
                 bias_row = pl.cast(pl.reshape(dt_bias[:], [1, h_v]), target_type=pl.FP32)
                 decay_row = pl.neg(pl.exp(log_row))
-                bf = pl.cast(
-                    pl.slice(b_raw, [CHUNK_TILE, h_v], [0, 0], valid_shape=[chunk_tokens, h_v], pad_value=0, clamp=True),
-                    target_type=pl.FP32,
+                bf = pl.slice(
+                    b_raw, [CHUNK_TILE, h_v], [0, 0], valid_shape=[chunk_tokens, h_v], pad_value=0, clamp=True
                 )
-                af = pl.cast(
-                    pl.slice(a_raw, [CHUNK_TILE, h_v], [0, 0], valid_shape=[chunk_tokens, h_v], pad_value=0, clamp=True),
-                    target_type=pl.FP32,
+                af = pl.slice(
+                    a_raw, [CHUNK_TILE, h_v], [0, 0], valid_shape=[chunk_tokens, h_v], pad_value=0, clamp=True
                 )
-                beta_tile = pl.recip(pl.add(pl.exp(pl.neg(bf)), 1.0))
+                beta_tile = pl.recip(pl.add(pl.exp(pl.neg(bf)), 1.0), high_precision=True)
                 shifted = pl.col_expand_add(af, bias_row)
-                soft = pl.maximum(
-                    pl.log(pl.add(pl.exp(pl.minimum(shifted, _SOFTPLUS_LINEAR)), 1.0)), shifted
+                zero_gate = pl.full([CHUNK_TILE, h_v], dtype=pl.FP32, value=0.0)
+                soft = pl.add(
+                    pl.maximum(shifted, zero_gate),
+                    pl.log(pl.add(pl.exp(pl.neg(pl.abs(shifted))), 1.0), high_precision=True),
                 )
                 g_tile = pl.col_expand_mul(soft, decay_row)
                 beta_row_p[0:CHUNK_TILE, :] = beta_tile
@@ -2730,7 +2730,7 @@ def make_gdn_decoder_layer_prefill_split_kernels(
         dt_bias: pl.Tensor[[h_v], pl.BF16],
         valid_t: pl.Scalar[pl.INT32],
         conv_state: pl.InOut[pl.Tensor[[hist_rows, qkv_w], pl.FP32]],
-        z_raw: pl.Out[pl.Tensor[[chunk_tokens, val_w], pl.BF16]],
+        z_raw: pl.Out[pl.Tensor[[chunk_tokens, val_w], pl.FP32]],
         q_p: pl.Out[pl.Tensor[[t_pad_gdn, hg, dk], pl.FP16]],
         k_p: pl.Out[pl.Tensor[[t_pad_gdn, hg, dk], pl.FP16]],
         v_p: pl.Out[pl.Tensor[[t_pad_gdn, h_v, dv], pl.FP16]],
@@ -2738,7 +2738,7 @@ def make_gdn_decoder_layer_prefill_split_kernels(
         g_p: pl.Out[pl.Tensor[[t_pad_gdn, h_v], pl.FP32]],
     ) -> tuple[
         pl.Tensor[[hist_rows, qkv_w], pl.FP32],
-        pl.Tensor[[chunk_tokens, val_w], pl.BF16],
+        pl.Tensor[[chunk_tokens, val_w], pl.FP32],
         pl.Tensor[[t_pad_gdn, hg, dk], pl.FP16],
         pl.Tensor[[t_pad_gdn, hg, dk], pl.FP16],
         pl.Tensor[[t_pad_gdn, h_v, dv], pl.FP16],
@@ -2746,9 +2746,9 @@ def make_gdn_decoder_layer_prefill_split_kernels(
         pl.Tensor[[t_pad_gdn, h_v], pl.FP32],
     ]:
         normed = pl.create_tensor([chunk_tokens, hs], dtype=pl.BF16)
-        qkv_raw = pl.create_tensor([chunk_tokens, qkv_w], dtype=pl.BF16)
-        a_raw = pl.create_tensor([chunk_tokens, h_v], dtype=pl.BF16)
-        b_raw = pl.create_tensor([chunk_tokens, h_v], dtype=pl.BF16)
+        qkv_raw = pl.create_tensor([chunk_tokens, qkv_w], dtype=pl.FP32)
+        a_raw = pl.create_tensor([chunk_tokens, h_v], dtype=pl.FP32)
+        b_raw = pl.create_tensor([chunk_tokens, h_v], dtype=pl.FP32)
         qkv_pad = pl.create_tensor([t_pad_gdn + hist_rows, qkv_w], dtype=pl.FP32)
         q_conv = pl.create_tensor([t_pad_gdn, key_w], dtype=pl.FP32)
         k_conv_t = pl.create_tensor([t_pad_gdn, key_w], dtype=pl.FP32)
@@ -2803,7 +2803,7 @@ def make_gdn_decoder_layer_prefill_split_kernels(
                     w_qkv[n0 : n0 + n_qkv, k0 : k0 + k_hs],
                     b_trans=True,
                 )
-            qkv_raw[m0 : m0 + m_tile, n0 : n0 + n_qkv] = pl.cast(acc_qkv, pl.BF16, mode="rint")
+            qkv_raw[m0 : m0 + m_tile, n0 : n0 + n_qkv] = acc_qkv
 
         for blk in pl.spmd(
             m_blocks * n_val_blocks,
@@ -2828,7 +2828,7 @@ def make_gdn_decoder_layer_prefill_split_kernels(
                     w_z[n0 : n0 + n_val, k0 : k0 + k_hs],
                     b_trans=True,
                 )
-            z_raw[m0 : m0 + m_tile, n0 : n0 + n_val] = pl.cast(acc_z, pl.BF16, mode="rint")
+            z_raw[m0 : m0 + m_tile, n0 : n0 + n_val] = acc_z
 
         for blk in pl.spmd(
             m_blocks * n_hv_16,
@@ -2851,8 +2851,8 @@ def make_gdn_decoder_layer_prefill_split_kernels(
                 xv = normed[m0 : m0 + m_tile, k0 : k0 + k_hs]
                 acc_a = pl.matmul_acc(acc_a, xv, w_a[n0 : n0 + h_ab_tile, k0 : k0 + k_hs], b_trans=True)
                 acc_b = pl.matmul_acc(acc_b, xv, w_b[n0 : n0 + h_ab_tile, k0 : k0 + k_hs], b_trans=True)
-            a_raw[m0 : m0 + m_tile, n0 : n0 + h_ab_tile] = pl.cast(acc_a, pl.BF16, mode="rint")
-            b_raw[m0 : m0 + m_tile, n0 : n0 + h_ab_tile] = pl.cast(acc_b, pl.BF16, mode="rint")
+            a_raw[m0 : m0 + m_tile, n0 : n0 + h_ab_tile] = acc_a
+            b_raw[m0 : m0 + m_tile, n0 : n0 + h_ab_tile] = acc_b
 
         v_flat = pl.reshape(v_p, [t_pad_gdn, val_w])
         w_2d = pl.reshape(conv1d_weight, [qkv_w, k_conv])
@@ -2862,17 +2862,17 @@ def make_gdn_decoder_layer_prefill_split_kernels(
             for ti in pl.range(n_tok_tiles_conv):
                 r0 = ti * tok_tile_conv
                 if r0 + tok_tile_conv <= valid_t:
-                    qkv_pad[hist_rows + r0 : hist_rows + r0 + tok_tile_conv, c0 : c0 + state_tile_conv] = pl.cast(
-                        qkv_raw[r0 : r0 + tok_tile_conv, c0 : c0 + state_tile_conv], target_type=pl.FP32
-                    )
+                    qkv_pad[hist_rows + r0 : hist_rows + r0 + tok_tile_conv, c0 : c0 + state_tile_conv] = qkv_raw[
+                        r0 : r0 + tok_tile_conv, c0 : c0 + state_tile_conv
+                    ]
                 else:
                     z1 = pl.full([1, state_tile_conv], dtype=pl.FP32, value=0.0)
                     for ii in pl.range(tok_tile_conv):
                         rr = r0 + ii
                         if rr < valid_t:
-                            qkv_pad[hist_rows + rr : hist_rows + rr + 1, c0 : c0 + state_tile_conv] = pl.cast(
-                                qkv_raw[rr : rr + 1, c0 : c0 + state_tile_conv], target_type=pl.FP32
-                            )
+                            qkv_pad[hist_rows + rr : hist_rows + rr + 1, c0 : c0 + state_tile_conv] = qkv_raw[
+                                rr : rr + 1, c0 : c0 + state_tile_conv
+                            ]
                         else:
                             qkv_pad[hist_rows + rr : hist_rows + rr + 1, c0 : c0 + state_tile_conv] = z1
             for jj in pl.range(hist_rows):
@@ -2910,7 +2910,9 @@ def make_gdn_decoder_layer_prefill_split_kernels(
                                 w_t[j : j + 1, :],
                             ),
                         )
-                    y_tile = pl.div(acc_c, pl.add(pl.exp(pl.neg(acc_c)), 1.0))
+                    y_tile = pl.mul(
+                        acc_c, pl.recip(pl.add(pl.exp(pl.neg(acc_c)), 1.0), high_precision=True)
+                    )
                     if t0 + tok_tile_conv <= valid_t:
                         if c0 < key_w:
                             q_conv[t0 : t0 + tok_tile_conv, c0 : c0 + ch_tile_conv] = y_tile
@@ -2978,18 +2980,18 @@ def make_gdn_decoder_layer_prefill_split_kernels(
                 log_row = pl.cast(pl.reshape(a_log[:], [1, h_v]), target_type=pl.FP32)
                 bias_row = pl.cast(pl.reshape(dt_bias[:], [1, h_v]), target_type=pl.FP32)
                 decay_row = pl.neg(pl.exp(log_row))
-                bf = pl.cast(
-                    pl.slice(b_raw, [CHUNK_TILE, h_v], [0, 0], valid_shape=[chunk_tokens, h_v], pad_value=0, clamp=True),
-                    target_type=pl.FP32,
+                bf = pl.slice(
+                    b_raw, [CHUNK_TILE, h_v], [0, 0], valid_shape=[chunk_tokens, h_v], pad_value=0, clamp=True
                 )
-                af = pl.cast(
-                    pl.slice(a_raw, [CHUNK_TILE, h_v], [0, 0], valid_shape=[chunk_tokens, h_v], pad_value=0, clamp=True),
-                    target_type=pl.FP32,
+                af = pl.slice(
+                    a_raw, [CHUNK_TILE, h_v], [0, 0], valid_shape=[chunk_tokens, h_v], pad_value=0, clamp=True
                 )
-                beta_tile = pl.recip(pl.add(pl.exp(pl.neg(bf)), 1.0))
+                beta_tile = pl.recip(pl.add(pl.exp(pl.neg(bf)), 1.0), high_precision=True)
                 shifted = pl.col_expand_add(af, bias_row)
-                soft = pl.maximum(
-                    pl.log(pl.add(pl.exp(pl.minimum(shifted, _SOFTPLUS_LINEAR)), 1.0)), shifted
+                zero_gate = pl.full([CHUNK_TILE, h_v], dtype=pl.FP32, value=0.0)
+                soft = pl.add(
+                    pl.maximum(shifted, zero_gate),
+                    pl.log(pl.add(pl.exp(pl.neg(pl.abs(shifted))), 1.0), high_precision=True),
                 )
                 g_tile = pl.col_expand_mul(soft, decay_row)
                 beta_row_p[0:CHUNK_TILE, :] = beta_tile
@@ -3006,7 +3008,7 @@ def make_gdn_decoder_layer_prefill_split_kernels(
     @pl.jit
     def gdn_layer_prefill_delta_ffn(
         x: pl.Tensor[[chunk_tokens, hs], pl.BF16],
-        z_raw: pl.Tensor[[chunk_tokens, val_w], pl.BF16],
+        z_raw: pl.Tensor[[chunk_tokens, val_w], pl.FP32],
         q_p: pl.Tensor[[t_pad_gdn, hg, dk], pl.FP16],
         k_p: pl.Tensor[[t_pad_gdn, hg, dk], pl.FP16],
         v_p: pl.Tensor[[t_pad_gdn, h_v, dv], pl.FP16],
@@ -3035,7 +3037,7 @@ def make_gdn_decoder_layer_prefill_split_kernels(
         u_wy = pl.create_tensor([t_pad_gdn, h_v, dv], dtype=pl.FP16)
         state_snap = pl.create_tensor([nchunk_delta * h_v * dk, dv], dtype=pl.FP16)
         v_new = pl.create_tensor([t_pad_gdn, h_v, dv], dtype=pl.FP16)
-        gdn_o = pl.create_tensor([chunk_tokens, val_w], dtype=pl.BF16)
+        gdn_o = pl.create_tensor([chunk_tokens, val_w], dtype=pl.FP32)
 
         g_sum = _chunk_cumsum(g_p, tril, g_sum)
         a_mat = _scaled_dot_kkt(k_p, beta_p, g_sum, mask_strict, a_mat)
@@ -3370,7 +3372,7 @@ class PyPTOCompositeLayerExecutor:
         g = c.gdn_config
         ct = self._chunk_tokens
         specs = (
-            BufferSpec((ct, g.value_width), "bf16", "io"),
+            BufferSpec((ct, g.value_width), "fp32", "io"),
             BufferSpec((CHUNK_TILE, g.linear_num_key_heads, g.linear_key_head_dim), "fp16", "io"),
             BufferSpec((CHUNK_TILE, g.linear_num_key_heads, g.linear_key_head_dim), "fp16", "io"),
             BufferSpec((CHUNK_TILE, g.linear_num_value_heads, g.linear_value_head_dim), "fp16", "io"),
@@ -3447,7 +3449,7 @@ class PyPTOCompositeLayerExecutor:
                 torch.empty((hv,), dtype=torch.bfloat16),
                 ct,
                 torch.empty((kc - 1, qkv_w), dtype=torch.float32),
-                torch.empty((ct, val_w), dtype=torch.bfloat16),
+                torch.empty((ct, val_w), dtype=torch.float32),
                 torch.empty((CHUNK_TILE, hg, dk), dtype=torch.float16),
                 torch.empty((CHUNK_TILE, hg, dk), dtype=torch.float16),
                 torch.empty((CHUNK_TILE, hv, dv), dtype=torch.float16),
@@ -3460,7 +3462,7 @@ class PyPTOCompositeLayerExecutor:
             lambda: df_fn,
             lambda: (
                 torch.empty((ct, hs), dtype=torch.bfloat16),
-                torch.empty((ct, val_w), dtype=torch.bfloat16),
+                torch.empty((ct, val_w), dtype=torch.float32),
                 torch.empty((CHUNK_TILE, hg, dk), dtype=torch.float16),
                 torch.empty((CHUNK_TILE, hg, dk), dtype=torch.float16),
                 torch.empty((CHUNK_TILE, hv, dv), dtype=torch.float16),
