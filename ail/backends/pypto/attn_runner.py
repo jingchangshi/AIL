@@ -10,10 +10,12 @@ from typing import Any
 import torch
 
 from ail.backends.pypto.attn_block import (
+    _SUPPORTED_ATTN_RUNTIMES,
     ATTN_PREFILL_CHUNK_TOKENS,
     PyPTOAttnBlock,
     validate_attn_a5_config,
 )
+from ail.backends.pypto.backend import _resolve_runtime_name
 from ail.backends.pypto.dtypes import normalize_dtype_name, to_host_torch_tensor
 from ail.backends.pypto.p2_contracts import DEFAULT_P2_MAX_SEQ
 from ail.contracts.backend import (
@@ -353,18 +355,27 @@ class PyPTOAttnRunner:
         block: PyPTOAttnBlock | None = None,
         o_proj_prefill_program: CompiledProgramHandle | None = None,
         o_proj_decode_program: CompiledProgramHandle | None = None,
+        use_composite: bool = False,
         owns_backend: bool = False,
     ) -> None:
-        if runtime != "tensormap_and_ringbuffer":
+        if not isinstance(runtime, str):
+            raise TypeError(f"runtime must be a str, got {type(runtime).__name__}")
+        try:
+            req_rt = _resolve_runtime_name(runtime)
+        except CompilationError:
+            req_rt = runtime
+        if req_rt not in _SUPPORTED_ATTN_RUNTIMES:
             raise CompilationError(
-                f"PyPTOAttnRunner requires runtime='tensormap_and_ringbuffer', got {runtime!r}"
+                f"PyPTOAttnRunner requires runtime in {_SUPPORTED_ATTN_RUNTIMES!r} "
+                f"(default 'tensormap_and_ringbuffer'), got {runtime!r}"
             )
         if bool(backend.stats().get("poisoned", False)):
             raise DevicePoisonedError("Cannot initialize PyPTOAttnRunner on a poisoned backend")
-        backend_rt = getattr(backend, "_runtime_name", runtime)
-        if backend_rt != runtime:
+        raw_backend_rt = getattr(backend, "_runtime_name", req_rt)
+        backend_rt = _resolve_runtime_name(str(raw_backend_rt))
+        if backend_rt != req_rt:
             raise CompilationError(
-                f"Backend runtime {backend_rt!r} does not match runner runtime {runtime!r}"
+                f"Backend runtime {backend_rt!r} does not match runner runtime {req_rt!r}"
             )
 
         validate_attn_a5_config(config)
@@ -381,7 +392,8 @@ class PyPTOAttnRunner:
         self._config = config
         self._default_max_seq = max_seq
         self._chunk_tokens = chunk_tokens
-        self._runtime = runtime
+        self._runtime = req_rt
+        self._use_composite = bool(use_composite)
         self._owns_backend = bool(owns_backend)
         self._closed = False
 
@@ -392,7 +404,7 @@ class PyPTOAttnRunner:
             else PyPTOAttnBlock(
                 backend,
                 config,
-                runtime=runtime,
+                runtime=req_rt,
                 o_proj_prefill=o_proj_prefill_program,
                 o_proj_decode=o_proj_decode_program,
             )
@@ -409,6 +421,8 @@ class PyPTOAttnRunner:
 
         self._prefill_workspaces: dict[int, AttnPrefillWorkspace] = {}
         self._decode_workspace: AttnDecodeWorkspace | None = None
+        self._composite_prefill_io: dict[int, tuple[BufferHandle, BufferHandle]] = {}
+        self._composite_decode_io: tuple[BufferHandle, BufferHandle] | None = None
         self._next_slot_id = 0
         self._slots: dict[int, _AttnSlotRecord] = {}
 
@@ -472,6 +486,33 @@ class PyPTOAttnRunner:
         self._decode_workspace = ws
         return ws
 
+    @property
+    def use_composite(self) -> bool:
+        return self._use_composite
+
+    def _ensure_composite_prefill_io(self, chunk_tokens: int) -> tuple[BufferHandle, BufferHandle]:
+        cached = self._composite_prefill_io.get(chunk_tokens)
+        if cached is not None and cached[0].is_valid and cached[1].is_valid:
+            return cached
+        hs = self._config.hidden_size
+        x_b = self._backend.alloc_buffer(BufferSpec((chunk_tokens, hs), "bf16", "io"))
+        out_b = self._backend.alloc_buffer(BufferSpec((chunk_tokens, hs), "bf16", "io"))
+        self._composite_prefill_io[chunk_tokens] = (x_b, out_b)
+        return x_b, out_b
+
+    def _ensure_composite_decode_io(self) -> tuple[BufferHandle, BufferHandle]:
+        if (
+            self._composite_decode_io is not None
+            and self._composite_decode_io[0].is_valid
+            and self._composite_decode_io[1].is_valid
+        ):
+            return self._composite_decode_io
+        hs = self._config.hidden_size
+        x_b = self._backend.alloc_buffer(BufferSpec((1, hs), "bf16", "io"))
+        out_b = self._backend.alloc_buffer(BufferSpec((1, hs), "bf16", "io"))
+        self._composite_decode_io = (x_b, out_b)
+        return x_b, out_b
+
     def prepare_prefill(
         self,
         *,
@@ -482,6 +523,10 @@ class PyPTOAttnRunner:
         self._require_open()
         ct = self._chunk_tokens if chunk_tokens is None else chunk_tokens
         ms = self._default_max_seq if max_seq is None else max_seq
+        if self._use_composite:
+            self._block.prepare_composite_prefill(chunk_tokens=ct, max_seq=ms)
+            self._ensure_composite_prefill_io(ct)
+            return
         self._block.prepare_prefill(chunk_tokens=ct, max_seq=ms)
         self._ensure_prefill_workspace(ct)
 
@@ -489,6 +534,10 @@ class PyPTOAttnRunner:
         """Pre-compile shared T=1 Decode programs and allocate Decode workspace."""
         self._require_open()
         ms = self._default_max_seq if max_seq is None else max_seq
+        if self._use_composite:
+            self._block.prepare_composite_decode(max_seq=ms)
+            self._ensure_composite_decode_io()
+            return
         self._block.prepare_decode(max_seq=ms)
         self._ensure_decode_workspace()
 
@@ -654,11 +703,18 @@ class PyPTOAttnRunner:
                 f"KV cache capacity exceeded: seq_pos={seq_pos} + T={seq_len} > max_seq={max_seq}"
             )
 
-        ws = self._ensure_prefill_workspace(self._chunk_tokens) if workspace is None else workspace
-        ct = ws.chunk_tokens
-        for h in ws.all_handles():
-            if not h.is_valid:
-                raise InvalidBufferHandleError("Prefill workspace contains freed/invalid BufferHandle")
+        if self._use_composite and workspace is None:
+            ct = self._chunk_tokens
+            io_x, io_out = self._ensure_composite_prefill_io(ct)
+        else:
+            ws = self._ensure_prefill_workspace(self._chunk_tokens) if workspace is None else workspace
+            ct = ws.chunk_tokens
+            for h in ws.all_handles():
+                if not h.is_valid:
+                    raise InvalidBufferHandleError(
+                        "Prefill workspace contains freed/invalid BufferHandle"
+                    )
+            io_x, io_out = ws.x, ws.out
 
         if out_buf is not None:
             if not isinstance(out_buf, BufferHandle) or not out_buf.is_valid:
@@ -675,7 +731,10 @@ class PyPTOAttnRunner:
             )
 
         t0 = time.perf_counter()
-        self._block.prepare_prefill(chunk_tokens=ct, max_seq=max_seq)
+        if self._use_composite:
+            self._block.prepare_composite_prefill(chunk_tokens=ct, max_seq=max_seq)
+        else:
+            self._block.prepare_prefill(chunk_tokens=ct, max_seq=max_seq)
 
         # If caller supplied a non-chunk-sized BufferHandle, pull once to stage chunks cleanly.
         if host_x is None and seq_len != ct:
@@ -690,7 +749,7 @@ class PyPTOAttnRunner:
         chunk_outputs: list[torch.Tensor] = []
         last_exec_path = ""
         last_meta: dict[str, Any] = {}
-        target_out = ws.out if out_buf is None else out_buf
+        target_out = io_out if out_buf is None else out_buf
 
         for tok_off in range(0, seq_len, ct):
             valid_t = min(ct, seq_len - tok_off)
@@ -704,29 +763,45 @@ class PyPTOAttnRunner:
                 else:
                     stage = torch.zeros((ct, cfg.hidden_size), dtype=torch.bfloat16)
                     stage[:valid_t].copy_(host_x[tok_off : tok_off + valid_t])
-                self._backend.copy_h2d(ws.x, stage)
+                self._backend.copy_h2d(io_x, stage)
                 h2d_bytes += int(stage.numel() * stage.element_size())
-                x_chunk_buf = ws.x
+                x_chunk_buf = io_x
 
-            step_res = self._block.run_prefill_chunk(
-                x=x_chunk_buf,
-                q_proj_w=w.q_proj,
-                k_proj_w=w.k_proj,
-                v_proj_w=w.v_proj,
-                o_proj_w=w.o_proj,
-                q_norm_w=w.q_norm,
-                k_norm_w=w.k_norm,
-                k_cache=k_cache,
-                v_cache=v_cache,
-                q_gate_buf=ws.q_gate,
-                k_buf=ws.k,
-                v_buf=ws.v,
-                q_rot_buf=ws.q_rot,
-                attn_o_buf=ws.attn_o,
-                out_buf=target_out,
-                seq_pos=seq_pos + tok_off,
-                valid_t=valid_t,
-            )
+            if self._use_composite:
+                step_res = self._block.run_composite_prefill_chunk(
+                    x=x_chunk_buf,
+                    q_proj_w=w.q_proj,
+                    k_proj_w=w.k_proj,
+                    v_proj_w=w.v_proj,
+                    o_proj_w=w.o_proj,
+                    q_norm_w=w.q_norm,
+                    k_norm_w=w.k_norm,
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    out_buf=target_out,
+                    seq_pos=seq_pos + tok_off,
+                    valid_t=valid_t,
+                )
+            else:
+                step_res = self._block.run_prefill_chunk(
+                    x=x_chunk_buf,
+                    q_proj_w=w.q_proj,
+                    k_proj_w=w.k_proj,
+                    v_proj_w=w.v_proj,
+                    o_proj_w=w.o_proj,
+                    q_norm_w=w.q_norm,
+                    k_norm_w=w.k_norm,
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    q_gate_buf=ws.q_gate,
+                    k_buf=ws.k,
+                    v_buf=ws.v,
+                    q_rot_buf=ws.q_rot,
+                    attn_o_buf=ws.attn_o,
+                    out_buf=target_out,
+                    seq_pos=seq_pos + tok_off,
+                    valid_t=valid_t,
+                )
             h2d_bytes += int(step_res.copy_bytes_h2d)
             d2h_bytes += int(step_res.copy_bytes_d2h)
             last_exec_path = str(step_res.metadata.get("execution_path", ""))
@@ -796,10 +871,16 @@ class PyPTOAttnRunner:
 
         cfg = self._config
         expected_shape = (1, cfg.hidden_size)
-        ws = self._ensure_decode_workspace() if workspace is None else workspace
-        for h in ws.all_handles():
-            if not h.is_valid:
-                raise InvalidBufferHandleError("Decode workspace contains freed/invalid BufferHandle")
+        if self._use_composite and workspace is None:
+            io_x, io_out = self._ensure_composite_decode_io()
+        else:
+            ws = self._ensure_decode_workspace() if workspace is None else workspace
+            for h in ws.all_handles():
+                if not h.is_valid:
+                    raise InvalidBufferHandleError(
+                        "Decode workspace contains freed/invalid BufferHandle"
+                    )
+            io_x, io_out = ws.x, ws.out
 
         if out_buf is not None:
             if not isinstance(out_buf, BufferHandle) or not out_buf.is_valid:
@@ -809,7 +890,7 @@ class PyPTOAttnRunner:
                     f"out_buf must have shape {expected_shape} and dtype 'bf16', "
                     f"got shape={tuple(out_buf.shape)} dtype={out_buf.dtype!r}"
                 )
-        target_out = ws.out if out_buf is None else out_buf
+        target_out = io_out if out_buf is None else out_buf
 
         h2d_bytes = 0
         if isinstance(x_t, BufferHandle):
@@ -823,30 +904,46 @@ class PyPTOAttnRunner:
             x_buf = x_t
         else:
             host_t = to_host_torch_tensor(x_t, expected_shape=expected_shape, expected_dtype="bf16")
-            self._backend.copy_h2d(ws.x, host_t)
+            self._backend.copy_h2d(io_x, host_t)
             h2d_bytes += int(host_t.numel() * host_t.element_size())
-            x_buf = ws.x
+            x_buf = io_x
 
         t0 = time.perf_counter()
-        self._block.prepare_decode(max_seq=max_seq)
-        step_res = self._block.run_decode_step(
-            x=x_buf,
-            q_proj_w=w.q_proj,
-            k_proj_w=w.k_proj,
-            v_proj_w=w.v_proj,
-            o_proj_w=w.o_proj,
-            q_norm_w=w.q_norm,
-            k_norm_w=w.k_norm,
-            k_cache=k_cache,
-            v_cache=v_cache,
-            q_gate_buf=ws.q_gate,
-            k_buf=ws.k,
-            v_buf=ws.v,
-            q_rot_buf=ws.q_rot,
-            attn_o_buf=ws.attn_o,
-            out_buf=target_out,
-            seq_pos=seq_pos,
-        )
+        if self._use_composite:
+            self._block.prepare_composite_decode(max_seq=max_seq)
+            step_res = self._block.run_composite_decode_step(
+                x=x_buf,
+                q_proj_w=w.q_proj,
+                k_proj_w=w.k_proj,
+                v_proj_w=w.v_proj,
+                o_proj_w=w.o_proj,
+                q_norm_w=w.q_norm,
+                k_norm_w=w.k_norm,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                out_buf=target_out,
+                seq_pos=seq_pos,
+            )
+        else:
+            self._block.prepare_decode(max_seq=max_seq)
+            step_res = self._block.run_decode_step(
+                x=x_buf,
+                q_proj_w=w.q_proj,
+                k_proj_w=w.k_proj,
+                v_proj_w=w.v_proj,
+                o_proj_w=w.o_proj,
+                q_norm_w=w.q_norm,
+                k_norm_w=w.k_norm,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                q_gate_buf=ws.q_gate,
+                k_buf=ws.k,
+                v_buf=ws.v,
+                q_rot_buf=ws.q_rot,
+                attn_o_buf=ws.attn_o,
+                out_buf=target_out,
+                seq_pos=seq_pos,
+            )
         h2d_bytes += int(step_res.copy_bytes_h2d)
         d2h_bytes = int(step_res.copy_bytes_d2h)
 
@@ -985,6 +1082,20 @@ class PyPTOAttnRunner:
                                 self._backend.free_buffer(handle)
                             except Exception:
                                 pass
+                for io_pair in self._composite_prefill_io.values():
+                    for handle in io_pair:
+                        if handle.is_valid:
+                            try:
+                                self._backend.free_buffer(handle)
+                            except Exception:
+                                pass
+                if self._composite_decode_io is not None:
+                    for handle in self._composite_decode_io:
+                        if handle.is_valid:
+                            try:
+                                self._backend.free_buffer(handle)
+                            except Exception:
+                                pass
                 if self._owns_default_weights and self._default_weights is not None:
                     try:
                         free_attn_weight_handles(self._backend, self._default_weights)
@@ -1001,6 +1112,8 @@ class PyPTOAttnRunner:
             self._slots.clear()
             self._prefill_workspaces.clear()
             self._decode_workspace = None
+            self._composite_prefill_io.clear()
+            self._composite_decode_io = None
             self._closed = True
             if self._owns_backend:
                 self._backend.close()
