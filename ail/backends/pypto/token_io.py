@@ -78,12 +78,47 @@ def _backend_runtime_name(backend: PyPTOBackend) -> str:
     raise CompilationError("Unable to determine PyPTOBackend runtime")
 
 
-def make_embed_tokens_kernel(vocab_size: int, hidden_size: int) -> Callable[..., object]:
+def make_embed_tokens_kernel(
+    vocab_size: int,
+    hidden_size: int,
+    *,
+    dynamic_valid_t: bool = False,
+) -> Callable[..., object]:
     """Build dynamic-T device-resident BF16 token embedding row-gather kernel."""
     _validate_positive_int("vocab_size", vocab_size)
     _validate_aligned_dim("hidden_size", hidden_size)
     h_tile = math.gcd(256, hidden_size)
     n_h = hidden_size // h_tile
+
+    if dynamic_valid_t:
+
+        @pl.jit
+        def embed_tokens_lookup_vt(
+            token_ids: pl.Tensor[[_T_DYN], pl.INT32],
+            embed_weight: pl.Tensor[[vocab_size, hidden_size], pl.BF16],
+            valid_t: pl.Scalar[pl.INT32],
+            out: pl.Out[pl.Tensor[[_T_DYN, hidden_size], pl.BF16]],
+        ) -> pl.Tensor[[_T_DYN, hidden_size], pl.BF16]:
+            token_ids.bind_dynamic(0, _T_DYN)
+            out.bind_dynamic(0, _T_DYN)
+            t_dim = pl.tensor.dim(token_ids, 0)
+            n_work = t_dim * n_h
+            workers = pl.min(n_work, _EMBED_CORES)
+            for blk in pl.spmd(workers, name_hint="embed_tokens_lookup_vt"):
+                for work_id in pl.range(blk, n_work, workers):
+                    ti = work_id // n_h
+                    h0 = (work_id % n_h) * h_tile
+                    if ti < valid_t:
+                        tok_raw = pl.tensor.read(token_ids, [ti])
+                        tok_safe = pl.max(pl.min(tok_raw, vocab_size - 1), 0)
+                        tok_idx = pl.cast(tok_safe, target_type=pl.INDEX)
+                        chunk = pl.slice(embed_weight, [1, h_tile], [tok_idx, h0])
+                    else:
+                        chunk = pl.full([1, h_tile], dtype=pl.BF16, value=0.0)
+                    out = pl.assemble(out, chunk, [ti, h0])
+            return out
+
+        return embed_tokens_lookup_vt
 
     @pl.jit
     def embed_tokens_lookup(
@@ -476,6 +511,7 @@ class PyPTOTokenIO:
         self._closed = False
 
         self._embed_program: CompiledProgramHandle | None = None
+        self._embed_vt_program: CompiledProgramHandle | None = None
         self._lm_head_t1_program: CompiledProgramHandle | None = None
         self._lm_head_batch_program: CompiledProgramHandle | None = None
         self._registered_handles: dict[str, CompiledProgramHandle] = {}
@@ -560,6 +596,27 @@ class PyPTOTokenIO:
         self._embed_program = prog
         return prog
 
+    def _ensure_embed_valid_t_program(self) -> CompiledProgramHandle:
+        if self._embed_vt_program is not None and self._embed_vt_program.is_registered:
+            return self._embed_vt_program
+        v = self._config.vocab_size
+        h = self._config.hidden_size
+        prog = self._compile_and_register(
+            f"p2_vt_embed_tokens_v{v}_h{h}",
+            "embed_tokens_lookup_vt",
+            "bf16",
+            (v, h),
+            make_embed_tokens_kernel(v, h, dynamic_valid_t=True),
+            (
+                torch.empty((64,), dtype=torch.int32),
+                torch.empty((v, h), dtype=torch.bfloat16),
+                64,
+                torch.empty((64, h), dtype=torch.bfloat16),
+            ),
+        )
+        self._embed_vt_program = prog
+        return prog
+
     def _ensure_lm_head_t1_program(self) -> CompiledProgramHandle:
         if self._lm_head_t1_program is not None and self._lm_head_t1_program.is_registered:
             return self._lm_head_t1_program
@@ -634,10 +691,17 @@ class PyPTOTokenIO:
         )
         return self._token_ids_t1_ws
 
-    def prepare(self, *, include_batched_lm_head: bool = False) -> None:
+    def prepare(
+        self,
+        *,
+        include_batched_lm_head: bool = False,
+        include_embed_valid_t: bool = False,
+    ) -> None:
         """Compile and register shared embedding and LM head programs upfront."""
         self._require_open()
         self._ensure_embed_program()
+        if include_embed_valid_t:
+            self._ensure_embed_valid_t_program()
         self._ensure_lm_head_t1_program()
         self._ensure_logits_t1_ws()
         self._ensure_token_ids_t1_ws()
@@ -697,6 +761,7 @@ class PyPTOTokenIO:
         token_ids: BufferHandle | HostArray | Sequence[int],
         embed_weight: BufferHandle | HostArray,
         *,
+        valid_t: int | None = None,
         out: BufferHandle | None = None,
         return_device_buffer: bool = False,
     ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
@@ -705,7 +770,8 @@ class PyPTOTokenIO:
         v = self._config.vocab_size
         h = self._config.hidden_size
         t0 = time.perf_counter()
-        prog = self._ensure_embed_program()
+        if valid_t is not None:
+            _validate_positive_int("valid_t", valid_t)
         w_buf, owns_w = self._validate_vocab_weight(embed_weight, "embed_weight")
         ids_buf: BufferHandle
         owns_ids = False
@@ -728,18 +794,44 @@ class PyPTOTokenIO:
                     )
                 t_len = int(token_ids.shape[0])
                 ids_buf = token_ids
+                if valid_t is not None and valid_t > t_len:
+                    raise UnsupportedShapeError(
+                        f"valid_t ({valid_t}) exceeds token_ids capacity ({t_len})"
+                    )
             else:
                 ids_i32 = _coerce_token_ids(token_ids, v)
-                t_len = int(ids_i32.shape[0])
-                if t_len == 1:
-                    ids_buf = self._ensure_token_ids_t1_ws()
-                    self._backend.copy_h2d(ids_buf, ids_i32)
-                else:
+                host_len = int(ids_i32.shape[0])
+                if valid_t is not None and valid_t > host_len:
+                    raise UnsupportedShapeError(
+                        f"valid_t ({valid_t}) exceeds token_ids length ({host_len})"
+                    )
+                out_cap = (
+                    int(out.shape[0])
+                    if (out is not None and isinstance(out, BufferHandle) and len(out.shape) == 2)
+                    else host_len
+                )
+                if valid_t is not None and out_cap > host_len:
+                    t_len = out_cap
+                    padded_ids = torch.zeros((t_len,), dtype=torch.int32)
+                    padded_ids[:valid_t].copy_(ids_i32[:valid_t])
                     ids_buf = self._backend.alloc_buffer(
-                        BufferSpec((t_len,), "int32", "io"), init_data=ids_i32
+                        BufferSpec((t_len,), "int32", "io"), init_data=padded_ids
                     )
                     owns_ids = True
-                h2d_extra += int(ids_i32.numel() * ids_i32.element_size())
+                    h2d_extra += int(padded_ids.numel() * padded_ids.element_size())
+                else:
+                    t_len = host_len
+                    if t_len == 1:
+                        ids_buf = self._ensure_token_ids_t1_ws()
+                        self._backend.copy_h2d(ids_buf, ids_i32)
+                    else:
+                        ids_buf = self._backend.alloc_buffer(
+                            BufferSpec((t_len,), "int32", "io"), init_data=ids_i32
+                        )
+                        owns_ids = True
+                    h2d_extra += int(ids_i32.numel() * ids_i32.element_size())
+
+            eff_t = t_len if valid_t is None else valid_t
 
             if out is not None:
                 if (
@@ -758,7 +850,12 @@ class PyPTOTokenIO:
                 )
                 out_buf = temp_out
 
-            res = self._backend.run(prog, [ids_buf, w_buf], [out_buf])
+            if valid_t is None:
+                prog = self._ensure_embed_program()
+                res = self._backend.run(prog, [ids_buf, w_buf], [out_buf])
+            else:
+                prog = self._ensure_embed_valid_t_program()
+                res = self._backend.run(prog, [ids_buf, w_buf, eff_t], [out_buf])
             if return_device_buffer:
                 return out_buf, ExecutionResult(
                     outputs={},
@@ -773,7 +870,8 @@ class PyPTOTokenIO:
                 self._backend.copy_d2h(out_buf), expected_shape=(t_len, h), expected_dtype="bf16"
             )
             d2h_extra = int(out_host.numel() * out_host.element_size())
-            return out_host, ExecutionResult(
+            result_tensor = out_host[:eff_t].clone() if valid_t is not None else out_host
+            return result_tensor, ExecutionResult(
                 outputs={},
                 host_time_ms=(time.perf_counter() - t0) * 1000.0,
                 device_time_ms=None,
@@ -796,14 +894,17 @@ class PyPTOTokenIO:
         *,
         row_idx: int | None = None,
         all_tokens: bool = False,
+        valid_t: int | None = None,
         out: BufferHandle | None = None,
         return_device_buffer: bool = False,
     ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
-        """Compute LM Head logits ``[1, vocab]`` (last/selected token) or ``[T, vocab]``."""
+        """Compute LM Head logits ``[1, vocab]`` (last/selected token) or ``[valid_t, vocab]``."""
         self._require_open()
         h = self._config.hidden_size
         v = self._config.vocab_size
         t0 = time.perf_counter()
+        if valid_t is not None:
+            _validate_positive_int("valid_t", valid_t)
         w_buf, owns_w = self._validate_vocab_weight(lm_head_weight, "lm_head_weight")
         owns_hidden = False
         hidden_buf: BufferHandle
@@ -841,15 +942,24 @@ class PyPTOTokenIO:
                 owns_hidden = True
                 h2d_extra += int(host_h.numel() * host_h.element_size())
 
-            if not all_tokens or t_len == 1:
+            if valid_t is not None and valid_t > t_len:
+                raise UnsupportedShapeError(
+                    f"valid_t ({valid_t}) exceeds hidden capacity ({t_len})"
+                )
+            eff_t = t_len if valid_t is None else valid_t
+
+            if row_idx is not None and all_tokens:
+                raise UnsupportedShapeError("row_idx cannot be combined with all_tokens=True")
+
+            if not all_tokens or eff_t == 1:
                 if row_idx is None:
-                    sel_row = t_len - 1
+                    sel_row = eff_t - 1
                 else:
                     if isinstance(row_idx, bool) or not isinstance(row_idx, int):
                         raise UnsupportedShapeError(f"row_idx must be int, got {row_idx!r}")
-                    if row_idx < 0 or row_idx >= t_len:
+                    if row_idx < 0 or row_idx >= eff_t:
                         raise UnsupportedShapeError(
-                            f"row_idx={row_idx} out of range [0, {t_len})"
+                            f"row_idx={row_idx} out of range [0, {eff_t})"
                         )
                     sel_row = row_idx
                 prog = self._ensure_lm_head_t1_program()
@@ -897,12 +1007,10 @@ class PyPTOTokenIO:
                     "all_tokens=True with T > 1 returns host tensor [T, vocab]; "
                     "omit out/return_device_buffer"
                 )
-            if row_idx is not None:
-                raise UnsupportedShapeError("row_idx cannot be combined with all_tokens=True")
 
             m_chunk = self._lm_head_batch_tokens
-            n_full_chunks = t_len // m_chunk
-            tail_rows = t_len % m_chunk
+            n_full_chunks = eff_t // m_chunk
+            tail_rows = eff_t % m_chunk
             chunks: list[torch.Tensor] = []
             d2h_extra = 0
 
@@ -1006,6 +1114,7 @@ class PyPTOTokenIO:
         self._logits_batch_ws = None
         self._token_ids_t1_ws = None
         self._embed_program = None
+        self._embed_vt_program = None
         self._lm_head_t1_program = None
         self._lm_head_batch_program = None
         self._registered_handles.clear()

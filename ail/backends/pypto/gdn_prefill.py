@@ -151,6 +151,8 @@ def _validate_handle_shape_dtype(
 def build_conv_norm_gate_program(
     cfg: Qwen38GdnConfig,
     seq_len: int,
+    *,
+    dynamic_valid_t: bool = False,
 ) -> Callable[..., object]:
     """Build A5 @pl.jit program for causal short_conv + conv_state update + qk_norm + gates."""
     _validate_gdn_a5_config(cfg)
@@ -182,6 +184,238 @@ def build_conv_norm_gate_program(
     norm_group = math.gcd(8, qk_rows // norm_row_tile)
     norm_rows_tile = norm_row_tile * norm_group
     nchunk = t_pad // CHUNK_TILE
+
+    if dynamic_valid_t:
+
+        @pl.jit
+        def gdn_prefill_conv_norm_gate_dyn(
+            qkv_raw: pl.Tensor[[seq_len, qkv_width], pl.BF16],
+            a_proj: pl.Tensor[[seq_len, h], pl.BF16],
+            b_proj: pl.Tensor[[seq_len, h], pl.BF16],
+            conv1d_weight: pl.Tensor[[qkv_width, 1, k_conv], pl.BF16],
+            a_log: pl.Tensor[[h], pl.BF16],
+            dt_bias: pl.Tensor[[h], pl.BF16],
+            conv_state: pl.InOut[pl.Tensor[[k_conv - 1, qkv_width], pl.FP32]],
+            q_out: pl.Out[pl.Tensor[[t_pad, hg, dk], pl.FP16]],
+            k_out: pl.Out[pl.Tensor[[t_pad, hg, dk], pl.FP16]],
+            v_out: pl.Out[pl.Tensor[[t_pad, h, dv], pl.FP16]],
+            beta_out: pl.Out[pl.Tensor[[h, t_pad], pl.FP32]],
+            g_out: pl.Out[pl.Tensor[[t_pad, h], pl.FP32]],
+            valid_t: pl.Scalar[pl.INT32],
+        ) -> tuple[
+            pl.Tensor[[t_pad, hg, dk], pl.FP16],
+            pl.Tensor[[t_pad, hg, dk], pl.FP16],
+            pl.Tensor[[t_pad, h, dv], pl.FP16],
+            pl.Tensor[[h, t_pad], pl.FP32],
+            pl.Tensor[[t_pad, h], pl.FP32],
+        ]:
+            qkv_pad = pl.create_tensor([t_pad + k_conv - 1, qkv_width], dtype=pl.FP32)
+            q_conv = pl.create_tensor([t_pad, key_width], dtype=pl.FP32)
+            k_conv_t = pl.create_tensor([t_pad, key_width], dtype=pl.FP32)
+            v_flat = pl.reshape(v_out, [t_pad, val_width])
+            w_2d = pl.reshape(conv1d_weight, [qkv_width, k_conv])
+
+            for band in pl.spmd(qkv_width // state_tile, name_hint="build_qkv_pad"):
+                c0 = band * state_tile
+                qkv_pad[0 : k_conv - 1, c0 : c0 + state_tile] = conv_state[
+                    0 : k_conv - 1, c0 : c0 + state_tile
+                ]
+                for r in pl.range(0, full_16, tok_tile):
+                    qkv_pad[
+                        k_conv - 1 + r : k_conv - 1 + r + tok_tile,
+                        c0 : c0 + state_tile,
+                    ] = pl.cast(
+                        qkv_raw[r : r + tok_tile, c0 : c0 + state_tile],
+                        target_type=pl.FP32,
+                    )
+                if rem_16 > 0:
+                    tail = pl.slice(
+                        qkv_raw,
+                        [tok_tile, state_tile],
+                        [full_16, c0],
+                        valid_shape=[rem_16, state_tile],
+                        pad_value=0,
+                        clamp=True,
+                    )
+                    tail_fp32 = pl.fillpad(pl.cast(tail, target_type=pl.FP32), pad_value=0)
+                    qkv_pad[
+                        k_conv - 1 + full_16 : k_conv - 1 + full_16 + tok_tile,
+                        c0 : c0 + state_tile,
+                    ] = tail_fp32
+                conv_state[0 : k_conv - 1, c0 : c0 + state_tile] = qkv_pad[
+                    valid_t : valid_t + k_conv - 1, c0 : c0 + state_tile
+                ]
+
+            n_ch_blocks = qkv_width // ch_tile
+            for blk in pl.spmd(n_pad_tiles * n_ch_blocks, name_hint="short_conv_prefill"):
+                ti = blk // n_ch_blocks
+                cb = blk % n_ch_blocks
+                t0 = ti * tok_tile
+                c0 = cb * ch_tile
+                if ti < n_tok_tiles:
+                    if t0 < valid_t:
+                        w_pad = pl.cast(
+                            pl.slice(
+                                w_2d,
+                                [ch_tile, k_align],
+                                [c0, 0],
+                                valid_shape=[ch_tile, k_conv],
+                                pad_value=0,
+                                clamp=True,
+                            ),
+                            target_type=pl.FP32,
+                        )
+                        w_t = pl.transpose(w_pad, 0, 1)
+                        acc = pl.full([tok_tile, ch_tile], dtype=pl.FP32, value=0.0)
+                        for j in pl.unroll(k_conv):
+                            src = qkv_pad[t0 + j : t0 + j + tok_tile, c0 : c0 + ch_tile]
+                            acc = pl.add(acc, pl.col_expand_mul(src, w_t[j : j + 1, :]))
+                        den = pl.add(pl.exp(pl.neg(acc)), 1.0)
+                        y_tile = pl.div(acc, den)
+                        if t0 + tok_tile > valid_t:
+                            t_eff = valid_t - t0
+                            y_tile = pl.fillpad(
+                                pl.set_validshape(y_tile, t_eff, ch_tile),
+                                pad_value=0,
+                            )
+                    else:
+                        y_tile = pl.full([tok_tile, ch_tile], dtype=pl.FP32, value=0.0)
+                else:
+                    y_tile = pl.full([tok_tile, ch_tile], dtype=pl.FP32, value=0.0)
+
+                if c0 < key_width:
+                    q_conv[t0 : t0 + tok_tile, c0 : c0 + ch_tile] = y_tile
+                elif c0 < 2 * key_width:
+                    k_conv_t[t0 : t0 + tok_tile, c0 - key_width : c0 - key_width + ch_tile] = y_tile
+                else:
+                    v_flat[t0 : t0 + tok_tile, c0 - 2 * key_width : c0 - 2 * key_width + ch_tile] = (
+                        pl.cast(y_tile, target_type=pl.FP16, mode="rint")
+                    )
+
+            qo_rows = pl.reshape(q_out, [qk_rows, dk])
+            ko_rows = pl.reshape(k_out, [qk_rows, dk])
+            q_rows = pl.reshape(q_conv, [qk_rows, dk])
+            k_rows = pl.reshape(k_conv_t, [qk_rows, dk])
+            for blk in pl.spmd(qk_rows // norm_rows_tile, name_hint="qk_norm"):
+                r00 = blk * norm_rows_tile
+                for i in pl.pipeline(norm_group, stage=2):
+                    r0 = r00 + i * norm_row_tile
+                    qf = q_rows[r0 : r0 + norm_row_tile, :]
+                    q_inv = pl.rsqrt(pl.add(pl.row_sum(pl.mul(qf, qf)), eps), high_precision=True)
+                    q_normed = pl.mul(pl.row_expand_mul(qf, q_inv), q_scale)
+                    qo_rows[r0 : r0 + norm_row_tile, :] = pl.cast(
+                        q_normed, target_type=pl.FP16, mode="rint"
+                    )
+
+                    kf = k_rows[r0 : r0 + norm_row_tile, :]
+                    k_inv = pl.rsqrt(pl.add(pl.row_sum(pl.mul(kf, kf)), eps), high_precision=True)
+                    k_normed = pl.row_expand_mul(kf, k_inv)
+                    ko_rows[r0 : r0 + norm_row_tile, :] = pl.cast(
+                        k_normed, target_type=pl.FP16, mode="rint"
+                    )
+
+            for blk in pl.spmd(nchunk, name_hint="gate"):
+                t0 = blk * CHUNK_TILE
+                log_row = pl.cast(pl.reshape(a_log[:], [1, h]), target_type=pl.FP32)
+                bias_row = pl.cast(pl.reshape(dt_bias[:], [1, h]), target_type=pl.FP32)
+                decay_row = pl.neg(pl.exp(log_row))
+
+                if t0 + CHUNK_TILE <= seq_len:
+                    if t0 + CHUNK_TILE <= valid_t:
+                        bf = pl.cast(b_proj[t0 : t0 + CHUNK_TILE, :], target_type=pl.FP32)
+                        af = pl.cast(a_proj[t0 : t0 + CHUNK_TILE, :], target_type=pl.FP32)
+                        beta_tile = pl.recip(pl.add(pl.exp(pl.neg(bf)), 1.0))
+                        shifted = pl.col_expand_add(af, bias_row)
+                        soft = pl.log(pl.add(pl.exp(pl.minimum(shifted, SOFTPLUS_LINEAR)), 1.0))
+                        soft = pl.maximum(soft, shifted)
+                        g_tile = pl.col_expand_mul(soft, decay_row)
+                    elif t0 < valid_t:
+                        valid_rows = valid_t - t0
+                        bf = pl.cast(
+                            pl.slice(
+                                b_proj,
+                                [CHUNK_TILE, h],
+                                [t0, 0],
+                                valid_shape=[valid_rows, h],
+                                pad_value=0,
+                                clamp=True,
+                            ),
+                            target_type=pl.FP32,
+                        )
+                        af = pl.cast(
+                            pl.slice(
+                                a_proj,
+                                [CHUNK_TILE, h],
+                                [t0, 0],
+                                valid_shape=[valid_rows, h],
+                                pad_value=0,
+                                clamp=True,
+                            ),
+                            target_type=pl.FP32,
+                        )
+                        beta_raw = pl.recip(pl.add(pl.exp(pl.neg(bf)), 1.0))
+                        beta_tile = pl.fillpad(
+                            pl.set_validshape(beta_raw, valid_rows, h),
+                            pad_value=0,
+                        )
+                        shifted = pl.col_expand_add(af, bias_row)
+                        soft = pl.log(pl.add(pl.exp(pl.minimum(shifted, SOFTPLUS_LINEAR)), 1.0))
+                        soft = pl.maximum(soft, shifted)
+                        g_raw = pl.col_expand_mul(soft, decay_row)
+                        g_tile = pl.fillpad(
+                            pl.set_validshape(g_raw, valid_rows, h),
+                            pad_value=0,
+                        )
+                    else:
+                        beta_tile = pl.full([CHUNK_TILE, h], dtype=pl.FP32, value=0.0)
+                        g_tile = pl.full([CHUNK_TILE, h], dtype=pl.FP32, value=0.0)
+                elif t0 < valid_t:
+                    valid_rows = pl.min(CHUNK_TILE, valid_t - t0)
+                    bf = pl.cast(
+                        pl.slice(
+                            b_proj,
+                            [CHUNK_TILE, h],
+                            [t0, 0],
+                            valid_shape=[valid_rows, h],
+                            pad_value=0,
+                            clamp=True,
+                        ),
+                        target_type=pl.FP32,
+                    )
+                    af = pl.cast(
+                        pl.slice(
+                            a_proj,
+                            [CHUNK_TILE, h],
+                            [t0, 0],
+                            valid_shape=[valid_rows, h],
+                            pad_value=0,
+                            clamp=True,
+                        ),
+                        target_type=pl.FP32,
+                    )
+                    beta_raw = pl.recip(pl.add(pl.exp(pl.neg(bf)), 1.0))
+                    beta_tile = pl.fillpad(
+                        pl.set_validshape(beta_raw, valid_rows, h),
+                        pad_value=0,
+                    )
+                    shifted = pl.col_expand_add(af, bias_row)
+                    soft = pl.log(pl.add(pl.exp(pl.minimum(shifted, SOFTPLUS_LINEAR)), 1.0))
+                    soft = pl.maximum(soft, shifted)
+                    g_raw = pl.col_expand_mul(soft, decay_row)
+                    g_tile = pl.fillpad(
+                        pl.set_validshape(g_raw, valid_rows, h),
+                        pad_value=0,
+                    )
+                else:
+                    beta_tile = pl.full([CHUNK_TILE, h], dtype=pl.FP32, value=0.0)
+                    g_tile = pl.full([CHUNK_TILE, h], dtype=pl.FP32, value=0.0)
+
+                beta_out[:, t0 : t0 + CHUNK_TILE] = pl.transpose(beta_tile, 0, 1)
+                g_out[t0 : t0 + CHUNK_TILE, :] = g_tile
+
+            return q_out, k_out, v_out, beta_out, g_out
+
+        return gdn_prefill_conv_norm_gate_dyn
 
     @pl.jit
     def gdn_prefill_conv_norm_gate(
@@ -1020,6 +1254,7 @@ class PyPTOGdnPrefill:
         self._default_out_dtype = norm_out
 
         self._conv_programs: dict[int, CompiledProgramHandle] = {}
+        self._conv_dyn_programs: dict[int, CompiledProgramHandle] = {}
         self._delta_programs: dict[tuple[int, str, bool], CompiledProgramHandle] = {}
         self._pack_programs: dict[
             tuple[int, str, str, str, str, str], CompiledProgramHandle
@@ -1130,8 +1365,14 @@ class PyPTOGdnPrefill:
         backend_cache[spec.program_id] = handle
         return handle
 
-    def _ensure_conv_program(self, seq_len: int) -> CompiledProgramHandle:
-        cached = self._conv_programs.get(seq_len)
+    def _ensure_conv_program(
+        self,
+        seq_len: int,
+        *,
+        dynamic_valid_t: bool = False,
+    ) -> CompiledProgramHandle:
+        cache = self._conv_dyn_programs if dynamic_valid_t else self._conv_programs
+        cached = cache.get(seq_len)
         if cached is not None and cached.is_registered:
             return cached
 
@@ -1144,25 +1385,45 @@ class PyPTOGdnPrefill:
         eps_key = f"{float(cfg.rms_norm_eps):.17g}"
         eps_id = eps_key.replace("-", "m").replace("+", "p").replace(".", "d")
 
-        spec = ProgramSpec(
-            program_id=(
+        if dynamic_valid_t:
+            program_id = (
+                f"p2_gdn_conv_norm_gate_dyn_t{seq_len}_h{h}_hg{hg}_d{dk}x{dv}"
+                f"_k{k_conv}_eps{eps_id}_{self._runtime}"
+            )
+            extra_key: tuple[str, ...] = (
+                f"t_pad={t_pad}",
+                f"rms_norm_eps={eps_key}",
+                "io_state=bf16_io_fp32_state",
+                "dynamic_valid_t=1",
+                f"runtime={self._runtime}",
+            )
+        else:
+            program_id = (
                 f"p1_gdn_conv_norm_gate_t{seq_len}_h{h}_hg{hg}_d{dk}x{dv}"
                 f"_k{k_conv}_eps{eps_id}_{self._runtime}"
-            ),
-            kernel_name="gdn_prefill_conv_norm_gate",
-            dtype="bf16",
-            shape_bucket=(seq_len, qkv_width, h, hg, dk, dv),
-            extra_key=(
+            )
+            extra_key = (
                 f"t_pad={t_pad}",
                 f"rms_norm_eps={eps_key}",
                 "io_state=bf16_io_fp32_state",
                 f"runtime={self._runtime}",
-            ),
+            )
+
+        spec = ProgramSpec(
+            program_id=program_id,
+            kernel_name="gdn_prefill_conv_norm_gate",
+            dtype="bf16",
+            shape_bucket=(seq_len, qkv_width, h, hg, dk, dv),
+            extra_key=extra_key,
         )
-        handle = self._get_or_compile_program(
-            spec,
-            lambda: build_conv_norm_gate_program(cfg, seq_len),
-            lambda: (
+
+        def _build_callable() -> Callable[..., object]:
+            if dynamic_valid_t:
+                return build_conv_norm_gate_program(cfg, seq_len, dynamic_valid_t=True)
+            return build_conv_norm_gate_program(cfg, seq_len)
+
+        def _build_samples() -> tuple[object, ...]:
+            base: tuple[object, ...] = (
                 torch.empty((seq_len, qkv_width), dtype=torch.bfloat16),
                 torch.empty((seq_len, h), dtype=torch.bfloat16),
                 torch.empty((seq_len, h), dtype=torch.bfloat16),
@@ -1175,9 +1436,11 @@ class PyPTOGdnPrefill:
                 torch.empty((t_pad, h, dv), dtype=torch.float16),
                 torch.empty((h, t_pad), dtype=torch.float32),
                 torch.empty((t_pad, h), dtype=torch.float32),
-            ),
-        )
-        self._conv_programs[seq_len] = handle
+            )
+            return (*base, seq_len) if dynamic_valid_t else base
+
+        handle = self._get_or_compile_program(spec, _build_callable, _build_samples)
+        cache[seq_len] = handle
         return handle
 
     def _ensure_delta_program(
@@ -1303,7 +1566,13 @@ class PyPTOGdnPrefill:
         self._pack_programs[key] = handle
         return handle
 
-    def prepare(self, seq_len: int, *, out_dtype: str | None = None) -> None:
+    def prepare(
+        self,
+        seq_len: int,
+        *,
+        out_dtype: str | None = None,
+        dynamic_valid_t: bool = False,
+    ) -> None:
         """Compile and register prefill programs and allocate constants/scratch for ``seq_len``."""
         _validate_positive_int("seq_len", seq_len)
         eff_out = self._default_out_dtype if out_dtype is None else normalize_dtype_name(out_dtype)
@@ -1312,7 +1581,7 @@ class PyPTOGdnPrefill:
         t_pad = _padded_seq_len(seq_len)
         self._ensure_constants()
         self._ensure_scratch(t_pad)
-        self._ensure_conv_program(seq_len)
+        self._ensure_conv_program(seq_len, dynamic_valid_t=dynamic_valid_t)
         self._ensure_delta_program(seq_len, out_dtype=eff_out, flat_out=True)
 
     def run_prefill_core(
@@ -1328,9 +1597,23 @@ class PyPTOGdnPrefill:
         recurrent_state: BufferHandle,
         out_o: BufferHandle,
         seq_len: int,
+        valid_t: int | None = None,
     ) -> ExecutionResult:
-        """Execute full prefill core (`short_conv` + `qk_norm_gates` + `delta_rule`) on device."""
+        """Execute full prefill core (`short_conv` + `qk_norm_gates` + `delta_rule`) on device.
+
+        When ``valid_t`` is provided (``1 <= valid_t <= seq_len``), executes on fixed physical
+        workspace ``seq_len`` (e.g. ``64``) while updating ``conv_state`` from
+        ``qkv_pad[valid_t : valid_t + k_conv - 1]`` and zeroing padded rows ``[valid_t : t_pad)``
+        so ``delta_rule_prefill`` performs an exact identity transform on ``recurrent_state``
+        without recompiling.
+        """
         _validate_positive_int("seq_len", seq_len)
+        if valid_t is not None:
+            _validate_positive_int("valid_t", valid_t)
+            if valid_t > seq_len:
+                raise UnsupportedShapeError(
+                    f"valid_t ({valid_t}) exceeds physical seq_len ({seq_len})"
+                )
         cfg = self._config
         h, hg = cfg.linear_num_value_heads, cfg.linear_num_key_heads
         dk, dv = cfg.linear_key_head_dim, cfg.linear_value_head_dim
@@ -1353,20 +1636,33 @@ class PyPTOGdnPrefill:
         t_pad = _padded_seq_len(seq_len)
         b_tril, b_mask, b_eye, b_mdiag = self._ensure_constants()
         scratch = self._ensure_scratch(t_pad)
-        conv_prog = self._ensure_conv_program(seq_len)
+
+        dyn_cached = self._conv_dyn_programs.get(seq_len)
+        static_cached = self._conv_programs.get(seq_len)
+        use_dynamic = valid_t is not None or (
+            dyn_cached is not None
+            and dyn_cached.is_registered
+            and not (static_cached is not None and static_cached.is_registered)
+        )
+        eff_valid_t = seq_len if valid_t is None else valid_t
+        conv_prog = self._ensure_conv_program(seq_len, dynamic_valid_t=use_dynamic)
         delta_prog = self._ensure_delta_program(seq_len, out_dtype=out_dtype, flat_out=True)
+
+        conv_inputs: list[BufferHandle | int] = [
+            qkv_raw,
+            a_proj,
+            b_proj,
+            conv1d_weight,
+            a_log,
+            dt_bias,
+            conv_state,
+        ]
+        if use_dynamic:
+            conv_inputs.append(eff_valid_t)
 
         res_conv = self._backend.run(
             conv_prog,
-            inputs=[
-                qkv_raw,
-                a_proj,
-                b_proj,
-                conv1d_weight,
-                a_log,
-                dt_bias,
-                conv_state,
-            ],
+            inputs=conv_inputs,
             outputs=[
                 scratch.q_pad,
                 scratch.k_pad,
@@ -1400,6 +1696,7 @@ class PyPTOGdnPrefill:
             metadata={
                 "execution_path": res_delta.metadata.get("execution_path", ""),
                 "seq_len": seq_len,
+                "valid_t": eff_valid_t,
                 "padded_seq_len": t_pad,
                 "chunk_tile": CHUNK_TILE,
                 "out_dtype": out_dtype,
