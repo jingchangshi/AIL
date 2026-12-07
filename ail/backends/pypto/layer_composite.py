@@ -136,6 +136,10 @@ def _validate_gdn_layer_a5_config(cfg: Qwen38FullConfig) -> Qwen38GdnConfig:
     return gdn_cfg
 
 
+def _float_id(value: float) -> str:
+    return f"{float(value):.17g}".replace("-", "m").replace("+", "p").replace(".", "d")
+
+
 def _config_tag(cfg: Qwen38FullConfig) -> str:
     g = cfg.gdn_config
     return (
@@ -144,6 +148,8 @@ def _config_tag(cfg: Qwen38FullConfig) -> str:
         f"_hv{g.linear_num_value_heads}_hk{g.linear_num_key_heads}_dk{g.linear_key_head_dim}"
         f"_dv{g.linear_value_head_dim}_k{g.linear_conv_kernel_dim}"
         f"_zc{int(cfg.zero_centered_rmsnorm)}_gate{int(cfg.attn_output_gate)}"
+        f"_eps{_float_id(cfg.rms_norm_eps)}_geps{_float_id(g.rms_norm_eps)}"
+        f"_th{_float_id(cfg.rope_theta)}_prf{_float_id(cfg.partial_rotary_factor)}"
     )
 
 
@@ -3756,10 +3762,8 @@ class PyPTOCompositeLayerExecutor:
     ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
         """Run one T=1 GDN Decoder Layer decode step in 1 launch."""
         self._require_open()
-        self.prepare_decode()
         c = self._config
         g = c.gdn_config
-        res_w, owns_w = self._resolve_gdn_layer_weights(layer_weights)
         _validate_handle(conv_state, "conv_state", (g.linear_conv_kernel_dim - 1, g.qkv_width), "fp32")
         _validate_handle(
             recurrent_state,
@@ -3767,18 +3771,28 @@ class PyPTOCompositeLayerExecutor:
             (g.linear_num_value_heads, g.linear_key_head_dim, g.linear_value_head_dim),
             "fp32",
         )
+        hx: torch.Tensor | None = None
+        if isinstance(x_t, BufferHandle):
+            _validate_handle(x_t, "x_t", (1, c.hidden_size), "bf16")
+        else:
+            hx = to_host_torch_tensor(x_t, expected_shape=(1, c.hidden_size), expected_dtype="bf16")
+        if out_buf is not None:
+            _validate_handle(out_buf, "out_buf", (1, c.hidden_size), "bf16")
+            if isinstance(x_t, BufferHandle) and x_t is out_buf:
+                raise UnsupportedShapeError("out_buf must be distinct from input BufferHandle for 1-launch layer")
+        self.prepare_decode()
+        res_w, owns_w = self._resolve_gdn_layer_weights(layer_weights)
         io = self._ensure_io_buffers(1)
         try:
             h2d_bytes = 0
             if isinstance(x_t, BufferHandle):
-                _validate_handle(x_t, "x_t", (1, c.hidden_size), "bf16")
                 x_buf = x_t
             else:
-                hx = to_host_torch_tensor(x_t, expected_shape=(1, c.hidden_size), expected_dtype="bf16")
+                assert hx is not None
                 self._backend.copy_h2d(io.hidden_a, hx)
                 h2d_bytes += int(hx.numel() * hx.element_size())
                 x_buf = io.hidden_a
-            target_out = io.hidden_b if out_buf is None else _validate_handle(out_buf, "out_buf", (1, c.hidden_size), "bf16")
+            target_out = io.hidden_b if out_buf is None else out_buf
             if x_buf is target_out:
                 raise UnsupportedShapeError("out_buf must be distinct from input BufferHandle for 1-launch layer")
             prog = self._ensure_gdn_decode_prog()
@@ -3848,11 +3862,9 @@ class PyPTOCompositeLayerExecutor:
     ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
         """Run one GDN Decoder Layer prefill chunk (`valid_t <= chunk_tokens`) in 1 launch."""
         self._require_open()
-        self.prepare_prefill()
         c = self._config
         g = c.gdn_config
         ct = self._chunk_tokens
-        res_w, owns_w = self._resolve_gdn_layer_weights(layer_weights)
         _validate_handle(conv_state, "conv_state", (g.linear_conv_kernel_dim - 1, g.qkv_width), "fp32")
         _validate_handle(
             recurrent_state,
@@ -3860,22 +3872,34 @@ class PyPTOCompositeLayerExecutor:
             (g.linear_num_value_heads, g.linear_key_head_dim, g.linear_value_head_dim),
             "fp32",
         )
+        hx: torch.Tensor | None = None
+        if isinstance(x, BufferHandle):
+            _validate_handle(x, "x", (ct, c.hidden_size), "bf16")
+            eff_t = ct if valid_t is None else _validate_positive_int("valid_t", valid_t)
+        else:
+            hx = to_host_torch_tensor(x, expected_dtype="bf16")
+            if hx.ndim != 2 or hx.shape[1] != c.hidden_size or not (1 <= int(hx.shape[0]) <= ct):
+                raise UnsupportedShapeError(
+                    f"x chunk must have shape [1..{ct}, {c.hidden_size}], got {tuple(hx.shape)}"
+                )
+            eff_t = int(hx.shape[0]) if valid_t is None else _validate_positive_int("valid_t", valid_t)
+            if eff_t > int(hx.shape[0]):
+                raise UnsupportedShapeError(f"valid_t={eff_t} > x rows={int(hx.shape[0])}")
+        if eff_t > ct:
+            raise UnsupportedShapeError(f"valid_t={eff_t} exceeds chunk_tokens={ct}")
+        if out_buf is not None:
+            _validate_handle(out_buf, "out_buf", (ct, c.hidden_size), "bf16")
+            if isinstance(x, BufferHandle) and x is out_buf:
+                raise UnsupportedShapeError("out_buf must be distinct from input BufferHandle for 1-launch layer")
+        self.prepare_prefill()
+        res_w, owns_w = self._resolve_gdn_layer_weights(layer_weights)
         io = self._ensure_io_buffers(ct)
         try:
             h2d_bytes = 0
             if isinstance(x, BufferHandle):
-                _validate_handle(x, "x", (ct, c.hidden_size), "bf16")
                 x_buf = x
-                eff_t = ct if valid_t is None else _validate_positive_int("valid_t", valid_t)
             else:
-                hx = to_host_torch_tensor(x, expected_dtype="bf16")
-                if hx.ndim != 2 or hx.shape[1] != c.hidden_size or not (1 <= int(hx.shape[0]) <= ct):
-                    raise UnsupportedShapeError(
-                        f"x chunk must have shape [1..{ct}, {c.hidden_size}], got {tuple(hx.shape)}"
-                    )
-                eff_t = int(hx.shape[0]) if valid_t is None else _validate_positive_int("valid_t", valid_t)
-                if eff_t > int(hx.shape[0]):
-                    raise UnsupportedShapeError(f"valid_t={eff_t} > x rows={int(hx.shape[0])}")
+                assert hx is not None
                 if int(hx.shape[0]) == ct:
                     stage = hx.contiguous()
                 else:
@@ -3884,9 +3908,7 @@ class PyPTOCompositeLayerExecutor:
                 self._backend.copy_h2d(io.hidden_a, stage)
                 h2d_bytes += int(stage.numel() * stage.element_size())
                 x_buf = io.hidden_a
-            if eff_t > ct:
-                raise UnsupportedShapeError(f"valid_t={eff_t} exceeds chunk_tokens={ct}")
-            target_out = io.hidden_b if out_buf is None else _validate_handle(out_buf, "out_buf", (ct, c.hidden_size), "bf16")
+            target_out = io.hidden_b if out_buf is None else out_buf
             if x_buf is target_out:
                 raise UnsupportedShapeError("out_buf must be distinct from input BufferHandle for 1-launch layer")
             b_tril, b_mask, b_eye, b_mdiag = self._ensure_gdn_constants()
@@ -4027,25 +4049,33 @@ class PyPTOCompositeLayerExecutor:
                 f"k_cache must have shape [max_seq>0, {c.num_key_value_heads}, {c.head_dim}]"
             )
         ms = int(k_cache.shape[0])
-        self.prepare_decode(max_seq=ms)
-        if isinstance(seq_pos, bool) or not isinstance(seq_pos, int) or seq_pos < 0 or seq_pos + 1 > ms:
-            raise UnsupportedShapeError(f"seq_pos must be in [0, {ms - 1}], got {seq_pos!r}")
-        res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
         kv_shape = (ms, c.num_key_value_heads, c.head_dim)
         _validate_handle(k_cache, "k_cache", kv_shape, "bf16")
         _validate_handle(v_cache, "v_cache", kv_shape, "bf16")
+        if isinstance(seq_pos, bool) or not isinstance(seq_pos, int) or seq_pos < 0 or seq_pos + 1 > ms:
+            raise UnsupportedShapeError(f"seq_pos must be in [0, {ms - 1}], got {seq_pos!r}")
+        hx: torch.Tensor | None = None
+        if isinstance(x_t, BufferHandle):
+            _validate_handle(x_t, "x_t", (1, c.hidden_size), "bf16")
+        else:
+            hx = to_host_torch_tensor(x_t, expected_shape=(1, c.hidden_size), expected_dtype="bf16")
+        if out_buf is not None:
+            _validate_handle(out_buf, "out_buf", (1, c.hidden_size), "bf16")
+            if isinstance(x_t, BufferHandle) and x_t is out_buf:
+                raise UnsupportedShapeError("out_buf must be distinct from input BufferHandle for 1-launch layer")
+        self.prepare_decode(max_seq=ms)
+        res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
         io = self._ensure_io_buffers(1)
         try:
             h2d_bytes = 0
             if isinstance(x_t, BufferHandle):
-                _validate_handle(x_t, "x_t", (1, c.hidden_size), "bf16")
                 x_buf = x_t
             else:
-                hx = to_host_torch_tensor(x_t, expected_shape=(1, c.hidden_size), expected_dtype="bf16")
+                assert hx is not None
                 self._backend.copy_h2d(io.hidden_a, hx)
                 h2d_bytes += int(hx.numel() * hx.element_size())
                 x_buf = io.hidden_a
-            target_out = io.hidden_b if out_buf is None else _validate_handle(out_buf, "out_buf", (1, c.hidden_size), "bf16")
+            target_out = io.hidden_b if out_buf is None else out_buf
             if x_buf is target_out:
                 raise UnsupportedShapeError("out_buf must be distinct from input BufferHandle for 1-launch layer")
             inv_freq_h = self._ensure_inv_freq()
@@ -4124,29 +4154,41 @@ class PyPTOCompositeLayerExecutor:
                 f"k_cache must have shape [max_seq>0, {c.num_key_value_heads}, {c.head_dim}]"
             )
         ms = int(k_cache.shape[0])
-        self.prepare_prefill(max_seq=ms)
-        if isinstance(seq_pos, bool) or not isinstance(seq_pos, int) or seq_pos < 0:
-            raise UnsupportedShapeError(f"seq_pos must be non-negative int, got {seq_pos!r}")
-        res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
         kv_shape = (ms, c.num_key_value_heads, c.head_dim)
         _validate_handle(k_cache, "k_cache", kv_shape, "bf16")
         _validate_handle(v_cache, "v_cache", kv_shape, "bf16")
+        if isinstance(seq_pos, bool) or not isinstance(seq_pos, int) or seq_pos < 0:
+            raise UnsupportedShapeError(f"seq_pos must be non-negative int, got {seq_pos!r}")
+        hx: torch.Tensor | None = None
+        if isinstance(x, BufferHandle):
+            _validate_handle(x, "x", (ct, c.hidden_size), "bf16")
+            eff_t = ct if valid_t is None else _validate_positive_int("valid_t", valid_t)
+        else:
+            hx = to_host_torch_tensor(x, expected_dtype="bf16")
+            if hx.ndim != 2 or hx.shape[1] != c.hidden_size or not (1 <= int(hx.shape[0]) <= ct):
+                raise UnsupportedShapeError(
+                    f"x chunk must have shape [1..{ct}, {c.hidden_size}], got {tuple(hx.shape)}"
+                )
+            eff_t = int(hx.shape[0]) if valid_t is None else _validate_positive_int("valid_t", valid_t)
+            if eff_t > int(hx.shape[0]):
+                raise UnsupportedShapeError(f"valid_t={eff_t} > x rows={int(hx.shape[0])}")
+        if eff_t > ct or seq_pos + eff_t > ms:
+            raise UnsupportedShapeError(
+                f"Invalid valid_t={eff_t} for chunk_tokens={ct}, seq_pos={seq_pos}, max_seq={ms}"
+            )
+        if out_buf is not None:
+            _validate_handle(out_buf, "out_buf", (ct, c.hidden_size), "bf16")
+            if isinstance(x, BufferHandle) and x is out_buf:
+                raise UnsupportedShapeError("out_buf must be distinct from input BufferHandle for 1-launch layer")
+        self.prepare_prefill(max_seq=ms)
+        res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
         io = self._ensure_io_buffers(ct)
         try:
             h2d_bytes = 0
             if isinstance(x, BufferHandle):
-                _validate_handle(x, "x", (ct, c.hidden_size), "bf16")
                 x_buf = x
-                eff_t = ct if valid_t is None else _validate_positive_int("valid_t", valid_t)
             else:
-                hx = to_host_torch_tensor(x, expected_dtype="bf16")
-                if hx.ndim != 2 or hx.shape[1] != c.hidden_size or not (1 <= int(hx.shape[0]) <= ct):
-                    raise UnsupportedShapeError(
-                        f"x chunk must have shape [1..{ct}, {c.hidden_size}], got {tuple(hx.shape)}"
-                    )
-                eff_t = int(hx.shape[0]) if valid_t is None else _validate_positive_int("valid_t", valid_t)
-                if eff_t > int(hx.shape[0]):
-                    raise UnsupportedShapeError(f"valid_t={eff_t} > x rows={int(hx.shape[0])}")
+                assert hx is not None
                 if int(hx.shape[0]) == ct:
                     stage = hx.contiguous()
                 else:
@@ -4155,11 +4197,7 @@ class PyPTOCompositeLayerExecutor:
                 self._backend.copy_h2d(io.hidden_a, stage)
                 h2d_bytes += int(stage.numel() * stage.element_size())
                 x_buf = io.hidden_a
-            if eff_t > ct or seq_pos + eff_t > ms:
-                raise UnsupportedShapeError(
-                    f"Invalid valid_t={eff_t} for chunk_tokens={ct}, seq_pos={seq_pos}, max_seq={ms}"
-                )
-            target_out = io.hidden_b if out_buf is None else _validate_handle(out_buf, "out_buf", (ct, c.hidden_size), "bf16")
+            target_out = io.hidden_b if out_buf is None else out_buf
             if x_buf is target_out:
                 raise UnsupportedShapeError("out_buf must be distinct from input BufferHandle for 1-launch layer")
             inv_freq_h = self._ensure_inv_freq()
@@ -4231,11 +4269,19 @@ class PyPTOCompositeLayerExecutor:
     ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
         """Run arbitrary-length GDN Decoder Layer prefill using 1 launch per chunk."""
         self._require_open()
-        self.prepare_prefill()
         c = self._config
+        g = c.gdn_config
         ct = self._chunk_tokens
+        _validate_handle(conv_state, "conv_state", (g.linear_conv_kernel_dim - 1, g.qkv_width), "fp32")
+        _validate_handle(
+            recurrent_state,
+            "recurrent_state",
+            (g.linear_num_value_heads, g.linear_key_head_dim, g.linear_value_head_dim),
+            "fp32",
+        )
         if isinstance(x, BufferHandle):
             _validate_handle(x, "x", (ct, c.hidden_size), "bf16")
+            self.prepare_prefill()
             return self.run_gdn_layer_prefill_chunk(
                 x,
                 layer_weights,
@@ -4250,6 +4296,7 @@ class PyPTOCompositeLayerExecutor:
         if hx.ndim != 2 or hx.shape[0] <= 0 or hx.shape[1] != c.hidden_size:
             raise UnsupportedShapeError(f"x must have shape [T>0, {c.hidden_size}], got {tuple(hx.shape)}")
         seq_len = int(hx.shape[0])
+        self.prepare_prefill()
         res_w, owns_w = self._resolve_gdn_layer_weights(layer_weights)
         try:
             t0 = time.perf_counter()
@@ -4307,9 +4354,19 @@ class PyPTOCompositeLayerExecutor:
             raise UnsupportedShapeError(
                 f"k_cache must have shape [max_seq>0, {c.num_key_value_heads}, {c.head_dim}]"
             )
-        self.prepare_prefill(max_seq=int(k_cache.shape[0]))
+        ms = int(k_cache.shape[0])
+        kv_shape = (ms, c.num_key_value_heads, c.head_dim)
+        _validate_handle(k_cache, "k_cache", kv_shape, "bf16")
+        _validate_handle(v_cache, "v_cache", kv_shape, "bf16")
+        if isinstance(seq_pos, bool) or not isinstance(seq_pos, int) or seq_pos < 0:
+            raise UnsupportedShapeError(f"seq_pos must be non-negative int, got {seq_pos!r}")
         if isinstance(x, BufferHandle):
             _validate_handle(x, "x", (ct, c.hidden_size), "bf16")
+            if seq_pos + ct > ms:
+                raise UnsupportedShapeError(
+                    f"KV cache capacity exceeded: seq_pos={seq_pos} + T={ct} > max_seq={ms}"
+                )
+            self.prepare_prefill(max_seq=ms)
             return self.run_attn_layer_prefill_chunk(
                 x,
                 layer_weights,
@@ -4325,6 +4382,11 @@ class PyPTOCompositeLayerExecutor:
         if hx.ndim != 2 or hx.shape[0] <= 0 or hx.shape[1] != c.hidden_size:
             raise UnsupportedShapeError(f"x must have shape [T>0, {c.hidden_size}], got {tuple(hx.shape)}")
         seq_len = int(hx.shape[0])
+        if seq_pos + seq_len > ms:
+            raise UnsupportedShapeError(
+                f"KV cache capacity exceeded: seq_pos={seq_pos} + T={seq_len} > max_seq={ms}"
+            )
+        self.prepare_prefill(max_seq=ms)
         res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
         try:
             t0 = time.perf_counter()
@@ -4429,7 +4491,11 @@ class PyPTOCompositeLayerExecutor:
                 if target_final is None:
                     cur_out = io.hidden_a if cur_in is not io.hidden_a else io.hidden_b
                 elif steps_left == 0:
-                    cur_out = target_final
+                    cur_out = (
+                        target_final
+                        if target_final is not cur_in
+                        else (io.hidden_a if cur_in is not io.hidden_a else io.hidden_b)
+                    )
                 else:
                     odd_buf = io.hidden_a if target_final is not io.hidden_a else io.hidden_b
                     even_buf = io.hidden_b if odd_buf is io.hidden_a else io.hidden_a

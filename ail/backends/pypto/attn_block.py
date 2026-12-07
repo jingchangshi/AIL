@@ -127,10 +127,13 @@ def _eps_keys(eps: float) -> tuple[str, str]:
 
 
 def _config_tag(cfg: Qwen38FullConfig) -> str:
+    _, eps_id = _eps_keys(cfg.rms_norm_eps)
+    _, theta_id = _eps_keys(cfg.rope_theta)
+    _, prf_id = _eps_keys(cfg.partial_rotary_factor)
     return (
         f"hs{cfg.hidden_size}_hq{cfg.num_attention_heads}_hkv{cfg.num_key_value_heads}"
         f"_d{cfg.head_dim}_rot{cfg.rotary_dim}_gate{int(cfg.attn_output_gate)}"
-        f"_zc{int(cfg.zero_centered_rmsnorm)}"
+        f"_zc{int(cfg.zero_centered_rmsnorm)}_eps{eps_id}_th{theta_id}_prf{prf_id}"
     )
 
 

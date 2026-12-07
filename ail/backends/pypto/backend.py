@@ -219,6 +219,8 @@ class PyPTOBackend:
         )
         if self._target.backend_type not in ("ascend950", "ascend910"):
             raise CompilationError(f"Unsupported backend_type {self._target.backend_type!r}")
+        self._runtime_explicit = target is not None and target.runtime_kind != "simpler"
+        self._worker_factory = worker_factory
         self._runtime_name = _resolve_runtime_name(self._target.runtime_kind)
         self._save_kernels = bool(save_kernels)
         self._backend_id = f"pypto-{uuid.uuid4().hex[:12]}"
@@ -268,6 +270,49 @@ class PyPTOBackend:
     def _cleanup_owned_compile_root(self) -> None:
         if self._owns_compile_root and self._compile_root.exists():
             shutil.rmtree(self._compile_root, ignore_errors=True)
+
+    def select_default_runtime(self, runtime_name: str) -> str:
+        """Select a default runtime on an unused backend whose runtime was not explicitly fixed."""
+        self._require_operational()
+        resolved = _resolve_runtime_name(runtime_name)
+        if self._runtime_explicit:
+            return self._runtime_name
+        if (
+            self._programs
+            or self._live_buffers
+            or self._run_count > 0
+            or self._h2d_count > 0
+            or self._d2h_count > 0
+        ):
+            return self._runtime_name
+        if resolved == self._runtime_name:
+            return self._runtime_name
+        self._target = BackendTarget(
+            backend_type=self._target.backend_type,
+            execution_mode=self._target.execution_mode,
+            runtime_kind=resolved,
+            device_id=self._target.device_id,
+        )
+        old_worker = self._worker
+        self._worker = None
+        if old_worker is not None:
+            try:
+                old_worker.close()
+            except Exception:
+                pass
+        self._runtime_name = resolved
+        if old_worker is not None or self._worker_factory is not None:
+            if self._worker_factory is not None:
+                try:
+                    self._worker = self._worker_factory(self._target, self._runtime_name)
+                except Exception as exc:
+                    self._closed = True
+                    self._cleanup_owned_compile_root()
+                    raise BackendError(f"Failed to initialize worker: {exc}") from exc
+            else:
+                self._worker = self._init_chip_worker()
+        self._refresh_dlopen_counts()
+        return self._runtime_name
 
     @property
     def strace_active(self) -> bool:

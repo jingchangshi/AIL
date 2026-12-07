@@ -762,14 +762,41 @@ class PyPTOQwen38Runner:
             raise ValueError(
                 f"max_seq ({max_seq}) exceeds max_position_embeddings ({config.max_position_embeddings})"
             )
+        supported_rts = ("tensormap_and_ringbuffer", "percounter", "host_build_graph")
         if runtime is None:
-            try:
-                req_rt = _backend_runtime_name(backend)
-            except CompilationError:
-                req_rt = self.DEFAULT_PRODUCTION_RUNTIME
+            if hasattr(backend, "select_default_runtime"):
+                req_rt = backend.select_default_runtime(self.DEFAULT_PRODUCTION_RUNTIME)
+            else:
+                try:
+                    req_rt = _backend_runtime_name(backend)
+                except CompilationError:
+                    req_rt = self.DEFAULT_PRODUCTION_RUNTIME
         else:
             req_rt = _resolve_runtime_name(runtime)
-        supported_rts = ("tensormap_and_ringbuffer", "percounter", "host_build_graph")
+            if req_rt not in supported_rts:
+                raise CompilationError(
+                    f"PyPTOQwen38Runner requires runtime in {supported_rts!r}, got {runtime!r}"
+                )
+            is_fresh_non_explicit = (
+                not bool(getattr(backend, "_runtime_explicit", True))
+                and not bool(getattr(backend, "_programs", None))
+                and not bool(getattr(backend, "_live_buffers", None))
+                and int(getattr(backend, "run_count", 0)) == 0
+                and int(backend.stats().get("h2d_count", 0)) == 0
+                and int(backend.stats().get("d2h_count", 0)) == 0
+            )
+            if is_fresh_non_explicit and hasattr(backend, "select_default_runtime"):
+                adopted = backend.select_default_runtime(req_rt)
+                if adopted != req_rt:
+                    raise CompilationError(
+                        f"Backend runtime {adopted!r} does not match requested runtime {req_rt!r}"
+                    )
+            else:
+                backend_rt = _backend_runtime_name(backend)
+                if backend_rt != req_rt:
+                    raise CompilationError(
+                        f"Backend runtime {backend_rt!r} does not match requested runtime {req_rt!r}"
+                    )
         if req_rt not in supported_rts:
             raise CompilationError(
                 f"PyPTOQwen38Runner requires runtime in {supported_rts!r}, got {runtime!r}"
@@ -1634,7 +1661,7 @@ class PyPTOQwen38Runner:
         if s0 is not None:
             s_lm_emb = _add_strace_agg(s_lm_emb, self._backend.strace_snapshot().diff(s0))
 
-        # 2. All 64 Decoder Layers strictly resident on device via unified `forward_layers_resident`.
+        # 2. All Decoder Layers strictly resident on device via unified `forward_layers_resident`.
         layer_obs = _QwenRunnerLayerObserver(self._backend)
         cur_buf, captured, layer_res = self._decoder_runner.forward_layers_resident(
             ws.hidden,
@@ -1642,7 +1669,7 @@ class PyPTOQwen38Runner:
             state,
             valid_tokens=eff_valid_t,
             physical_capacity=chunk_t,
-            out_buf=ws.hidden,
+            out_buf=None,
             capture_layer_outputs=capture_layer_outputs,
             observer=layer_obs,
             fuse_mlp_residual=False,
