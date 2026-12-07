@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -107,6 +108,13 @@ def _callable_resource_snapshot(backend: PyPTOBackend, runner: PyPTOQwen38Runner
     }
 
 
+def _resolve_logical_device_id(default_id: int) -> int:
+    raw = os.environ.get("AIL_LOGICAL_DEVICE_ID", "").strip()
+    if raw:
+        return int(raw)
+    return default_id
+
+
 def run_baseline(
     *,
     mode: str = "perf",
@@ -117,8 +125,9 @@ def run_baseline(
     evidence_dir: Path | None = None,
     skip_golden: bool = False,
     all_heldout_golden: bool = False,
+    strace: bool = True,
 ) -> dict[str, Any]:
-    """Run solo Ascend950 PR 64L baseline (`T=134` prefill + 32-step decode) with `[STRACE]`."""
+    """Run solo Ascend950 PR 64L R0 TMR baseline (`T=134` prefill + 32-step decode)."""
     wdir = weights_dir or _resolve_weights_dir()
     ev_dir = evidence_dir or _resolve_evidence_dir()
     ev_dir.mkdir(parents=True, exist_ok=True)
@@ -126,7 +135,8 @@ def run_baseline(
 
     cfg = QWEN3_8_27B_FULL_CONFIG
     rt_cfg = load_runtime_config(repo_root=REPO_ROOT)
-    phys_id = resolve_physical_device_id(rt_cfg.logical_device_id)
+    logical_device_id = _resolve_logical_device_id(rt_cfg.logical_device_id)
+    phys_id = resolve_physical_device_id(logical_device_id)
     hbm_start = query_live_npu_hbm_info(phys_id)
 
     tok_json = wdir / "tokenizer.json"
@@ -142,14 +152,26 @@ def run_baseline(
         backend_type=rt_cfg.backend_type,
         execution_mode="onboard",
         runtime_kind="tensormap_and_ringbuffer",
-        device_id=rt_cfg.logical_device_id,
+        device_id=logical_device_id,
     )
     backend = PyPTOBackend(
         target=target,
         compile_root=ev_dir / "build_output",
         save_kernels=False,
     )
-    runner = PyPTOQwen38Runner(backend, cfg, max_seq=max_seq)
+    # Historical R0 baseline: explicitly pin TMR and disable all composite paths.
+    runner = PyPTOQwen38Runner(
+        backend,
+        cfg,
+        max_seq=max_seq,
+        runtime="tensormap_and_ringbuffer",
+        use_layer_composite=False,
+        use_gdn_composite=False,
+        use_attn_composite=False,
+        use_mlp_composite=False,
+    )
+    actual_runtime = getattr(runner, "_runtime", "tensormap_and_ringbuffer")
+    actual_use_layer_composite = bool(getattr(runner._decoder_runner, "use_layer_composite", False))
     try:
         from pypto.runtime import configure_log, log_level
 
@@ -177,8 +199,9 @@ def run_baseline(
         runner.reset()
         runner.reset_profiling_stats(warmup_decode_steps=warmup, warmup_prefill_calls=1)
 
-        # Steady-state [STRACE] measurement on T=134 + 32-step continuous decode (pos=134..165)
-        with backend.strace_session(strace_log_path):
+        # Steady-state measurement on T=134 + 32-step continuous decode (pos=134..165)
+        strace_ctx = backend.strace_session(strace_log_path) if strace else nullcontext()
+        with strace_ctx:
             pre_logits = runner.prefill(PERF_SEQ_ID_134.token_ids)
             assert isinstance(pre_logits, torch.Tensor)
 
@@ -200,37 +223,45 @@ def run_baseline(
         hbm_after_run = query_live_npu_hbm_info(phys_id)
         rss_final, hwm_final = _read_proc_mem_status_bytes()
 
-        # Cross-verify raw [STRACE] log with experiments/megakernel/timing.py
-        raw_strace_text = strace_log_path.read_text(encoding="utf-8", errors="replace")
-        mk_invocations = parse_strace_invocations(raw_strace_text)
         expected_pre_launches = int(summary["last_prefill_host_launches"])
         expected_dec_launches = int(summary["last_decode_host_launches"])
         expected_total_invs = expected_pre_launches + decode_steps * expected_dec_launches
-        strace_pre_invs = mk_invocations[:expected_pre_launches]
-        strace_dec_invs = mk_invocations[expected_pre_launches:]
 
+        mk_invocations = []
+        strace_pre_invs = []
+        strace_dec_invs = []
         per_step_host_strace_ms: list[float] = []
         per_step_dev_strace_ms: list[float] = []
         per_step_orch_strace_ms: list[float] = []
         per_step_sched_strace_ms: list[float] = []
-        for s_idx in range(decode_steps):
-            chunk = strace_dec_invs[
-                s_idx * expected_dec_launches : (s_idx + 1) * expected_dec_launches
-            ]
-            if len(chunk) == expected_dec_launches:
-                per_step_host_strace_ms.append(sum(inv.host_wall_us for inv in chunk) / 1000.0)
-                if all(inv.device_wall_us is not None for inv in chunk):
-                    per_step_dev_strace_ms.append(
-                        sum(inv.device_wall_us or 0.0 for inv in chunk) / 1000.0
-                    )
-                if all(inv.effective_us is not None for inv in chunk):
-                    per_step_orch_strace_ms.append(
-                        sum(inv.effective_us or 0.0 for inv in chunk) / 1000.0
-                    )
-                    per_step_sched_strace_ms.append(
-                        sum((inv.device_wall_us or 0.0) - (inv.effective_us or 0.0) for inv in chunk)
-                        / 1000.0
-                    )
+        if strace:
+            # Cross-verify raw [STRACE] log with experiments/megakernel/timing.py
+            raw_strace_text = strace_log_path.read_text(encoding="utf-8", errors="replace")
+            mk_invocations = parse_strace_invocations(raw_strace_text)
+            strace_pre_invs = mk_invocations[:expected_pre_launches]
+            strace_dec_invs = mk_invocations[expected_pre_launches:]
+
+            for s_idx in range(decode_steps):
+                chunk = strace_dec_invs[
+                    s_idx * expected_dec_launches : (s_idx + 1) * expected_dec_launches
+                ]
+                if len(chunk) == expected_dec_launches:
+                    per_step_host_strace_ms.append(sum(inv.host_wall_us for inv in chunk) / 1000.0)
+                    if all(inv.device_wall_us is not None for inv in chunk):
+                        per_step_dev_strace_ms.append(
+                            sum(inv.device_wall_us or 0.0 for inv in chunk) / 1000.0
+                        )
+                    if all(inv.effective_us is not None for inv in chunk):
+                        per_step_orch_strace_ms.append(
+                            sum(inv.effective_us or 0.0 for inv in chunk) / 1000.0
+                        )
+                        per_step_sched_strace_ms.append(
+                            sum(
+                                (inv.device_wall_us or 0.0) - (inv.effective_us or 0.0)
+                                for inv in chunk
+                            )
+                            / 1000.0
+                        )
 
         # Held-out greedy generation sanity (unprofiled so steady-state T=134 profile stays clean)
         heldout_greedy: dict[str, Any] = {}
@@ -365,40 +396,18 @@ def run_baseline(
         parity_report = {"passed": parity_passed, "sequences": per_seq_parity}
 
     invariants_ok = (
-        int(summary["last_decode_host_launches"]) == 947
+        actual_runtime == "tensormap_and_ringbuffer"
+        and not actual_use_layer_composite
+        and int(summary["last_decode_host_launches"]) == 947
         and int(summary["inter_layer_h2d_bytes"]) == 0
         and int(summary["inter_layer_d2h_bytes"]) == 0
-        and len(mk_invocations) == expected_total_invs
+        and (not strace or len(mk_invocations) == expected_total_invs)
         and int(summary["resident_weights_bytes"]) == 53_791_996_928
         and parity_passed
     )
 
-    return {
-        "status": "PASS" if invariants_ok else "FAIL",
-        "passed": invariants_ok,
-        "mode": mode,
-        "device_logical_id": rt_cfg.logical_device_id,
-        "device_physical_id": phys_id,
-        "device_occupancy_start": hbm_start.occupancy,
-        "device_occupancy_end": hbm_after_run.occupancy,
-        "weights_dir": str(wdir),
-        "strace_log_path": str(strace_log_path),
-        "heldout_checksums": checksums,
-        "callable_resources": cid_status,
-        "host_memory_bytes": {
-            "vm_rss_after_load": rss_after_load,
-            "vm_hwm_after_load": hwm_after_load,
-            "vm_rss_final": rss_final,
-            "vm_hwm_final": hwm_final,
-        },
-        "hbm_bytes": {
-            "before_load_used": hbm_start.used_bytes,
-            "after_load_used": summary.get("hbm_after_load_bytes"),
-            "delta_load": summary.get("hbm_delta_load_bytes"),
-            "after_run_used": hbm_after_run.used_bytes,
-            "total": hbm_start.total_bytes,
-        },
-        "strace_cross_check": {
+    strace_cross_check: dict[str, Any] | str = (
+        {
             "total_invocations_parsed": len(mk_invocations),
             "expected_invocations": expected_total_invs,
             "prefill_invocations": len(strace_pre_invs),
@@ -423,7 +432,40 @@ def run_baseline(
                 if per_step_sched_strace_ms
                 else "NOT_RUN"
             ),
+        }
+        if strace
+        else "NOT_RUN"
+    )
+
+    return {
+        "status": "PASS" if invariants_ok else "FAIL",
+        "passed": invariants_ok,
+        "mode": mode,
+        "runtime": actual_runtime,
+        "use_layer_composite": actual_use_layer_composite,
+        "strace_enabled": strace,
+        "device_logical_id": logical_device_id,
+        "device_physical_id": phys_id,
+        "device_occupancy_start": hbm_start.occupancy,
+        "device_occupancy_end": hbm_after_run.occupancy,
+        "weights_dir": str(wdir),
+        "strace_log_path": str(strace_log_path) if strace else "NOT_RUN",
+        "heldout_checksums": checksums,
+        "callable_resources": cid_status,
+        "host_memory_bytes": {
+            "vm_rss_after_load": rss_after_load,
+            "vm_hwm_after_load": hwm_after_load,
+            "vm_rss_final": rss_final,
+            "vm_hwm_final": hwm_final,
         },
+        "hbm_bytes": {
+            "before_load_used": hbm_start.used_bytes,
+            "after_load_used": summary.get("hbm_after_load_bytes"),
+            "delta_load": summary.get("hbm_delta_load_bytes"),
+            "after_run_used": hbm_after_run.used_bytes,
+            "total": hbm_start.total_bytes,
+        },
+        "strace_cross_check": strace_cross_check,
         "heldout_greedy_generation": heldout_greedy,
         "dual_reference_parity": parity_report,
         "profile_summary": summary,
@@ -432,7 +474,7 @@ def run_baseline(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Solo Ascend950 PR 64L baseline benchmark")
+    parser = argparse.ArgumentParser(description="Solo Ascend950 PR 64L R0 TMR baseline benchmark")
     parser.add_argument("--mode", choices=("smoke", "perf"), default="perf")
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--decode-steps", type=int, default=32)
@@ -442,6 +484,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json-out", type=str, default=None)
     parser.add_argument("--skip-golden", action="store_true")
     parser.add_argument("--all-heldout-golden", action="store_true")
+    parser.add_argument("--no-strace", action="store_true")
     args = parser.parse_args(argv)
 
     ev_dir = _resolve_evidence_dir(args.evidence_dir)
@@ -454,6 +497,7 @@ def main(argv: list[str] | None = None) -> int:
         evidence_dir=ev_dir,
         skip_golden=args.skip_golden,
         all_heldout_golden=args.all_heldout_golden or args.mode == "perf",
+        strace=not args.no_strace,
     )
     out_path = Path(args.json_out) if args.json_out else (ev_dir / f"baseline_{args.mode}_report.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
