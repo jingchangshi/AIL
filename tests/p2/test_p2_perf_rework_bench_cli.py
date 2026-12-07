@@ -51,18 +51,26 @@ def test_bench_paired_arm_specs_and_speedup_helpers() -> None:
     )
     assert bench_paired.ARM_SPECS["r0_tmr_uninstrumented"].expected_decode_launches == 947
     assert bench_paired.ARM_SPECS["percounter_comp_uninstrumented"].expected_runtime == "percounter"
+    assert bench_paired.ARM_SPECS["percounter_comp_uninstrumented"].use_component_composites is True
+    assert bench_paired.ARM_SPECS["percounter_comp_uninstrumented"].use_layer_composite is False
     assert bench_paired.ARM_SPECS["candidate_uninstrumented"].runtime_override is None
     assert bench_paired.ARM_SPECS["candidate_uninstrumented"].expected_prefill_launches == 197
     assert bench_paired.ARM_SPECS["candidate_uninstrumented"].expected_decode_launches == 67
 
     assert bench_paired._resolve_arm_execution_order(
-        ["r0_tmr_uninstrumented", "candidate_uninstrumented"],
+        ["r0_tmr_uninstrumented", "percounter_comp_uninstrumented", "candidate_uninstrumented", "r0_tmr_strace", "candidate_strace"],
         has_explicit_tokens=False,
-    ) == ["candidate_uninstrumented", "r0_tmr_uninstrumented"]
+    ) == [
+        "candidate_uninstrumented",
+        "percounter_comp_uninstrumented",
+        "candidate_strace",
+        "r0_tmr_uninstrumented",
+        "r0_tmr_strace",
+    ]
     assert bench_paired._resolve_arm_execution_order(
         ["r0_tmr_uninstrumented", "candidate_uninstrumented"],
         has_explicit_tokens=True,
-    ) == ["r0_tmr_uninstrumented", "candidate_uninstrumented"]
+    ) == ["candidate_uninstrumented", "r0_tmr_uninstrumented"]
 
     base = {
         "caller_ttft_ms": 1000.0,

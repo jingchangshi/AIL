@@ -46,11 +46,12 @@ class PairedArmSpec:
 
     name: str
     runtime_override: str | None
-    use_composites: bool | None
+    use_layer_composite: bool | None
+    use_component_composites: bool | None
     strace: bool
     expected_runtime: str
     expected_use_layer_composite: bool
-    expected_decode_launches: int
+    expected_decode_launches: int | None
     expected_prefill_launches: int | None = None
     expected_tail_decode_steps: int | None = None
     max_occupied_cids: int | None = None
@@ -60,7 +61,8 @@ ARM_SPECS: dict[str, PairedArmSpec] = {
     "r0_tmr_uninstrumented": PairedArmSpec(
         name="r0_tmr_uninstrumented",
         runtime_override="tensormap_and_ringbuffer",
-        use_composites=False,
+        use_layer_composite=False,
+        use_component_composites=False,
         strace=False,
         expected_runtime="tensormap_and_ringbuffer",
         expected_use_layer_composite=False,
@@ -69,16 +71,18 @@ ARM_SPECS: dict[str, PairedArmSpec] = {
     "percounter_comp_uninstrumented": PairedArmSpec(
         name="percounter_comp_uninstrumented",
         runtime_override="percounter",
-        use_composites=False,
+        use_layer_composite=False,
+        use_component_composites=True,
         strace=False,
         expected_runtime="percounter",
         expected_use_layer_composite=False,
-        expected_decode_launches=947,
+        expected_decode_launches=None,
     ),
     "candidate_uninstrumented": PairedArmSpec(
         name="candidate_uninstrumented",
         runtime_override=None,
-        use_composites=None,
+        use_layer_composite=None,
+        use_component_composites=None,
         strace=False,
         expected_runtime="percounter",
         expected_use_layer_composite=True,
@@ -90,7 +94,8 @@ ARM_SPECS: dict[str, PairedArmSpec] = {
     "r0_tmr_strace": PairedArmSpec(
         name="r0_tmr_strace",
         runtime_override="tensormap_and_ringbuffer",
-        use_composites=False,
+        use_layer_composite=False,
+        use_component_composites=False,
         strace=True,
         expected_runtime="tensormap_and_ringbuffer",
         expected_use_layer_composite=False,
@@ -99,7 +104,8 @@ ARM_SPECS: dict[str, PairedArmSpec] = {
     "candidate_strace": PairedArmSpec(
         name="candidate_strace",
         runtime_override=None,
-        use_composites=None,
+        use_layer_composite=None,
+        use_component_composites=None,
         strace=True,
         expected_runtime="percounter",
         expected_use_layer_composite=True,
@@ -262,13 +268,14 @@ def _build_runner_for_arm(
         device_id=logical_device_id,
     )
     backend = PyPTOBackend(target=target, compile_root=compile_root, save_kernels=False)
-    comp_flag = bool(spec.use_composites)
+    layer_flag = bool(spec.use_layer_composite)
+    comp_flag = bool(spec.use_component_composites)
     runner = PyPTOQwen38Runner(
         backend,
         cfg,
         max_seq=max_seq,
         runtime=spec.runtime_override,
-        use_layer_composite=comp_flag,
+        use_layer_composite=layer_flag,
         use_gdn_composite=comp_flag,
         use_attn_composite=comp_flag,
         use_mlp_composite=comp_flag,
@@ -512,10 +519,15 @@ def _run_single_arm(
     )
 
     occupied_cids = cid_status.get("worker_occupied_cids")
+    decode_launches_ok = (
+        expected_dec_launches == spec.expected_decode_launches
+        if spec.expected_decode_launches is not None
+        else expected_dec_launches > 67
+    )
     invariants: dict[str, bool] = {
         "runtime_matches": actual_runtime == spec.expected_runtime,
         "use_layer_composite_matches": actual_use_layer_composite == spec.expected_use_layer_composite,
-        "decode_launches_match": expected_dec_launches == spec.expected_decode_launches,
+        "decode_launches_match": decode_launches_ok,
         "inter_layer_h2d_0": int(summary["inter_layer_h2d_bytes"]) == 0,
         "inter_layer_d2h_0": int(summary["inter_layer_d2h_bytes"]) == 0,
         "resident_weights_bytes_exact": int(summary["resident_weights_bytes"]) == 53_791_996_928,
@@ -584,12 +596,20 @@ def _run_single_arm(
 
 
 def _resolve_arm_execution_order(selected_arms: list[str], has_explicit_tokens: bool) -> list[str]:
+    # Run all percounter arms first (starting with candidate_* to capture tokens), TMR arms last.
+    percounter_first = [
+        a for a in selected_arms if ARM_SPECS[a].expected_runtime == "percounter"
+    ]
+    tmr_last = [
+        a for a in selected_arms if ARM_SPECS[a].expected_runtime != "percounter"
+    ]
+    ordered = percounter_first + tmr_last
     if has_explicit_tokens:
-        return list(selected_arms)
+        return ordered
     for preferred in ("candidate_uninstrumented", "candidate_strace"):
-        if preferred in selected_arms:
-            return [preferred] + [a for a in selected_arms if a != preferred]
-    return list(selected_arms)
+        if preferred in ordered:
+            return [preferred] + [a for a in ordered if a != preferred]
+    return ordered
 
 
 def run_paired(
