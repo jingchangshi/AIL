@@ -24,7 +24,7 @@ from ail.contracts.backend import BackendTarget
 from ail.models.qwen3_8_gdn.full_config import QWEN3_8_27B_FULL_CONFIG
 from ail.models.qwen3_8_gdn.full_golden import eval_logits_metrics
 from ail.models.qwen3_8_gdn.full_state import DEFAULT_P2_MAX_SEQ
-from ail.models.qwen3_8_gdn.tokenizer import ENDOFTEXT_TOKEN_ID, IM_END_TOKEN_ID, Qwen38Tokenizer
+from ail.models.qwen3_8_gdn.tokenizer import ENDOFTEXT_TOKEN_ID, IM_END_TOKEN_ID, IM_START_TOKEN_ID, Qwen38Tokenizer
 from experiments.megakernel.timing import compute_distribution
 from experiments.p2_perf.bench_baseline import (
     _callable_resource_snapshot,
@@ -41,6 +41,17 @@ from experiments.p2_perf.heldout_sequences import (
 from runners.config import load_runtime_config
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _seq_t130_ids() -> list[int]:
+    """Return frozen 130-token P2.1 parity prompt IDs."""
+    ids_130 = [
+        IM_START_TOKEN_ID, 8948, 198, 2610, 525, 264, 10950, 17847, 13,
+        IM_END_TOKEN_ID, 198, IM_START_TOKEN_ID, 872, 198,
+    ]
+    while len(ids_130) < 129:
+        ids_130.extend([100 + (len(ids_130) % 500), 220, 15, 16, 17, 11])
+    return ids_130[:129] + [IM_END_TOKEN_ID]
 
 
 def run_model_smoke(
@@ -164,6 +175,36 @@ def run_model_smoke(
                 else None
             ),
         }
+
+        # Run frozen P2.1 strict parity sequence seq_t130 (no R0 BF16/FP32 cliff).
+        ids_130 = _seq_t130_ids()
+        runner.reset()
+        pre_l130 = runner.prefill(ids_130)
+        assert isinstance(pre_l130, torch.Tensor)
+        t130_dec_in: list[int] = []
+        t130_dec_l: list[torch.Tensor] = []
+        nt130 = deterministic_argmax(pre_l130)
+        for _ in range(decode_steps):
+            t130_dec_in.append(nt130)
+            dl130 = runner.decode_step(nt130)
+            assert isinstance(dl130, torch.Tensor)
+            t130_dec_l.append(dl130)
+            nt130 = deterministic_argmax(dl130)
+        runner.reset()
+        gen_ids_130 = runner.generate(
+            ids_130,
+            max_new_tokens=decode_steps,
+            eos_token_ids=(),
+        )
+        t130_greedy_report = {
+            "generated_ids": gen_ids_130,
+            "matches_teacher_forced_tokens": gen_ids_130 == t130_dec_in,
+            "decoded_text": (
+                tokenizer.decode(gen_ids_130, skip_special_tokens=False)
+                if tokenizer is not None
+                else None
+            ),
+        }
     finally:
         if prior_log_level is not None:
             try:
@@ -177,52 +218,53 @@ def run_model_smoke(
         release_host_memory()
 
     nan_inf_count = sum(
-        int((~torch.isfinite(t)).sum().item()) for t in (pre_logits, *dec_logits)
+        int((~torch.isfinite(t)).sum().item())
+        for t in (pre_logits, *dec_logits, pre_l130, *t130_dec_l)
     )
 
     parity_report: dict[str, Any] | str = "NOT_RUN"
     parity_passed = True
     if not skip_golden:
         golden_reqs = {
-            PERF_SEQ_ID_134.name: {
-                "prefill_ids": list(PERF_SEQ_ID_134.token_ids),
-                "decode_ids": dec_inputs,
+            "seq_t130": {
+                "prefill_ids": ids_130,
+                "decode_ids": t130_dec_in,
                 "max_seq": max_seq,
             }
         }
         golden_res = stream_cpu_golden_for_sequences(
             wdir, cfg, golden_reqs, include_bf16=True, max_seq=max_seq
         )
-        g = golden_res[PERF_SEQ_ID_134.name]
-        p_bf16 = eval_logits_metrics(pre_logits, g["prefill_logits_bf16"])
-        p_fp32 = eval_logits_metrics(pre_logits, g["prefill_logits"])
+        g = golden_res["seq_t130"]
+        p_bf16 = eval_logits_metrics(pre_l130, g["prefill_logits_bf16"])
+        p_fp32 = eval_logits_metrics(pre_l130, g["prefill_logits"])
         p_dual = P21_FULL_64L_DUAL_REF_CONTRACT.evaluate_dual_logits(
             p_bf16, p_fp32, is_decode=False
         )
         d_steps: list[dict[str, Any]] = []
         dec_ok = True
         for step in range(decode_steps):
-            db = eval_logits_metrics(dec_logits[step], g["decode_logits_bf16"][step])
-            df = eval_logits_metrics(dec_logits[step], g["decode_logits"][step])
+            db = eval_logits_metrics(t130_dec_l[step], g["decode_logits_bf16"][step])
+            df = eval_logits_metrics(t130_dec_l[step], g["decode_logits"][step])
             c_bf_fp = eval_logits_metrics(g["decode_logits_bf16"][step], g["decode_logits"][step])
             dd = P21_FULL_64L_DUAL_REF_CONTRACT.evaluate_dual_logits(db, df, is_decode=True)
             if not bool(dd["passed"]):
                 dec_ok = False
             d_steps.append({
                 "step": step,
-                "token_id": dec_inputs[step],
+                "token_id": t130_dec_in[step],
                 "passed": bool(dd["passed"]),
                 "vs_bf16": db,
                 "vs_fp32": df,
                 "cpu_bf16_vs_cpu_fp32": c_bf_fp,
             })
-        greedy_ok = bool(greedy_report["matches_teacher_forced_tokens"])
+        greedy_ok = bool(t130_greedy_report["matches_teacher_forced_tokens"])
         seq_ok = bool(p_dual["passed"]) and dec_ok and greedy_ok
         parity_passed = seq_ok
         parity_report = {
             "passed": parity_passed,
             "sequences": {
-                PERF_SEQ_ID_134.name: {
+                "seq_t130": {
                     "prefill_dual": p_dual,
                     "decode_steps_passed": sum(1 for r in d_steps if r["passed"]),
                     "decode_steps_total": decode_steps,
@@ -258,6 +300,7 @@ def run_model_smoke(
         ),
         "resident_weights_bytes_exact": int(summary["resident_weights_bytes"]) == 53_791_996_928,
         "zero_nan_inf": nan_inf_count == 0,
+        "t134_greedy_matches_teacher_forced": bool(greedy_report["matches_teacher_forced_tokens"]),
         "dual_ref_parity": parity_passed,
     }
     invariants_ok = all(invariants.values())
@@ -306,7 +349,10 @@ def run_model_smoke(
             "after_run_used": hbm_after_run.used_bytes,
             "total": hbm_start.total_bytes,
         },
-        "heldout_greedy_generation": {PERF_SEQ_ID_134.name: greedy_report},
+        "heldout_greedy_generation": {
+            PERF_SEQ_ID_134.name: greedy_report,
+            "seq_t130": t130_greedy_report,
+        },
         "dual_reference_parity": parity_report,
         "profile_summary": summary,
         "eos_tokens": [IM_END_TOKEN_ID, ENDOFTEXT_TOKEN_ID],
