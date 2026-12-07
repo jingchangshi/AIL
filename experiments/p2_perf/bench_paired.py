@@ -298,6 +298,14 @@ def _run_single_arm(
     fixed_decode_tokens: list[int] | None,
 ) -> tuple[dict[str, Any], list[int]]:
     strace_log_path = ev_dir / f"paired_{spec.name}_t134_strace.log"
+    try:
+        from pypto.runtime import configure_log, log_level
+
+        prior_log_level: int | str | None = log_level()
+        configure_log("timing" if spec.strace else "warn", sync_pypto=True)
+    except Exception:
+        prior_log_level = None
+
     backend, runner = _build_runner_for_arm(
         spec,
         backend_type=backend_type,
@@ -307,14 +315,6 @@ def _run_single_arm(
     )
     actual_runtime = getattr(runner, "_runtime", None)
     actual_use_layer_composite = bool(getattr(runner._decoder_runner, "use_layer_composite", False))
-
-    try:
-        from pypto.runtime import configure_log, log_level
-
-        prior_log_level: int | str | None = log_level()
-        configure_log("warn")
-    except Exception:
-        prior_log_level = None
 
     freq_before = _query_aicore_freq_mhz(phys_id)
     hbm_start = query_live_npu_hbm_info(phys_id)
@@ -385,7 +385,7 @@ def _run_single_arm(
             try:
                 from pypto.runtime import configure_log
 
-                configure_log(prior_log_level)
+                configure_log(prior_log_level, sync_pypto=True)
             except Exception:
                 pass
         runner.close()

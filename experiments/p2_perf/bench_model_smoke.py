@@ -95,6 +95,14 @@ def run_model_smoke(
             device_id=logical_device_id,
         )
     )
+    try:
+        from pypto.runtime import configure_log, log_level
+
+        prior_log_level: int | str | None = log_level()
+        configure_log("timing" if strace else "warn", sync_pypto=True)
+    except Exception:
+        prior_log_level = None
+
     backend = PyPTOBackend(
         target=target,
         compile_root=ev_dir / "build_output",
@@ -104,14 +112,6 @@ def run_model_smoke(
     runner = PyPTOQwen38Runner(backend, cfg, max_seq=max_seq)
     actual_runtime = getattr(runner, "_runtime", None)
     actual_use_layer_composite = bool(getattr(runner._decoder_runner, "use_layer_composite", False))
-
-    try:
-        from pypto.runtime import configure_log, log_level
-
-        prior_log_level: int | str | None = log_level()
-        configure_log("warn")
-    except Exception:
-        prior_log_level = None
 
     caller_decode_steps_ms: list[float] = []
     try:
@@ -210,7 +210,7 @@ def run_model_smoke(
             try:
                 from pypto.runtime import configure_log
 
-                configure_log(prior_log_level)
+                configure_log(prior_log_level, sync_pypto=True)
             except Exception:
                 pass
         runner.close()
