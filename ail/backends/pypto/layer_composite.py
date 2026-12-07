@@ -610,9 +610,11 @@ def make_attn_decoder_layer_decode_kernel(
                 pl.slice(x, [m_t, n_hs], [0, n0], valid_shape=[1, n_hs], clamp=True),
                 target_type=pl.FP32,
             )
+            # Truncate mixer output to BF16 before residual add to match x + mixer_out.to(x.dtype).
+            acc_o_bf = pl.cast(pl.cast(acc_o, pl.BF16, mode="rint"), pl.FP32)
             res1 = pl.assemble(
                 res1,
-                pl.set_validshape(pl.cast(pl.add(acc_o, rv1), pl.BF16, mode="rint"), 1, n_hs),
+                pl.set_validshape(pl.cast(pl.add(acc_o_bf, rv1), pl.BF16, mode="rint"), 1, n_hs),
                 [0, n0],
             )
 
@@ -1176,8 +1178,10 @@ def make_attn_decoder_layer_prefill_kernel(
                     b_trans=True,
                 )
             rv1 = pl.cast(x[m0 : m0 + m_tile, n0 : n0 + n_hs], target_type=pl.FP32)
+            # Truncate mixer output to BF16 before residual add to match x + mixer_out.to(x.dtype).
+            acc_o_bf = pl.cast(pl.cast(acc_o, target_type=pl.BF16, mode="rint"), target_type=pl.FP32)
             res1[m0 : m0 + m_tile, n0 : n0 + n_hs] = pl.cast(
-                pl.add(acc_o, rv1), target_type=pl.BF16, mode="rint"
+                pl.add(acc_o_bf, rv1), target_type=pl.BF16, mode="rint"
             )
 
         post_w_2d = pl.reshape(post_ln_w, [1, hs])
@@ -1628,9 +1632,11 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
                 pl.slice(x, [m_t, n_hs], [0, n0], valid_shape=[1, n_hs], clamp=True),
                 target_type=pl.FP32,
             )
+            # Truncate mixer output to BF16 before residual add to match x + mixer_out.to(x.dtype).
+            acc_o_bf = pl.cast(pl.cast(acc_o, pl.BF16, mode="rint"), pl.FP32)
             res1 = pl.assemble(
                 res1,
-                pl.set_validshape(pl.cast(pl.add(acc_o, rv1), pl.BF16, mode="rint"), 1, n_hs),
+                pl.set_validshape(pl.cast(pl.add(acc_o_bf, rv1), pl.BF16, mode="rint"), 1, n_hs),
                 [0, n0],
             )
 
@@ -2183,8 +2189,10 @@ def _make_gdn_prefill_tail_op(
                     b_trans=True,
                 )
             rv1 = pl.cast(x[m0 : m0 + m_tile, n0 : n0 + n_hs], target_type=pl.FP32)
+            # Truncate mixer output to BF16 before residual add to match x + mixer_out.to(x.dtype).
+            acc_o_bf = pl.cast(pl.cast(acc_o, target_type=pl.BF16, mode="rint"), target_type=pl.FP32)
             res1[m0 : m0 + m_tile, n0 : n0 + n_hs] = pl.cast(
-                pl.add(acc_o, rv1), target_type=pl.BF16, mode="rint"
+                pl.add(acc_o_bf, rv1), target_type=pl.BF16, mode="rint"
             )
 
         post_w_2d = pl.reshape(post_ln_w, [1, hs])
