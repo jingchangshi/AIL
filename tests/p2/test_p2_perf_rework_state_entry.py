@@ -866,7 +866,7 @@ def test_npu_finding6_all_four_composite_state_and_cache_regressions(tmp_path: P
                 )
                 assert isinstance(out_17, torch.Tensor)
                 assert slot.is_valid is True and slot.seq_pos == 17
-                init_st = Qwen38RequestState.zeros(cfg_gdn, max_seq=160).gdn_states[0]
+                init_st = Qwen38RequestState.zeros(cfg_gdn, max_seq=160).gdn_state(0)
                 gold_17, _ = gdn_decoder_layer_prefill(x_17_host, lw_gdn, cfg_gdn, init_st)
                 m_17 = eval_tensor_metrics(
                     out_17, gold_17, rtol=2e-2, atol=2e-2, max_rel_l2=0.02, min_cos_sim=0.999
@@ -888,7 +888,10 @@ def test_npu_finding6_all_four_composite_state_and_cache_regressions(tmp_path: P
                 for prompt in ([1, 2, 3, 4, 5], list(range(65))):
                     q1.reset()
                     logits_pre = q1.prefill(prompt)
-                    gold_pre, g_state = qwen3_8_forward_prefill(prompt, model_1l, cfg_1l, max_seq=160)
+                    init_model_state = Qwen38RequestState.zeros(cfg_1l, max_seq=160)
+                    gold_pre, g_state = qwen3_8_forward_prefill(
+                        prompt, model_1l, cfg_1l, init_model_state
+                    )
                     m_pre = eval_tensor_metrics(
                         logits_pre, gold_pre, rtol=2e-2, atol=2e-2, max_rel_l2=0.02, min_cos_sim=0.999
                     )
@@ -921,10 +924,14 @@ def test_npu_finding6_all_four_composite_state_and_cache_regressions(tmp_path: P
                 out_2, _ = c2.run_attn_layer_decode_step(x_t, lw_a, k_cache=k2, v_cache=v2, seq_pos=0)
                 assert isinstance(out_1, torch.Tensor) and isinstance(out_2, torch.Tensor)
                 assert not torch.equal(out_1, out_2)
-                g_state1 = Qwen38RequestState.zeros(cfg_attn, max_seq=128).attn_states[0]
-                g_state2 = Qwen38RequestState.zeros(cfg_attn_eps, max_seq=128).attn_states[0]
-                gold_1, _ = attn_decoder_layer_decode_step(x_t, lw_a, cfg_attn, g_state1)
-                gold_2, _ = attn_decoder_layer_decode_step(x_t, lw_a, cfg_attn_eps, g_state2)
+                g_state1 = Qwen38RequestState.zeros(cfg_attn, max_seq=128)
+                g_state2 = Qwen38RequestState.zeros(cfg_attn_eps, max_seq=128)
+                gold_1, _, _ = attn_decoder_layer_decode_step(
+                    x_t, lw_a, cfg_attn, g_state1.k_caches[0], g_state1.v_caches[0], seq_pos=0
+                )
+                gold_2, _, _ = attn_decoder_layer_decode_step(
+                    x_t, lw_a, cfg_attn_eps, g_state2.k_caches[0], g_state2.v_caches[0], seq_pos=0
+                )
                 assert eval_tensor_metrics(out_1, gold_1, rtol=2e-2, atol=2e-2, max_rel_l2=0.02, min_cos_sim=0.999)["passed"]
                 assert eval_tensor_metrics(out_2, gold_2, rtol=2e-2, atol=2e-2, max_rel_l2=0.02, min_cos_sim=0.999)["passed"]
             finally:

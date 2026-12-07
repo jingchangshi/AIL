@@ -37,6 +37,7 @@ from ail.models.qwen3_8_gdn.golden import (
 )
 from ail.models.qwen3_8_gdn.state import GdnRequestState, GdnStateSpec
 from ail.models.qwen3_8_gdn.weights import load_gdn_layer_weights
+from runners.config import load_runtime_config
 from tests.p1._path_utils import resolve_real_layer0_paths
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -145,13 +146,12 @@ def _make_mock_backend(tmp_path: Path, runtime: str = "tensormap_and_ringbuffer"
 def _make_real_device_backend(
     tmp_path: Path, runtime: str = "tensormap_and_ringbuffer"
 ) -> PyPTOBackend:
-    raw_dev = os.environ.get("AIL_NPU_DEVICE_ID", "0").strip() or "0"
-    dev_id = int(raw_dev.split(",")[0].strip())
+    rt_cfg = load_runtime_config(repo_root=REPO_ROOT)
     target = BackendTarget(
-        backend_type="ascend950",
+        backend_type=rt_cfg.backend_type,
         execution_mode="onboard",
         runtime_kind=runtime,
-        device_id=dev_id,
+        device_id=rt_cfg.logical_device_id,
     )
     return PyPTOBackend(target=target, compile_root=tmp_path, save_kernels=False)
 
