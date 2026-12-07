@@ -1289,12 +1289,377 @@ def run_cpu_ablation(
     return out_path
 
 
+def _gdn_prefill_fp16_delta_sim(
+    x: torch.Tensor,
+    lw: GdnDecoderLayerWeights,
+    cfg: Qwen38FullConfig,
+    *,
+    gdn_linear_dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, GdnRequestState]:
+    """Simulate layer_composite.py GDN prefill with FP16 delta-rule intermediates."""
+    from ail.models.qwen3_8_gdn.golden import (
+        gated_rmsnorm,
+        qk_norm_and_gates,
+        short_conv_prefill,
+    )
+    from ail.models.qwen3_8_gdn.full_golden import swiglu_mlp
+
+    normed = qwen3_rms_norm(
+        x, lw.norms.input_layernorm, cfg.rms_norm_eps, zero_centered=cfg.zero_centered_rmsnorm
+    ).to(torch.bfloat16)
+    g = cfg.gdn_config
+    w = lw.linear_attn
+    t = int(normed.shape[0])
+    h, hg, dk, dv = (
+        g.linear_num_value_heads,
+        g.linear_num_key_heads,
+        g.linear_key_head_dim,
+        g.linear_value_head_dim,
+    )
+    grp = h // hg
+    qkv = torch.nn.functional.linear(normed.to(gdn_linear_dtype), w.in_proj_qkv.to(gdn_linear_dtype))
+    z = torch.nn.functional.linear(normed.to(gdn_linear_dtype), w.in_proj_z.to(gdn_linear_dtype)).reshape(t, h, dv)
+    a_proj = torch.nn.functional.linear(normed.to(gdn_linear_dtype), w.in_proj_a.to(gdn_linear_dtype))
+    b_proj = torch.nn.functional.linear(normed.to(gdn_linear_dtype), w.in_proj_b.to(gdn_linear_dtype))
+
+    st0 = GdnRequestState.zeros(g)
+    qkv_conv, next_conv = short_conv_prefill(
+        qkv, w.conv1d_weight, initial_conv_state=st0.conv_state, compute_dtype=torch.float32
+    )
+    q_raw, k_raw, v_raw = torch.split(qkv_conv, [g.key_width, g.key_width, g.value_width], dim=-1)
+    q, k, beta, g_gate = qk_norm_and_gates(
+        q_raw.reshape(t, hg, dk),
+        k_raw.reshape(t, hg, dk),
+        a_proj,
+        b_proj,
+        w.a_log,
+        w.dt_bias,
+        eps=cfg.rms_norm_eps,
+        compute_dtype=torch.float32,
+    )
+    # Match layer_composite.py: q_p, k_p, v_p are FP16; g_p, beta_p are FP32; chunk_size=64.
+    qf = q.to(torch.float16).to(torch.float32)
+    kf = k.to(torch.float16).to(torch.float32)
+    vf = v_raw.reshape(t, h, dv).to(torch.float16).to(torch.float32)
+    s_cur = torch.zeros((h, dk, dv), dtype=torch.float32)
+    o_chunks: list[torch.Tensor] = []
+    cs = 64
+    for start in range(0, t, cs):
+        end = min(start + cs, t)
+        cl = end - start
+        gc = g_gate[start:end]  # [cl, h]
+        bc = beta[start:end]    # [cl, h]
+        g_cum = torch.cumsum(gc, dim=0)  # [cl, h]
+        o_c = torch.zeros((cl, h, dv), dtype=torch.float32)
+        for hh in range(h):
+            kh = hh // grp
+            qc_h = qf[start:end, kh, :]   # [cl, dk]
+            kc_h = kf[start:end, kh, :]   # [cl, dk]
+            vc_h = vf[start:end, hh, :]   # [cl, dv]
+            g_h = g_cum[:, hh]            # [cl]
+            b_h = bc[:, hh]               # [cl]
+            # Strictly lower-triangular A_mat in FP16
+            kkt = (kc_h @ kc_h.t()) * torch.exp(
+                torch.clamp(g_h[:, None] - g_h[None, :], max=0.0)
+            ) * b_h[:, None]
+            tril_strict = torch.tril(torch.ones((cl, cl), dtype=torch.float32), diagonal=-1)
+            a_mat = (kkt * tril_strict).to(torch.float16).to(torch.float32)
+            a_inv = torch.linalg.solve_triangular(
+                torch.eye(cl, dtype=torch.float32) + a_mat,
+                torch.eye(cl, dtype=torch.float32),
+                upper=False,
+            ).to(torch.float16).to(torch.float32)
+            u_h = (a_inv * b_h[None, :]) @ vc_h
+            w_h = (a_inv * (torch.exp(g_h) * b_h)[None, :]) @ kc_h
+            u_h = u_h.to(torch.float16).to(torch.float32)
+            w_h = w_h.to(torch.float16).to(torch.float32)
+            s16 = s_cur[hh].to(torch.float16).to(torch.float32)
+            ws = w_h @ s16
+            v_new = (u_h - ws).to(torch.float16).to(torch.float32)
+            g_last = g_h[-1]
+            vs16 = (v_new * torch.exp(g_last - g_h)[:, None]).to(torch.float16).to(torch.float32)
+            s_next = s_cur[hh] * torch.exp(g_last) + (kc_h.t() @ vs16)
+            s_cur[hh] = s_next
+            qs = (qc_h @ s16) * torch.exp(g_h)[:, None]
+            qk = (qc_h @ kc_h.t()) * torch.exp(torch.clamp(g_h[:, None] - g_h[None, :], max=0.0))
+            qk = torch.tril(qk).to(torch.float16).to(torch.float32)
+            o_c[:, hh, :] = qs + (qk @ v_new)
+        o_chunks.append(o_c)
+    o_all = torch.cat(o_chunks, dim=0)
+    y = gated_rmsnorm(o_all, z, w.norm_weight, eps=cfg.rms_norm_eps, compute_dtype=torch.float32).to(torch.bfloat16)
+    mixer_out = torch.nn.functional.linear(y.reshape(t, g.value_width), w.out_proj.to(torch.bfloat16)).to(torch.bfloat16)
+    hidden = (x.to(torch.bfloat16) + mixer_out).to(torch.bfloat16)
+    post_norm = qwen3_rms_norm(
+        hidden, lw.norms.post_attention_layernorm, cfg.rms_norm_eps, zero_centered=cfg.zero_centered_rmsnorm
+    ).to(torch.bfloat16)
+    mlp_out = swiglu_mlp(post_norm, lw.mlp, compute_dtype=torch.bfloat16).to(torch.bfloat16)
+    next_state = GdnRequestState(
+        spec=st0.spec,
+        conv_state=next_conv.to(torch.float32),
+        recurrent_state=s_cur.to(torch.float32),
+        slot_id=0,
+        seq_pos=t,
+        is_valid=True,
+    )
+    return (hidden + mlp_out).to(torch.bfloat16), next_state
+
+
+def run_cpu_deep_dive(
+    *,
+    weights_dir: Path,
+    golden_dir: Path,
+    out_dir: Path,
+    max_seq: int = DEFAULT_P2_MAX_SEQ,
+) -> Path:
+    """Deep-dive L62 of perf_seq_id_134 Step 0 and FP16 GDN prefill simulation on seq_t130."""
+    from ail.models.qwen3_8_gdn.full_golden import swiglu_mlp
+    from ail.models.qwen3_8_gdn.golden import (
+        delta_rule_decode_step,
+        gated_rmsnorm,
+        qk_norm_and_gates,
+        short_conv_decode_step,
+    )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    all_seqs = build_target_sequences()
+    g134 = _load_golden_cache("perf_seq_id_134", all_seqs["perf_seq_id_134"], golden_dir)
+    g130 = _load_golden_cache("seq_t130", all_seqs["seq_t130"], golden_dir)
+    t134_dec0 = _oracle_decode_tokens(g134, 1)[0]
+    t130_decs = _oracle_decode_tokens(g130, 2)
+
+    cfg = QWEN3_8_27B_FULL_CONFIG
+    loader = StreamingCheckpointLoader(weights_dir, cfg)
+    embed_w = loader.load_tensor("model.language_model.embed_tokens.weight")
+
+    # Track perf_seq_id_134 across: live_fp32 (heldout_sequences exact), v1_fp32, v2_bf16, v3_gdn_lin_fp32
+    ids134 = torch.tensor(all_seqs["perf_seq_id_134"], dtype=torch.int64)
+    p134_h = {
+        "live_fp32": embed_w[ids134].clone(),
+        "v1_fp32": embed_w[ids134].to(torch.float32).clone(),
+        "v2_bf16": embed_w[ids134].to(torch.bfloat16).clone(),
+        "v3_lin_fp32": embed_w[ids134].to(torch.bfloat16).clone(),
+    }
+    d134_h = {
+        "live_fp32": embed_w[torch.tensor([t134_dec0], dtype=torch.int64)].clone(),
+        "v1_fp32": embed_w[torch.tensor([t134_dec0], dtype=torch.int64)].to(torch.float32).clone(),
+        "v2_bf16": embed_w[torch.tensor([t134_dec0], dtype=torch.int64)].to(torch.bfloat16).clone(),
+        "v3_lin_fp32": embed_w[torch.tensor([t134_dec0], dtype=torch.int64)].to(torch.bfloat16).clone(),
+    }
+
+    # Track seq_t130 across: v2_bf16, v3_lin_fp32, v5_fp16_pre
+    ids130 = torch.tensor(all_seqs["seq_t130"], dtype=torch.int64)
+    p130_h = {
+        "v2_bf16": embed_w[ids130].to(torch.bfloat16).clone(),
+        "v3_lin_fp32": embed_w[ids130].to(torch.bfloat16).clone(),
+        "v5_fp16_pre": embed_w[ids130].to(torch.bfloat16).clone(),
+    }
+    d130_h = {
+        k: [embed_w[torch.tensor([t], dtype=torch.int64)].to(torch.bfloat16).clone() for t in t130_decs]
+        for k in ("v2_bf16", "v3_lin_fp32", "v5_fp16_pre")
+    }
+    del embed_w
+    release_host_memory()
+
+    l62_report: dict[str, Any] = {}
+    for l_idx, lt in enumerate(cfg.layer_types):
+        lw = loader.load_decoder_layer_weights(l_idx)
+        # 1. perf_seq_id_134
+        l62_states_134: dict[str, Any] = {}
+        for tag, lin_dt, mlp_dt, attn_dt in (
+            ("live_fp32", None, torch.float32, torch.float32),
+            ("v1_fp32", torch.float32, torch.float32, torch.float32),
+            ("v2_bf16", torch.bfloat16, torch.bfloat16, torch.bfloat16),
+            ("v3_lin_fp32", torch.float32, torch.bfloat16, torch.bfloat16),
+        ):
+            if lt == "linear_attention":
+                assert isinstance(lw, GdnDecoderLayerWeights)
+                st = GdnRequestState.zeros(cfg.gdn_config)
+                hp, st = gdn_decoder_layer_prefill(
+                    p134_h[tag], lw, cfg, st, gdn_compute_dtype=torch.float32,
+                    mlp_compute_dtype=mlp_dt, gdn_linear_compute_dtype=lin_dt,
+                )
+                p134_h[tag] = hp
+                if l_idx == 62:
+                    l62_states_134[tag] = {
+                        "x_in": d134_h[tag].clone(),
+                        "pre_conv": st.conv_state.clone(),
+                        "pre_rec": st.recurrent_state.clone(),
+                    }
+                    # Manual breakdown of L62 decode step 0
+                    x_t = d134_h[tag]
+                    normed = qwen3_rms_norm(
+                        x_t, lw.norms.input_layernorm, cfg.rms_norm_eps, zero_centered=cfg.zero_centered_rmsnorm
+                    )
+                    proj_dt = torch.float32 if lin_dt is None else lin_dt
+                    w = lw.linear_attn
+                    qkv = torch.nn.functional.linear(normed.to(proj_dt), w.in_proj_qkv.to(proj_dt))
+                    z = torch.nn.functional.linear(normed.to(proj_dt), w.in_proj_z.to(proj_dt))
+                    ap = torch.nn.functional.linear(normed.to(proj_dt), w.in_proj_a.to(proj_dt))
+                    bp = torch.nn.functional.linear(normed.to(proj_dt), w.in_proj_b.to(proj_dt))
+                    qkv_c, nc = short_conv_decode_step(qkv, w.conv1d_weight, st.conv_state, compute_dtype=torch.float32)
+                    kw = cfg.gdn_config.key_width
+                    q_r, k_r, v_r = torch.split(qkv_c, [kw, kw, cfg.gdn_config.value_width], dim=-1)
+                    q_n, k_n, beta_n, g_n = qk_norm_and_gates(
+                        q_r.reshape(1, cfg.gdn_config.linear_num_key_heads, cfg.gdn_config.linear_key_head_dim),
+                        k_r.reshape(1, cfg.gdn_config.linear_num_key_heads, cfg.gdn_config.linear_key_head_dim),
+                        ap, bp, w.a_log, w.dt_bias, eps=cfg.rms_norm_eps, compute_dtype=torch.float32,
+                    )
+                    o_d, nr = delta_rule_decode_step(
+                        q_n, k_n,
+                        v_r.reshape(1, cfg.gdn_config.linear_num_value_heads, cfg.gdn_config.linear_value_head_dim),
+                        beta_n, g_n, st.recurrent_state, compute_dtype=torch.float32,
+                    )
+                    o_in = o_d if lin_dt is None else o_d.to(proj_dt)
+                    y_d = gated_rmsnorm(
+                        o_in, z.reshape(1, cfg.gdn_config.linear_num_value_heads, cfg.gdn_config.linear_value_head_dim),
+                        w.norm_weight, eps=cfg.rms_norm_eps, compute_dtype=torch.float32,
+                    )
+                    if lin_dt is not None:
+                        y_d = y_d.to(proj_dt)
+                    out_p = torch.nn.functional.linear(
+                        y_d.reshape(1, cfg.gdn_config.value_width), w.out_proj.to(proj_dt)
+                    )
+                    h_mid = x_t + out_p.to(x_t.dtype)
+                    pn = qwen3_rms_norm(
+                        h_mid, lw.norms.post_attention_layernorm, cfg.rms_norm_eps, zero_centered=cfg.zero_centered_rmsnorm
+                    )
+                    mlp_o = swiglu_mlp(pn, lw.mlp, compute_dtype=mlp_dt)
+                    l62_states_134[tag].update({
+                        "normed": normed, "qkv": qkv, "z": z, "ap": ap, "bp": bp,
+                        "qkv_c": qkv_c, "q_n": q_n, "k_n": k_n, "beta": beta_n, "g": g_n,
+                        "gdn_o": o_d, "y": y_d, "out_proj": out_p, "h_mid": h_mid,
+                        "post_norm": pn, "mlp_out": mlp_o, "h_out": h_mid + mlp_o,
+                    })
+                hd, st = gdn_decoder_layer_decode_step(
+                    d134_h[tag], lw, cfg, st, gdn_compute_dtype=torch.float32,
+                    mlp_compute_dtype=mlp_dt, gdn_linear_compute_dtype=lin_dt,
+                )
+                d134_h[tag] = hd
+                del st
+            else:
+                assert isinstance(lw, AttnDecoderLayerWeights)
+                kc = torch.zeros((max_seq, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
+                vc = torch.zeros_like(kc)
+                hp, kc, vc = attn_decoder_layer_prefill(
+                    p134_h[tag], lw, cfg, kc, vc, seq_pos=0, compute_dtype=attn_dt
+                )
+                p134_h[tag] = hp
+                hd, kc, vc = attn_decoder_layer_decode_step(
+                    d134_h[tag], lw, cfg, kc, vc, seq_pos=len(all_seqs["perf_seq_id_134"]), compute_dtype=attn_dt
+                )
+                d134_h[tag] = hd
+                del kc, vc
+
+        if l_idx == 62:
+            ref_s = l62_states_134["v2_bf16"]
+            for tag in ("live_fp32", "v1_fp32", "v3_lin_fp32"):
+                l62_report[f"{tag}_vs_v2_bf16"] = {
+                    k: _compare_tensor_brief(l62_states_134[tag][k], ref_s[k])
+                    for k in ref_s
+                }
+                # Check norms of gdn_o and out_proj
+                l62_report[f"{tag}_norms"] = {
+                    k: float(l62_states_134[tag][k].to(torch.float32).norm().item())
+                    for k in ("x_in", "gdn_o", "out_proj", "h_mid", "mlp_out", "h_out")
+                }
+            l62_report["v2_bf16_norms"] = {
+                k: float(ref_s[k].to(torch.float32).norm().item())
+                for k in ("x_in", "gdn_o", "out_proj", "h_mid", "mlp_out", "h_out")
+            }
+
+        # 2. seq_t130
+        for tag in ("v2_bf16", "v3_lin_fp32", "v5_fp16_pre"):
+            if lt == "linear_attention":
+                assert isinstance(lw, GdnDecoderLayerWeights)
+                if tag == "v5_fp16_pre":
+                    hp, st = _gdn_prefill_fp16_delta_sim(p130_h[tag], lw, cfg, gdn_linear_dtype=torch.float32)
+                else:
+                    lin_dt = torch.bfloat16 if tag == "v2_bf16" else torch.float32
+                    st = GdnRequestState.zeros(cfg.gdn_config)
+                    hp, st = gdn_decoder_layer_prefill(
+                        p130_h[tag], lw, cfg, st, gdn_compute_dtype=torch.float32,
+                        mlp_compute_dtype=torch.bfloat16, gdn_linear_compute_dtype=lin_dt,
+                    )
+                p130_h[tag] = hp
+                lin_dt_dec = torch.bfloat16 if tag == "v2_bf16" else torch.float32
+                for s_idx in range(2):
+                    hd, st = gdn_decoder_layer_decode_step(
+                        d130_h[tag][s_idx], lw, cfg, st, gdn_compute_dtype=torch.float32,
+                        mlp_compute_dtype=torch.bfloat16, gdn_linear_compute_dtype=lin_dt_dec,
+                    )
+                    d130_h[tag][s_idx] = hd
+                del st
+            else:
+                assert isinstance(lw, AttnDecoderLayerWeights)
+                kc = torch.zeros((max_seq, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16)
+                vc = torch.zeros_like(kc)
+                hp, kc, vc = attn_decoder_layer_prefill(
+                    p130_h[tag], lw, cfg, kc, vc, seq_pos=0, compute_dtype=torch.bfloat16
+                )
+                p130_h[tag] = hp
+                for s_idx in range(2):
+                    hd, kc, vc = attn_decoder_layer_decode_step(
+                        d130_h[tag][s_idx], lw, cfg, kc, vc,
+                        seq_pos=len(all_seqs["seq_t130"]) + s_idx, compute_dtype=torch.bfloat16,
+                    )
+                    d130_h[tag][s_idx] = hd
+                del kc, vc
+
+        del lw
+        release_host_memory()
+        if (l_idx + 1) % 16 == 0 or l_idx == 0:
+            print(f"[cpu-deep-dive] layer {l_idx}/63", flush=True)
+
+    final_norm_w = loader.load_tensor("model.language_model.norm.weight")
+    lm_head_w = loader.load_tensor("lm_head.weight")
+    t130_logits: dict[str, Any] = {}
+    for tag in ("v2_bf16", "v3_lin_fp32", "v5_fp16_pre"):
+        dl = []
+        for s_idx in range(2):
+            n = qwen3_rms_norm(
+                d130_h[tag][s_idx].to(torch.float32), final_norm_w.to(torch.float32),
+                eps=cfg.rms_norm_eps, zero_centered=cfg.zero_centered_rmsnorm,
+            ).to(torch.bfloat16)
+            logits = torch.matmul(n, lm_head_w.t())
+            m = eval_logits_metrics(logits, g130["decode_logits_bf16"][s_idx])
+            l_f32 = logits[-1].to(torch.float32)
+            dl.append({
+                "step": s_idx,
+                "top1": int(torch.argmax(l_f32).item()),
+                "logit_74455": float(l_f32[74455].item()),
+                "logit_248046": float(l_f32[248046].item()),
+                "vs_bf16_rel": float(m["rel_l2"]),
+                "vs_bf16_argmax": bool(m["argmax_match"]),
+            })
+        t130_logits[tag] = dl
+    p134_logits: dict[str, Any] = {}
+    for tag, out_dt in (("live_fp32", torch.float32), ("v1_fp32", torch.float32), ("v2_bf16", torch.bfloat16), ("v3_lin_fp32", torch.bfloat16)):
+        n = qwen3_rms_norm(
+            d134_h[tag].to(torch.float32), final_norm_w.to(torch.float32),
+            eps=cfg.rms_norm_eps, zero_centered=cfg.zero_centered_rmsnorm,
+        ).to(out_dt)
+        logits = torch.matmul(n, lm_head_w.to(out_dt).t())
+        mb = eval_logits_metrics(logits, g134["decode_logits_bf16"][0])
+        mf = eval_logits_metrics(logits, g134["decode_logits"][0])
+        p134_logits[tag] = {"vs_bf16": float(mb["rel_l2"]), "vs_fp32": float(mf["rel_l2"])}
+    del final_norm_w, lm_head_w
+    release_host_memory()
+
+    out_path = out_dir / "cpu_deep_dive.json"
+    out_path.write_text(
+        json.dumps({"l62_report": l62_report, "t130_logits": t130_logits, "p134_dec0_logits": p134_logits}, indent=2),
+        encoding="utf-8",
+    )
+    print(f"Wrote CPU deep-dive report: {out_path}", flush=True)
+    return out_path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Diagnose AIL P2-PERF numerical regressions")
     parser.add_argument(
         "--task",
         required=True,
-        choices=("synth4", "step-a", "step-b-npu", "step-b-cpu", "cpu-ablation"),
+        choices=("synth4", "step-a", "step-b-npu", "step-b-cpu", "cpu-ablation", "cpu-deep-dive"),
     )
     parser.add_argument(
         "--modes",
@@ -1357,6 +1722,12 @@ def main() -> None:
         )
     elif args.task == "cpu-ablation":
         run_cpu_ablation(
+            weights_dir=args.weights_dir,
+            golden_dir=args.golden_dir,
+            out_dir=args.out_dir,
+        )
+    elif args.task == "cpu-deep-dive":
+        run_cpu_deep_dive(
             weights_dir=args.weights_dir,
             golden_dir=args.golden_dir,
             out_dir=args.out_dir,
