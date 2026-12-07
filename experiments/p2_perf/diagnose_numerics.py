@@ -59,7 +59,13 @@ from ail.models.qwen3_8_gdn.full_weights import (
     make_synthetic_model_weights,
 )
 from ail.models.qwen3_8_gdn.tokenizer import IM_END_TOKEN_ID, IM_START_TOKEN_ID
-from experiments.p2_perf.heldout_sequences import PERF_SEQ_ID_134, token_ids_sha256_16
+from experiments.p2_perf.heldout_sequences import (
+    PERF_SEQ_CODE_BIT,
+    PERF_SEQ_EN_ARCH,
+    PERF_SEQ_ID_134,
+    PERF_SEQ_ZH_SCHED,
+    token_ids_sha256_16,
+)
 from runners.config import load_runtime_config
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -171,6 +177,9 @@ def build_target_sequences() -> dict[str, list[int]]:
     ids_130 = ids_130[:129] + [IM_END_TOKEN_ID]
     return {
         "perf_seq_id_134": list(PERF_SEQ_ID_134.token_ids),
+        "perf_seq_en_arch": list(PERF_SEQ_EN_ARCH.token_ids),
+        "perf_seq_zh_sched": list(PERF_SEQ_ZH_SCHED.token_ids),
+        "perf_seq_code_bit": list(PERF_SEQ_CODE_BIT.token_ids),
         "seq_t130": ids_130,
         "seq_t17": ids_17,
     }
@@ -1671,7 +1680,14 @@ def main() -> None:
         "--seqs",
         nargs="+",
         default=["perf_seq_id_134", "seq_t130", "seq_t17"],
-        choices=("perf_seq_id_134", "seq_t130", "seq_t17"),
+        choices=(
+            "perf_seq_id_134",
+            "perf_seq_en_arch",
+            "perf_seq_zh_sched",
+            "perf_seq_code_bit",
+            "seq_t130",
+            "seq_t17",
+        ),
     )
     parser.add_argument("--device", default="0", choices=("0", "1", "2"))
     parser.add_argument("--decode-steps", type=int, default=32)
