@@ -177,10 +177,10 @@ def build_target_sequences() -> dict[str, list[int]]:
 
 
 @contextmanager
-def _open_device_exclusive(device_id: str = "1", wait_seconds: float = 15.0):
+def _open_device_exclusive(device_id: str = "0", wait_seconds: float = 15.0):
     """Acquire AgentGates exclusive device window for authorized physical Card ``device_id``."""
-    if device_id not in ("1", "2"):
-        raise ValueError(f"Only authorized diagnostic devices '1' or '2' allowed, got {device_id!r}")
+    if device_id not in ("0", "1", "2"):
+        raise ValueError(f"Only authorized diagnostic devices '0', '1', or '2' allowed, got {device_id!r}")
     if str(AGENT_GATES_ROOT) not in sys.path:
         sys.path.insert(0, str(AGENT_GATES_ROOT))
     from agent_gates import locking
@@ -1673,7 +1673,7 @@ def main() -> None:
         default=["perf_seq_id_134", "seq_t130", "seq_t17"],
         choices=("perf_seq_id_134", "seq_t130", "seq_t17"),
     )
-    parser.add_argument("--device", default="1", choices=("1", "2"))
+    parser.add_argument("--device", default="0", choices=("0", "1", "2"))
     parser.add_argument("--decode-steps", type=int, default=32)
     parser.add_argument("--gen-steps", type=int, default=18)
     parser.add_argument("--weights-dir", type=Path, default=DEFAULT_WEIGHTS_DIR)
