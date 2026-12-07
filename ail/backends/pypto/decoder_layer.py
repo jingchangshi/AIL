@@ -2069,20 +2069,46 @@ class PyPTODecoderLayerRunner:
     ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
         """Run one full GDN Decoder Layer for arbitrary `T` (64-token chunks + T=1 tail steps)."""
         self._require_open()
+        cfg = self._config
+        ct = self._chunk_tokens
+        host_x: torch.Tensor | None = None
+        if isinstance(x, BufferHandle):
+            if len(x.shape) != 2 or int(x.shape[0]) <= 0:
+                raise UnsupportedShapeError(
+                    f"x must have shape [T>0, {cfg.hidden_size}], got {tuple(x.shape)}"
+                )
+            _validate_handle(x, "x", (int(x.shape[0]), cfg.hidden_size), "bf16")
+            seq_len = int(x.shape[0])
+            if return_device_buffer and seq_len not in (1, ct):
+                raise UnsupportedShapeError(
+                    f"return_device_buffer=True requires T in (1, {ct}), got {seq_len}"
+                )
+        else:
+            if return_device_buffer:
+                raise UnsupportedShapeError("return_device_buffer=True requires BufferHandle x")
+            host_x = to_host_torch_tensor(x, expected_dtype="bf16")
+            if host_x.ndim != 2 or host_x.shape[0] <= 0 or host_x.shape[1] != cfg.hidden_size:
+                raise UnsupportedShapeError(
+                    f"x must have shape [T>0, {cfg.hidden_size}], got {tuple(host_x.shape)}"
+                )
+            seq_len = int(host_x.shape[0])
+
         res_w, owns_w = self._resolve_gdn_layer_weights(layer_weights)
-        c_buf, r_buf, slot = self._gdn_executor._resolve_state_handles(
-            layer_idx, conv_state, recurrent_state, initial_state
-        )
+        try:
+            c_buf, r_buf, slot = self._gdn_executor._resolve_state_handles(
+                layer_idx, conv_state, recurrent_state, initial_state
+            )
+        except Exception:
+            if owns_w:
+                free_resident_layer_weights(self._backend, res_w)
+            raise
         if self._use_layer_composite:
             assert self._layer_composite is not None
             try:
                 if isinstance(x, BufferHandle):
-                    ct = self._chunk_tokens
-                    _validate_handle(x, "x", (int(x.shape[0]), self._config.hidden_size), "bf16")
-                    seq_len = int(x.shape[0])
-                    io = self._layer_composite._ensure_io_buffers(seq_len)
-                    out_target = io.hidden_b if x is not io.hidden_b else io.hidden_a
                     if seq_len == 1:
+                        io = self._layer_composite._ensure_io_buffers(1)
+                        out_target = io.hidden_b if x is not io.hidden_b else io.hidden_a
                         out_val, res = self._layer_composite.run_gdn_layer_decode_step(
                             x,
                             res_w,
@@ -2092,6 +2118,8 @@ class PyPTODecoderLayerRunner:
                             return_device_buffer=return_device_buffer,
                         )
                     elif seq_len == ct:
+                        io = self._layer_composite._ensure_io_buffers(ct)
+                        out_target = io.hidden_b if x is not io.hidden_b else io.hidden_a
                         out_val, res = self._layer_composite.run_gdn_layer_prefill_chunk(
                             x,
                             res_w,
@@ -2102,17 +2130,26 @@ class PyPTODecoderLayerRunner:
                             return_device_buffer=return_device_buffer,
                         )
                     else:
-                        raise UnsupportedShapeError(
-                            f"BufferHandle x must have T in (1, {ct}), got {seq_len}"
+                        host_x = to_host_torch_tensor(
+                            self._backend.copy_d2h(x),
+                            expected_shape=(seq_len, cfg.hidden_size),
+                            expected_dtype="bf16",
+                        )
+                        out_val, res = self._layer_composite.run_gdn_layer_prefill(
+                            host_x,
+                            res_w,
+                            conv_state=c_buf,
+                            recurrent_state=r_buf,
+                            return_device_buffer=False,
                         )
                 else:
-                    seq_len = int(to_host_torch_tensor(x, expected_dtype="bf16").shape[0])
+                    assert host_x is not None
                     out_val, res = self._layer_composite.run_gdn_layer_prefill(
-                        x,
+                        host_x,
                         res_w,
                         conv_state=c_buf,
                         recurrent_state=r_buf,
-                        return_device_buffer=return_device_buffer,
+                        return_device_buffer=False,
                     )
                 if slot is not None:
                     slot.seq_pos += seq_len
@@ -2126,16 +2163,8 @@ class PyPTODecoderLayerRunner:
                 if owns_w:
                     free_resident_layer_weights(self._backend, res_w)
         try:
-            cfg = self._config
-            ct = self._chunk_tokens
             if isinstance(x, BufferHandle):
-                _validate_handle(x, "x", (int(x.shape[0]), cfg.hidden_size), "bf16")
-                seq_len = int(x.shape[0])
                 if return_device_buffer:
-                    if seq_len not in (1, ct):
-                        raise UnsupportedShapeError(
-                            f"return_device_buffer=True requires T in (1, {ct}), got {seq_len}"
-                        )
                     self.prepare_decode() if seq_len == 1 else self.prepare_prefill()
                     ws = self._ensure_activation_buffers(seq_len)
                     t0 = time.perf_counter()
@@ -2163,14 +2192,7 @@ class PyPTODecoderLayerRunner:
                     expected_dtype="bf16",
                 )
             else:
-                if return_device_buffer:
-                    raise UnsupportedShapeError("return_device_buffer=True requires BufferHandle x")
-                host_x = to_host_torch_tensor(x, expected_dtype="bf16")
-                if host_x.ndim != 2 or host_x.shape[0] <= 0 or host_x.shape[1] != cfg.hidden_size:
-                    raise UnsupportedShapeError(
-                        f"x must have shape [T>0, {cfg.hidden_size}], got {tuple(host_x.shape)}"
-                    )
-                seq_len = int(host_x.shape[0])
+                assert host_x is not None
 
             t0 = time.perf_counter()
             full_end = (seq_len // ct) * ct
@@ -2257,21 +2279,31 @@ class PyPTODecoderLayerRunner:
     ) -> tuple[torch.Tensor | BufferHandle, ExecutionResult]:
         """Run one T=1 GDN Decoder Layer decode step."""
         self._require_open()
+        cfg = self._config
+        hx: torch.Tensor | None = None
+        if isinstance(x_t, BufferHandle):
+            _validate_handle(x_t, "x_t", (1, cfg.hidden_size), "bf16")
+        else:
+            hx = to_host_torch_tensor(x_t, expected_shape=(1, cfg.hidden_size), expected_dtype="bf16")
         self.prepare_decode()
         res_w, owns_w = self._resolve_gdn_layer_weights(layer_weights)
-        c_buf, r_buf, slot = self._gdn_executor._resolve_state_handles(
-            layer_idx, conv_state, recurrent_state, None
-        )
+        try:
+            c_buf, r_buf, slot = self._gdn_executor._resolve_state_handles(
+                layer_idx, conv_state, recurrent_state, None
+            )
+        except Exception:
+            if owns_w:
+                free_resident_layer_weights(self._backend, res_w)
+            raise
         if self._use_layer_composite:
             assert self._layer_composite is not None
             try:
                 io = self._layer_composite._ensure_io_buffers(1)
                 out_target = None
                 if isinstance(x_t, BufferHandle):
-                    _validate_handle(x_t, "x_t", (1, self._config.hidden_size), "bf16")
                     out_target = io.hidden_b if x_t is not io.hidden_b else io.hidden_a
                 out_val, res = self._layer_composite.run_gdn_layer_decode_step(
-                    x_t,
+                    x_t if isinstance(x_t, BufferHandle) else hx,
                     res_w,
                     conv_state=c_buf,
                     recurrent_state=r_buf,
@@ -2290,14 +2322,12 @@ class PyPTODecoderLayerRunner:
                 if owns_w:
                     free_resident_layer_weights(self._backend, res_w)
         try:
-            cfg = self._config
             ws_1 = self._ensure_activation_buffers(1)
             h2d_total = 0
             if isinstance(x_t, BufferHandle):
-                _validate_handle(x_t, "x_t", (1, cfg.hidden_size), "bf16")
                 x_buf = x_t
             else:
-                hx = to_host_torch_tensor(x_t, expected_shape=(1, cfg.hidden_size), expected_dtype="bf16")
+                assert hx is not None
                 self._backend.copy_h2d(ws_1.hidden, hx)
                 h2d_total += int(hx.numel() * hx.element_size())
                 x_buf = ws_1.hidden
@@ -2355,6 +2385,30 @@ class PyPTODecoderLayerRunner:
         self._require_open()
         cfg = self._config
         ct = self._chunk_tokens
+        if isinstance(seq_pos, bool) or not isinstance(seq_pos, int) or seq_pos < 0:
+            raise UnsupportedShapeError(f"seq_pos must be non-negative int, got {seq_pos!r}")
+        host_x: torch.Tensor | None = None
+        if isinstance(x, BufferHandle):
+            if len(x.shape) != 2 or int(x.shape[0]) <= 0:
+                raise UnsupportedShapeError(
+                    f"x must have shape [T>0, {cfg.hidden_size}], got {tuple(x.shape)}"
+                )
+            _validate_handle(x, "x", (int(x.shape[0]), cfg.hidden_size), "bf16")
+            seq_len = int(x.shape[0])
+            if return_device_buffer and seq_len not in (1, ct):
+                raise UnsupportedShapeError(
+                    f"return_device_buffer=True requires T in (1, {ct}), got {seq_len}"
+                )
+        else:
+            if return_device_buffer:
+                raise UnsupportedShapeError("return_device_buffer=True requires BufferHandle x")
+            host_x = to_host_torch_tensor(x, expected_dtype="bf16")
+            if host_x.ndim != 2 or host_x.shape[0] <= 0 or host_x.shape[1] != cfg.hidden_size:
+                raise UnsupportedShapeError(
+                    f"x must have shape [T>0, {cfg.hidden_size}], got {tuple(host_x.shape)}"
+                )
+            seq_len = int(host_x.shape[0])
+
         owns_kv = False
         k_buf: BufferHandle | None = None
         v_buf: BufferHandle | None = None
@@ -2380,6 +2434,10 @@ class PyPTODecoderLayerRunner:
                 raise UnsupportedShapeError(
                     f"KV cache BufferHandles must have shape ({max_seq}>0, {cfg.num_key_value_heads}, {cfg.head_dim}) bf16"
                 )
+            if seq_pos + seq_len > max_seq:
+                raise UnsupportedShapeError(
+                    f"KV cache capacity exceeded: seq_pos={seq_pos} + T={seq_len} > max_seq={max_seq}"
+                )
             k_buf = k_cache
             v_buf = v_cache
         elif isinstance(k_cache, torch.Tensor) and isinstance(v_cache, torch.Tensor):
@@ -2392,6 +2450,10 @@ class PyPTODecoderLayerRunner:
             kv_shape = (max_seq, cfg.num_key_value_heads, cfg.head_dim)
             k_host = to_host_torch_tensor(k_cache, expected_shape=kv_shape, expected_dtype="bf16")
             v_host = to_host_torch_tensor(v_cache, expected_shape=kv_shape, expected_dtype="bf16")
+            if seq_pos + seq_len > max_seq:
+                raise UnsupportedShapeError(
+                    f"KV cache capacity exceeded: seq_pos={seq_pos} + T={seq_len} > max_seq={max_seq}"
+                )
             k_buf = self._backend.alloc_buffer(BufferSpec(kv_shape, "bf16", "state"), init_data=k_host)
             try:
                 v_buf = self._backend.alloc_buffer(BufferSpec(kv_shape, "bf16", "state"), init_data=v_host)
@@ -2405,20 +2467,12 @@ class PyPTODecoderLayerRunner:
 
         try:
             res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
-            if isinstance(seq_pos, bool) or not isinstance(seq_pos, int) or seq_pos < 0:
-                raise UnsupportedShapeError(f"seq_pos must be non-negative int, got {seq_pos!r}")
             if self._use_layer_composite:
                 assert self._layer_composite is not None
                 if isinstance(x, BufferHandle):
-                    _validate_handle(x, "x", (int(x.shape[0]), cfg.hidden_size), "bf16")
-                    seq_len = int(x.shape[0])
-                    if seq_pos + seq_len > max_seq:
-                        raise UnsupportedShapeError(
-                            f"KV cache capacity exceeded: seq_pos={seq_pos} + T={seq_len} > max_seq={max_seq}"
-                        )
-                    io = self._layer_composite._ensure_io_buffers(seq_len)
-                    out_target = io.hidden_b if x is not io.hidden_b else io.hidden_a
                     if seq_len == 1:
+                        io = self._layer_composite._ensure_io_buffers(1)
+                        out_target = io.hidden_b if x is not io.hidden_b else io.hidden_a
                         out_val, res = self._layer_composite.run_attn_layer_decode_step(
                             x,
                             res_w,
@@ -2429,6 +2483,8 @@ class PyPTODecoderLayerRunner:
                             return_device_buffer=return_device_buffer,
                         )
                     elif seq_len == ct:
+                        io = self._layer_composite._ensure_io_buffers(ct)
+                        out_target = io.hidden_b if x is not io.hidden_b else io.hidden_a
                         out_val, res = self._layer_composite.run_attn_layer_prefill_chunk(
                             x,
                             res_w,
@@ -2440,17 +2496,28 @@ class PyPTODecoderLayerRunner:
                             return_device_buffer=return_device_buffer,
                         )
                     else:
-                        raise UnsupportedShapeError(
-                            f"BufferHandle x must have T in (1, {ct}), got {seq_len}"
+                        host_x = to_host_torch_tensor(
+                            self._backend.copy_d2h(x),
+                            expected_shape=(seq_len, cfg.hidden_size),
+                            expected_dtype="bf16",
+                        )
+                        out_val, res = self._layer_composite.run_attn_layer_prefill(
+                            host_x,
+                            res_w,
+                            k_cache=k_buf,
+                            v_cache=v_buf,
+                            seq_pos=seq_pos,
+                            return_device_buffer=False,
                         )
                 else:
+                    assert host_x is not None
                     out_val, res = self._layer_composite.run_attn_layer_prefill(
-                        x,
+                        host_x,
                         res_w,
                         k_cache=k_buf,
                         v_cache=v_buf,
                         seq_pos=seq_pos,
-                        return_device_buffer=return_device_buffer,
+                        return_device_buffer=False,
                     )
                 if owns_kv:
                     assert isinstance(k_cache, torch.Tensor) and isinstance(v_cache, torch.Tensor)
@@ -2470,17 +2537,7 @@ class PyPTODecoderLayerRunner:
                     )
                 return out_val, self._with_dlopen_meta(res)
             if isinstance(x, BufferHandle):
-                _validate_handle(x, "x", (int(x.shape[0]), cfg.hidden_size), "bf16")
-                seq_len = int(x.shape[0])
-                if seq_pos + seq_len > max_seq:
-                    raise UnsupportedShapeError(
-                        f"KV cache capacity exceeded: seq_pos={seq_pos} + T={seq_len} > max_seq={max_seq}"
-                    )
                 if return_device_buffer:
-                    if seq_len not in (1, ct):
-                        raise UnsupportedShapeError(
-                            f"return_device_buffer=True requires T in (1, {ct}), got {seq_len}"
-                        )
                     self.prepare_decode(max_seq=max_seq) if seq_len == 1 else self.prepare_prefill(max_seq=max_seq)
                     ws = self._ensure_activation_buffers(seq_len)
                     t0 = time.perf_counter()
@@ -2513,18 +2570,7 @@ class PyPTODecoderLayerRunner:
                     expected_dtype="bf16",
                 )
             else:
-                if return_device_buffer:
-                    raise UnsupportedShapeError("return_device_buffer=True requires BufferHandle x")
-                host_x = to_host_torch_tensor(x, expected_dtype="bf16")
-                if host_x.ndim != 2 or host_x.shape[0] <= 0 or host_x.shape[1] != cfg.hidden_size:
-                    raise UnsupportedShapeError(
-                        f"x must have shape [T>0, {cfg.hidden_size}], got {tuple(host_x.shape)}"
-                    )
-                seq_len = int(host_x.shape[0])
-                if seq_pos + seq_len > max_seq:
-                    raise UnsupportedShapeError(
-                        f"KV cache capacity exceeded: seq_pos={seq_pos} + T={seq_len} > max_seq={max_seq}"
-                    )
+                assert host_x is not None
 
             t0 = time.perf_counter()
             full_end = (seq_len // ct) * ct
@@ -2670,6 +2716,13 @@ class PyPTODecoderLayerRunner:
             raise UnsupportedShapeError(
                 f"KV cache capacity exceeded: seq_pos={seq_pos} + 1 > max_seq={max_seq}"
             )
+        hx: torch.Tensor | None = None
+        if isinstance(x_t, BufferHandle):
+            _validate_handle(x_t, "x_t", (1, self._config.hidden_size), "bf16")
+        else:
+            hx = to_host_torch_tensor(
+                x_t, expected_shape=(1, self._config.hidden_size), expected_dtype="bf16"
+            )
         self.prepare_decode(max_seq=max_seq)
         res_w, owns_w = self._resolve_attn_layer_weights(layer_weights)
         if self._use_layer_composite:
@@ -2678,10 +2731,9 @@ class PyPTODecoderLayerRunner:
                 io = self._layer_composite._ensure_io_buffers(1)
                 out_target = None
                 if isinstance(x_t, BufferHandle):
-                    _validate_handle(x_t, "x_t", (1, self._config.hidden_size), "bf16")
                     out_target = io.hidden_b if x_t is not io.hidden_b else io.hidden_a
                 out_val, res = self._layer_composite.run_attn_layer_decode_step(
-                    x_t,
+                    x_t if isinstance(x_t, BufferHandle) else hx,
                     res_w,
                     k_cache=k_cache,
                     v_cache=v_cache,
@@ -2698,10 +2750,9 @@ class PyPTODecoderLayerRunner:
             ws_1 = self._ensure_activation_buffers(1)
             h2d_total = 0
             if isinstance(x_t, BufferHandle):
-                _validate_handle(x_t, "x_t", (1, cfg.hidden_size), "bf16")
                 x_buf = x_t
             else:
-                hx = to_host_torch_tensor(x_t, expected_shape=(1, cfg.hidden_size), expected_dtype="bf16")
+                assert hx is not None
                 self._backend.copy_h2d(ws_1.hidden, hx)
                 h2d_total += int(hx.numel() * hx.element_size())
                 x_buf = ws_1.hidden
@@ -2862,7 +2913,11 @@ class PyPTODecoderLayerRunner:
                     if target_final is None:
                         cur_out = io.hidden_a if cur_in is not io.hidden_a else io.hidden_b
                     elif steps_left == 0:
-                        cur_out = target_final
+                        cur_out = (
+                            target_final
+                            if target_final is not cur_in
+                            else (io.hidden_a if cur_in is not io.hidden_a else io.hidden_b)
+                        )
                     else:
                         odd_buf = io.hidden_a if target_final is not io.hidden_a else io.hidden_b
                         even_buf = io.hidden_b if odd_buf is io.hidden_a else io.hidden_a

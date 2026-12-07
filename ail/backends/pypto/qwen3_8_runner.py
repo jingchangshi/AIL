@@ -1661,7 +1661,7 @@ class PyPTOQwen38Runner:
         if s0 is not None:
             s_lm_emb = _add_strace_agg(s_lm_emb, self._backend.strace_snapshot().diff(s0))
 
-        # 2. All 64 Decoder Layers strictly resident on device via unified `forward_layers_resident`.
+        # 2. All Decoder Layers strictly resident on device via unified `forward_layers_resident`.
         layer_obs = _QwenRunnerLayerObserver(self._backend)
         cur_buf, captured, layer_res = self._decoder_runner.forward_layers_resident(
             ws.hidden,
@@ -1669,7 +1669,7 @@ class PyPTOQwen38Runner:
             state,
             valid_tokens=eff_valid_t,
             physical_capacity=chunk_t,
-            out_buf=ws.hidden,
+            out_buf=None,
             capture_layer_outputs=capture_layer_outputs,
             observer=layer_obs,
             fuse_mlp_residual=False,
