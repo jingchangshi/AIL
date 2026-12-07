@@ -906,14 +906,14 @@ def test_npu_finding6_all_four_composite_state_and_cache_regressions(tmp_path: P
                 q1.close()
 
         # 6.4: Same PyPTOBackend with rms_norm_eps=1e-6 vs 1e-2 compiles distinct programs & outputs
-        c1 = PyPTOCompositeLayerExecutor(backend, cfg_attn, max_seq=128)
-        c2 = PyPTOCompositeLayerExecutor(backend, cfg_attn_eps, max_seq=128)
+        c1 = PyPTOCompositeLayerExecutor(backend, cfg_attn, max_seq=160)
+        c2 = PyPTOCompositeLayerExecutor(backend, cfg_attn_eps, max_seq=160)
         try:
-            c1.prepare_decode(max_seq=128)
-            c2.prepare_decode(max_seq=128)
+            c1.prepare_decode(max_seq=160)
+            c2.prepare_decode(max_seq=160)
             lw_a = m_attn.layers[0]
             assert isinstance(lw_a, AttnDecoderLayerWeights)
-            kv_shape = (128, cfg_attn.num_key_value_heads, cfg_attn.head_dim)
+            kv_shape = (160, cfg_attn.num_key_value_heads, cfg_attn.head_dim)
             k1 = backend.alloc_buffer(BufferSpec(kv_shape, "bf16", "state", zero_init=True))
             v1 = backend.alloc_buffer(BufferSpec(kv_shape, "bf16", "state", zero_init=True))
             k2 = backend.alloc_buffer(BufferSpec(kv_shape, "bf16", "state", zero_init=True))
@@ -924,8 +924,8 @@ def test_npu_finding6_all_four_composite_state_and_cache_regressions(tmp_path: P
                 out_2, _ = c2.run_attn_layer_decode_step(x_t, lw_a, k_cache=k2, v_cache=v2, seq_pos=0)
                 assert isinstance(out_1, torch.Tensor) and isinstance(out_2, torch.Tensor)
                 assert not torch.equal(out_1, out_2)
-                g_state1 = Qwen38RequestState.zeros(cfg_attn, max_seq=128)
-                g_state2 = Qwen38RequestState.zeros(cfg_attn_eps, max_seq=128)
+                g_state1 = Qwen38RequestState.zeros(cfg_attn, max_seq=160)
+                g_state2 = Qwen38RequestState.zeros(cfg_attn_eps, max_seq=160)
                 gold_1, _, _ = attn_decoder_layer_decode_step(
                     x_t, lw_a, cfg_attn, g_state1.k_caches[0], g_state1.v_caches[0], seq_pos=0
                 )
