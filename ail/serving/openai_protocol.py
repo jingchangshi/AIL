@@ -14,7 +14,7 @@ from ail.contracts.runtime import (
     FinishReason,
     RequestResult,
     SamplingParams,
-    TextModelRunner,
+    ServingRunnerMetaProtocol,
     TokenEvent,
 )
 from ail.runtime.engine import RuntimeMetricsSnapshot
@@ -131,7 +131,7 @@ def parse_completion_request(
     raw_body: bytes,
     *,
     is_chat: bool,
-    runner: TextModelRunner,
+    runner: ServingRunnerMetaProtocol,
 ) -> ParsedHttpRequest:
     """Parse and validate an OpenAI `/v1/chat/completions` or `/v1/completions` payload."""
     try:

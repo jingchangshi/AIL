@@ -2103,15 +2103,21 @@ class PyPTOQwen38Runner:
             raise ValueError(
                 f"HybridDeviceState max_seq mismatch: {src_state.max_seq} != {dst_state.max_seq}"
             )
-        for map_src, map_dst in (
-            (src_state.gdn_conv_states, dst_state.gdn_conv_states),
-            (src_state.gdn_recurrent_states, dst_state.gdn_recurrent_states),
-            (src_state.attn_k_caches, dst_state.attn_k_caches),
-            (src_state.attn_v_caches, dst_state.attn_v_caches),
-        ):
-            for layer_idx, src_buf in map_src.items():
-                dst_buf = map_dst[layer_idx]
-                self._backend.copy_h2d(dst_buf, self._backend.copy_d2h(src_buf))
+        dst_state.is_valid = False
+        dst_state.invalid_reason = "copy_state in progress"
+        try:
+            for map_src, map_dst in (
+                (src_state.gdn_conv_states, dst_state.gdn_conv_states),
+                (src_state.gdn_recurrent_states, dst_state.gdn_recurrent_states),
+                (src_state.attn_k_caches, dst_state.attn_k_caches),
+                (src_state.attn_v_caches, dst_state.attn_v_caches),
+            ):
+                for layer_idx, src_buf in map_src.items():
+                    dst_buf = map_dst[layer_idx]
+                    self._backend.copy_h2d(dst_buf, self._backend.copy_d2h(src_buf))
+        except Exception as exc:
+            dst_state.invalid_reason = f"copy_state failed: {type(exc).__name__}: {exc}"
+            raise
         dst_state.seq_pos = int(src_state.seq_pos)
         dst_state.is_valid = True
         dst_state.invalid_reason = None

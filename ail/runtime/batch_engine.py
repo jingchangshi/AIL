@@ -379,15 +379,18 @@ class ContinuousBatchingEngine:
         runner: BatchedTextModelRunner,
         cache: HybridCacheManager,
         rid: str,
-    ) -> None:
+    ) -> str | None:
         freed_slot = cache.release(rid)
         if freed_slot is not None and not self._poisoned:
             try:
                 runner.reset_slot(freed_slot)
             except Exception as reset_exc:
+                reason = f"reset_slot({freed_slot}) failed: {reset_exc}"
                 with self._cond:
                     self._poisoned = True
-                    self._poison_reason = f"reset_slot({freed_slot}) failed: {reset_exc}"
+                    self._poison_reason = reason
+                return reason
+        return None
 
     def _retire_active_request(
         self,
@@ -404,7 +407,7 @@ class ContinuousBatchingEngine:
         rid = state.req.request_id
         if invalidate_cache:
             cache.invalidate(rid)
-        self._release_slot_safe(runner, cache, rid)
+        reset_poison_reason = self._release_slot_safe(runner, cache, rid)
 
         total_ms = (time.perf_counter() - state.t_start) * 1000.0
         res = RequestResult(
@@ -431,6 +434,8 @@ class ContinuousBatchingEngine:
             self._total_completion_tokens += len(state.generated_ids)
             self._cond.notify_all()
         state.stream._finish(res, terminal_event)
+        if reset_poison_reason is not None:
+            self._retire_device_poisoned(runner, cache, reset_poison_reason)
 
     def _finish_cancelled_active(
         self,
@@ -780,7 +785,10 @@ class ContinuousBatchingEngine:
                 assert self._runner_factory is not None
                 self._runner = self._runner_factory()
             self._cache = self._build_cache_manager(self._runner)
-            for sid in range(self._cache.config.max_active_slots):
+            total_resident_slots = (
+                self._cache.config.max_active_slots + self._cache.config.max_prefix_snapshots
+            )
+            for sid in range(total_resident_slots):
                 self._runner.alloc_slot(sid)
         except BaseException as exc:
             if (
@@ -810,7 +818,9 @@ class ContinuousBatchingEngine:
         try:
             while True:
                 with self._cond:
-                    while not self._waiting and not self._active and not self._closed:
+                    if self._poisoned and self._waiting:
+                        self._fail_queued_locked()
+                    while (not self._waiting or self._poisoned) and not self._active and not self._closed:
                         self._cond.wait()
                     if self._closed and not self._waiting and not self._active:
                         return
@@ -820,6 +830,8 @@ class ContinuousBatchingEngine:
                 for state in active_snapshot:
                     if state.stream.is_cancelled:
                         self._finish_cancelled_active(runner, cache, state)
+                        if self._poisoned:
+                            break
 
                 # 2. Admit queued requests into available HybridCache slots
                 self._admit_waiting(runner, cache)
@@ -965,6 +977,7 @@ class ContinuousBatchingEngine:
                     continue
 
                 freed_slots = cache.clear_in_flight(rids)
+                deferred_reset_failed = False
                 for sid in freed_slots:
                     if not self._poisoned:
                         try:
@@ -973,10 +986,15 @@ class ContinuousBatchingEngine:
                             self._retire_device_poisoned(
                                 runner, cache, f"deferred reset_slot({sid}) failed: {reset_exc}"
                             )
+                            deferred_reset_failed = True
                             break
+                if deferred_reset_failed or self._poisoned:
+                    continue
 
                 # Commit computed tokens strictly after device step completion
                 for s in step_states:
+                    if self._poisoned:
+                        break
                     rid = s.req.request_id
                     added = int(step_out.committed_tokens.get(rid, 0))
                     s.handle = cache.commit(rid, added)
@@ -990,17 +1008,33 @@ class ContinuousBatchingEngine:
                             and cache.config.max_prefix_snapshots > 0
                             and (s.prompt_cursor % cache.config.page_size) == 0
                         ):
+                            prefix_slice = s.req.prompt_token_ids[: s.prompt_cursor]
                             snap_pair = cache.register_prefix_snapshot(
                                 rid,
-                                s.req.prompt_token_ids[: s.prompt_cursor],
+                                prefix_slice,
                             )
                             if snap_pair is not None:
                                 src_s, dst_s = snap_pair
-                                runner.alloc_slot(dst_s)
-                                runner.copy_slot_state(src_s, dst_s)
+                                try:
+                                    runner.alloc_slot(dst_s)
+                                    runner.copy_slot_state(src_s, dst_s)
+                                except Exception as snap_exc:
+                                    cache.discard_prefix_snapshot(prefix_slice)
+                                    try:
+                                        runner.free_slot(dst_s)
+                                    except Exception:
+                                        pass
+                                    self._retire_device_poisoned(
+                                        runner,
+                                        cache,
+                                        f"prefix snapshot ({src_s}->{dst_s}) failed: {snap_exc}",
+                                    )
+                                    break
 
                     if s.stream.is_cancelled:
                         self._finish_cancelled_active(runner, cache, s)
+                        if self._poisoned:
+                            break
                         continue
 
                     if rid in step_out.logits_by_request:
@@ -1032,6 +1066,8 @@ class ContinuousBatchingEngine:
                                 error_message=f"{type(sample_exc).__name__}: {sample_exc}",
                                 invalidate_cache=True,
                             )
+                        if self._poisoned:
+                            break
         finally:
             snapshot_slots = cache.clear_snapshots()
             for sid in snapshot_slots:

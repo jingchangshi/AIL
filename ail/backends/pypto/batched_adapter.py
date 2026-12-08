@@ -178,8 +178,12 @@ class PyPTOQwen38BatchedServingAdapter:
             raise BackendError("Batched serving adapter is closed")
         if slot_id < 0 or slot_id >= self._max_slots:
             raise ValueError(f"slot_id {slot_id} out of range [0, {self._max_slots})")
-        if slot_id in self._slots and self._slots[slot_id].is_valid:
-            return
+        existing = self._slots.get(slot_id)
+        if existing is not None:
+            if existing.is_valid:
+                return
+            self._slots.pop(slot_id, None)
+            self._runner.free_state(existing)
         self._slots[slot_id] = self._runner.alloc_state(max_seq=self.max_seq)
 
     def reset_slot(self, slot_id: int) -> None:
