@@ -734,6 +734,7 @@ def test_batch_engine_closes_factory_runner_on_init_worker_thread() -> None:
     )
     try:
         eng_ok.wait_ready(timeout=5.0)
+        assert {0, 1}.issubset(created_ok[0]._slots.keys())
         st = eng_ok.submit([20, 21, 22], sampling=SamplingParams(max_tokens=4))
         assert st.result(timeout=5.0).status == RequestStatus.COMPLETED
     finally:

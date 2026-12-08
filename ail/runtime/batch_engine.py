@@ -780,6 +780,8 @@ class ContinuousBatchingEngine:
                 assert self._runner_factory is not None
                 self._runner = self._runner_factory()
             self._cache = self._build_cache_manager(self._runner)
+            for sid in range(self._cache.config.max_active_slots):
+                self._runner.alloc_slot(sid)
         except BaseException as exc:
             if (
                 self._owns_runner
