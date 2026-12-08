@@ -1,6 +1,6 @@
 # Milestone review receipt / 四联审阅回执 — AIL v0.4 P4（Hybrid Cache、Continuous Batching 与 Chunked Prefill）
 
-> **Status note（审阅状态）**: **`READY_FOR_REVIEW`；`Human acceptance: PENDING`**
+> **Status note（审阅状态）**: **P4 已获项目负责人正式 `ACCEPTED`（`2026-12-08T23:16:46+08:00`），并已本地 `ff-only` 合入 `AIL main`；Human acceptance: `ACCEPTED` (`2026-12-08T23:16:46+08:00`)**
 > - **Code HEAD（全部 `ail/`、`tests/` 最终验证提交）**: `2650ea6740f8921add83cb9a4c699df7b3ae5205`（分支 `feat/p4-batching`）
 > - **AIL Base (`main` & `origin/main`)**: `f6fac63ab569d96080040cdbb0159e3b54b4147e`
 > - **AgentGates Baseline (`main` & `origin/main`)**: `8d6e95d24a1ab3d0707386f706f46c9604463f03`（含 `ail-npu-serving` 门禁）
@@ -113,7 +113,7 @@ HTTP/SSE Clients (POST /v1/chat/completions, /v1/completions; GET /healthz, /met
 
 ## 4. Conclusion and human decision / 结论与人工决策
 
-- **Foundation status**: **`READY_FOR_REVIEW`**
+- **Foundation status**: **`ACCEPTED`（`2026-12-08T23:16:46+08:00` 人工签批通过，已本地 `ff-only` 合入 `AIL main`）**
   - P4 Hybrid Cache（Paged KV + 隔离 GDN/Conv 槽位 + 前缀快照）、`ContinuousBatchingEngine`（Chunked Prefill 交错与多请求批调度）、PyPTO 多槽位适配层、线程亲和 `ChipWorker` 退场修复及启动常驻槽位预分配均已完成实现，并在 Host CPU（`249/249 PASS`）与独占 `Ascend950PR Card 2` 真机（`AgentGates ail-npu-serving` P3+P4 `2/2 PASS`，含 `prefix_hits=1` 与 `-4.0 MiB` HBM 稳态零泄漏）验证通过。
 - **Probe / Non-blocking disclosures**:
   - Round 2 独立审阅遗留 2 项 Non-blocking Minor（`_admit_waiting` 置毒时对既有 `_active` 兄弟请求的前瞻退役优化；AST 列表增补 `openai_protocol.py`/`qwen3_8_runner.py`），不阻塞 P4 语义正确性与稳定性。
@@ -125,4 +125,4 @@ HTTP/SSE Clients (POST /v1/chat/completions, /v1/completions; GET /healthz, /met
 - **Recommended next scope / 建议下一步决策**：
   1. **批准 P4 签批并授权主线收口**：若认可上述结果及 2 项 Non-blocking Minor 披露，请人工签批 **`ACCEPTED`**，并明确是否授权将 `feat/p4-batching` `ff-only` 合入本地 `main`（及按需推送 `origin/main` 与清理 `p4-batching` Worktree）。
   2. **推进 P5**：在 P4 验收后按 `docs/architecture.md` §8 启动 **P5（PyPTO Program 粒度、常驻 Buffer、设备 DAG 与 A5 Kernel 性能优化，含 packed multi-request kernel 与跨层消同步研究）**。
-- **Human acceptance**: `PENDING`（待项目负责人审阅后签署 `ACCEPTED` 或提出返工意见）
+- **Human acceptance**: `ACCEPTED` (`2026-12-08T23:16:46+08:00`，验收基线：`feat/p4-batching @ 2650ea6740f8921add83cb9a4c699df7b3ae5205`)
