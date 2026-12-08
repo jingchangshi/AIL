@@ -297,7 +297,7 @@ PyPTO Lib 已公开 DeepSeek V4.1 Flash 与 GLM-5.3-Flash 开发目录，后者�
 | P1 | 复用并适配 Qwen3.8 GDN、Attention、FFN | PR 真机通过真实权重组件 Golden；分别记录 Prefill/Decode 和 state |
 | P2 | 组合 64 层、加载完整权重、采样 | 单请求完整生成；逐层、Logits、连续 Decode 对照；无完整框架旁路（见 `docs/P2_review.md`） |
 | P2-PERF | 64 层 Layer-Composite 融合、Resident Tail Prefill、`percounter` 默认入口、5 臂配对基准与 `res1` BF16 数值修复 | 已完成 `ACCEPTED`（`2026-12-08`）：`ail-npu-model` smoke / `ail-npu-model-regression`（`78/78` 含 `test_qwen3_8_full_a5.py` `10/10`）/ `ail-npu-model-perf`（`paired`）/ 合入后 `run-pool`（`31f6c031`）全 `PASS`，配对未插桩 `75.73 ms` mean / `13.204 tok/s`，6/6 序列 `198/198` argmax 与 `192/192` generate 一致，`9` CIDs；3 条必测 `PERF_SEQ_*` 严格双参考仍如实记为 `PARTIAL`（见 `docs/P2_PERF_review.md`） |
-| P3 | HTTP/SSE、请求生命周期、取消 | OpenAI SDK 调用；明确结束语义；长时间运行无泄漏 |
+| P3 | HTTP/SSE、请求生命周期、取消 | 已完成 `ACCEPTED`（`2026-12-08`）：纯标准库 OpenAI HTTP/SSE 服务、S0 单请求生命周期引擎与断连取消复位隔离；CPU `240/240`、`Ascend950PR npu:2` 真实 27B BF16 E2E `PASS`（`percounter+layer` `9` CIDs，HBM `58990->58957 MiB` 零泄漏，`VmHWM 3279.4 MiB`），两轮冷启动独立审阅 `APPROVE`（`OPENAI-PY-SDK` 与 `P0-DT` 如实记为 `NOT_RUN`；见 `docs/P3_review.md`） |
 | P4 | Hybrid Cache、Continuous Batching、Chunked Prefill | Packed 与独立请求等价；状态复用与异常隔离；多请求正确 |
 | P5 | PyPTO Program 粒度、常驻 Buffer、设备 DAG 与 A5 Kernel 优化 | PR/DT 各自性能报告；对齐同精度 vLLM Ascend，指定负载达到阈值 |
 | P6 | 协同算法实验，可与 P1-P5 并行 | 与单模型、多采样对照；质量-成本 Pareto 曲线 |

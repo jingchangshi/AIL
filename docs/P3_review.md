@@ -1,6 +1,6 @@
 # Milestone review receipt / 四联审阅回执 — AIL v0.4 P3（HTTP/SSE OpenAI 服务、S0 生命周期、取消与状态隔离）
 
-> **Status note（审阅状态）**: **`READY_FOR_REVIEW`** — `Human acceptance: PENDING`
+> **Status note（审阅状态）**: **P3 已获项目负责人正式 ACCEPTED（`2026-12-08T17:31:21+08:00`），并已本地 `ff-only` 合入 `AIL main`；Human acceptance: `ACCEPTED` (`2026-12-08T17:31:21+08:00`)**
 > - **Code HEAD（全部 `ail/`、`tests/`、`Makefile` 最终验证提交）**: `c3f1aa3f804dcaf580f65abc2fb7de12763fd41c`（分支 `feat/p3-serving`）
 > - **AIL Base (`main` & `origin/main`)**: `88a46bbd01ea3d45de22fde781899f08d5833824`
 > - **AgentGates Baseline (`main` & `origin/main`)**: `1ee424c972fe7a6ab689a1bdf9f57dd087682ae2`
@@ -107,7 +107,7 @@ HTTP/SSE Client (GET /healthz, /metrics, /v1/models | POST /v1/chat/completions,
 
 ## 4. Conclusion and human decision / 结论与人工决策
 
-- **Foundation status**: **`READY_FOR_REVIEW`**
+- **Foundation status**: **`ACCEPTED`（`2026-12-08T17:31:21+08:00` 人工签批通过，已本地 `ff-only` 合入 `AIL main`）**
   - P3 S0 单请求生命周期引擎、OpenAI HTTP/SSE 服务端、流式多字节 UTF-8 解码、断连自动取消与原子状态复位、实时 HBM/CID 监控与置毒隔离均已实现并完成 CPU 全套（`240/240`）与独占 Ascend950 PR Card 2 真实 `Qwen/Qwen3.8-27B` BF16 端到端长跑零泄漏（`base=58990.0 MiB -> end=58957.0 MiB`、`cids=9`、`vm_hwm=3279.4 MiB`）验证。
 - **Probe / Non-blocking disclosures**:
   - `OPENAI-PY-SDK`: `NOT_RUN`（离线 `.ail_venv` 无 `openai` 包；HTTP/SSE 响应结构、流式 `data: ...\n\n` 与 `data: [DONE]\n\n` 及 `400`/`404`/`405`/`429`/`503` 错误信封已按 OpenAI 规范通过标准库 `http.client` / `socket` 全量验证）。
@@ -121,4 +121,4 @@ HTTP/SSE Client (GET /healthz, /metrics, /v1/models | POST /v1/chat/completions,
   1. **批准 P3 签批与主线合入**：若接受离线 `.ail_venv` 暂未运行 `openai` SDK 包之披露（或授权在测试客户机以 `openai.OpenAI(base_url=...)` 补充一次黑盒验证），可签发 `ACCEPTED` 并授权将 `feat/p3-serving` `ff-only` 合入 `main`（按需推送 `origin/main` 与清理 `p3-serving` Worktree）。
   2. **可选收口增强**：如需纳入日常回归池，可在 `AgentGates` 新增 `ail-npu-serving` 门禁调用 `tests/serving/test_p3_serving_real_a5.py`。
   3. **后续里程碑（P4）**：在 P3 验收完成后按 `docs/architecture.md` §8 规划并启动 **P4（Hybrid Cache、Continuous Batching、Chunked Prefill）**。
-- **Human acceptance**: `PENDING`
+- **Human acceptance**: `ACCEPTED` (`2026-12-08T17:31:21+08:00`，验收基线：`feat/p3-serving @ c3f1aa3f804dcaf580f65abc2fb7de12763fd41c`)
