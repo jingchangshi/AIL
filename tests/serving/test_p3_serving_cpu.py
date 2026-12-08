@@ -772,3 +772,49 @@ def test_p3_review_regressions_hbm_405_poison_and_eos_flush(
         assert res_eos.text == "ab"
     finally:
         eng_eos.close()
+
+
+def test_s0_engine_closes_factory_runner_on_init_worker_thread() -> None:
+    class _ThreadAffineFakeRunner(_FakeTextModelRunner):
+        def __init__(self) -> None:
+            super().__init__(scripted_bytes=b"ok")
+            self.init_tid = threading.get_ident()
+            self.close_tid: int | None = None
+            self.closed = False
+
+        def close(self) -> None:
+            cur_tid = threading.get_ident()
+            if cur_tid != self.init_tid:
+                raise RuntimeError("close() called from non-init thread")
+            self.close_tid = cur_tid
+            self.closed = True
+            super().close()
+
+    created: list[_ThreadAffineFakeRunner] = []
+
+    def _factory() -> _ThreadAffineFakeRunner:
+        r = _ThreadAffineFakeRunner()
+        created.append(r)
+        return r
+
+    eng = S0RequestEngine(runner_factory=_factory, max_queue_size=2, owns_runner=True)
+    try:
+        eng.wait_ready(timeout=5.0)
+        res = eng.submit(created[0].encode_text("hi"), sampling=SamplingParams(max_tokens=4)).result(
+            timeout=5.0
+        )
+        assert res.status == RequestStatus.COMPLETED
+    finally:
+        eng.close(timeout=5.0)
+
+    assert len(created) == 1
+    assert created[0].closed is True
+    assert created[0].close_tid == created[0].init_tid
+
+    # Pre-built runner initialized on caller thread must still close on caller thread
+    prebuilt = _ThreadAffineFakeRunner()
+    eng_prebuilt = S0RequestEngine(runner=prebuilt, max_queue_size=2, owns_runner=True)
+    eng_prebuilt.wait_ready(timeout=5.0)
+    eng_prebuilt.close(timeout=5.0)
+    assert prebuilt.closed is True
+    assert prebuilt.close_tid == prebuilt.init_tid

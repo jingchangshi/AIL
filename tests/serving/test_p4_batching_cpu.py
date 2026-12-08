@@ -700,3 +700,78 @@ def test_p4_http_sse_concurrent_4client_stress() -> None:
         assert cs.active_slots == 0 and cs.used_kv_pages == 0 and cs.shared_kv_pages == 0
     finally:
         srv.close()
+
+
+def test_batch_engine_closes_factory_runner_on_init_worker_thread() -> None:
+    class _ThreadAffineFakeBatchedRunner(_FakeBatchedTextModelRunner):
+        def __init__(self) -> None:
+            super().__init__(max_slots=4, max_seq=256, prefill_chunk_tokens=64)
+            self.init_tid = threading.get_ident()
+            self.close_tid: int | None = None
+            self.closed = False
+
+        def close(self) -> None:
+            cur_tid = threading.get_ident()
+            if cur_tid != self.init_tid:
+                raise RuntimeError("close() called from non-init thread")
+            self.close_tid = cur_tid
+            self.closed = True
+            super().close()
+
+    # 1. Normal shutdown closes factory-created runner on worker init thread
+    created_ok: list[_ThreadAffineFakeBatchedRunner] = []
+
+    def _factory_ok() -> _ThreadAffineFakeBatchedRunner:
+        r = _ThreadAffineFakeBatchedRunner()
+        created_ok.append(r)
+        return r
+
+    eng_ok = ContinuousBatchingEngine(
+        runner_factory=_factory_ok,
+        max_queue_size=4,
+        max_batch_size=2,
+        owns_runner=True,
+    )
+    try:
+        eng_ok.wait_ready(timeout=5.0)
+        st = eng_ok.submit([20, 21, 22], sampling=SamplingParams(max_tokens=4))
+        assert st.result(timeout=5.0).status == RequestStatus.COMPLETED
+    finally:
+        eng_ok.close(timeout=5.0)
+
+    assert len(created_ok) == 1
+    assert created_ok[0].closed is True
+    assert created_ok[0].close_tid == created_ok[0].init_tid
+
+    # 2. Startup failure after factory succeeds also closes runner on worker init thread
+    created_fail: list[_ThreadAffineFakeBatchedRunner] = []
+
+    def _factory_fail() -> _ThreadAffineFakeBatchedRunner:
+        r = _ThreadAffineFakeBatchedRunner()
+        created_fail.append(r)
+        return r
+
+    bad_cache_cfg = HybridCacheConfig(
+        model_id="Qwen/Qwen3.8-27B",
+        model_revision="test",
+        dtype="bf16",
+        page_size=64,
+        num_kv_pages=8,
+        max_active_slots=99,
+    )
+    eng_fail = ContinuousBatchingEngine(
+        runner_factory=_factory_fail,
+        cache_config=bad_cache_cfg,
+        max_queue_size=4,
+        max_batch_size=2,
+        owns_runner=True,
+    )
+    try:
+        with pytest.raises(ValueError, match="exceeding runner.max_slots"):
+            eng_fail.wait_ready(timeout=5.0)
+    finally:
+        eng_fail.close(timeout=5.0)
+
+    assert len(created_fail) == 1
+    assert created_fail[0].closed is True
+    assert created_fail[0].close_tid == created_fail[0].init_tid

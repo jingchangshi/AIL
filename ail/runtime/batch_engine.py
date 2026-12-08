@@ -95,6 +95,8 @@ class ContinuousBatchingEngine:
 
         self._runner: BatchedTextModelRunner | None = runner
         self._runner_factory = runner_factory
+        self._runner_created_on_worker = runner is None
+        self._runner_closed = False
         self._explicit_cache_config = cache_config
         self._cache: HybridCacheManager | None = None
         self._max_queue_size = int(max_queue_size)
@@ -332,7 +334,13 @@ class ContinuousBatchingEngine:
                 state.stream.cancel()
             self._cond.notify_all()
         self._worker.join(timeout=timeout)
-        if self._owns_runner and self._runner is not None:
+        if (
+            self._owns_runner
+            and self._runner is not None
+            and not self._runner_closed
+            and not self._runner_created_on_worker
+        ):
+            self._runner_closed = True
             try:
                 self._runner.close()
             except Exception:
@@ -773,6 +781,17 @@ class ContinuousBatchingEngine:
                 self._runner = self._runner_factory()
             self._cache = self._build_cache_manager(self._runner)
         except BaseException as exc:
+            if (
+                self._owns_runner
+                and self._runner_created_on_worker
+                and self._runner is not None
+                and not self._runner_closed
+            ):
+                self._runner_closed = True
+                try:
+                    self._runner.close()
+                except Exception:
+                    pass
             with self._cond:
                 self._startup_error = exc
                 self._poisoned = True
@@ -1019,6 +1038,12 @@ class ContinuousBatchingEngine:
                         runner.free_slot(sid)
                     except Exception:
                         pass
+            if self._owns_runner and self._runner_created_on_worker and not self._runner_closed:
+                self._runner_closed = True
+                try:
+                    runner.close()
+                except Exception:
+                    pass
 
 
 __all__ = ["ContinuousBatchingEngine"]

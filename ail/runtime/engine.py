@@ -194,6 +194,8 @@ class S0RequestEngine:
 
         self._runner: TextModelRunner | None = runner
         self._runner_factory = runner_factory
+        self._runner_created_on_worker = runner is None
+        self._runner_closed = False
         self._max_queue_size = max_queue_size
         self._owns_runner = bool(owns_runner)
 
@@ -405,7 +407,13 @@ class S0RequestEngine:
                 self._active_stream.cancel()
             self._cond.notify_all()
         self._worker.join(timeout=timeout)
-        if self._owns_runner and self._runner is not None:
+        if (
+            self._owns_runner
+            and self._runner is not None
+            and not self._runner_closed
+            and not self._runner_created_on_worker
+        ):
+            self._runner_closed = True
             try:
                 self._runner.close()
             except Exception:
@@ -426,51 +434,59 @@ class S0RequestEngine:
 
         assert self._runner is not None
         runner = self._runner
-        while True:
-            with self._cond:
-                while not self._queue and not self._closed:
-                    self._cond.wait()
-                if self._closed and not self._queue:
-                    return
-                if not self._queue:
-                    continue
-                req, stream = self._queue.popleft()
-                if self._poisoned:
-                    self._failed_requests += 1
-                    res = RequestResult(
-                        request_id=req.request_id,
-                        status=RequestStatus.FAILED,
-                        finish_reason=FinishReason.ERROR,
-                        generated_token_ids=(),
-                        text="",
-                        prompt_tokens=len(req.prompt_token_ids),
-                        completion_tokens=0,
-                        ttft_ms=None,
-                        total_ms=0.0,
-                        error_message=f"Device poisoned: {self._poison_reason}",
-                    )
-                    stream._finish(
-                        res,
-                        TokenEvent(
+        try:
+            while True:
+                with self._cond:
+                    while not self._queue and not self._closed:
+                        self._cond.wait()
+                    if self._closed and not self._queue:
+                        return
+                    if not self._queue:
+                        continue
+                    req, stream = self._queue.popleft()
+                    if self._poisoned:
+                        self._failed_requests += 1
+                        res = RequestResult(
                             request_id=req.request_id,
-                            step_index=0,
-                            token_id=None,
-                            text_delta="",
+                            status=RequestStatus.FAILED,
                             finish_reason=FinishReason.ERROR,
+                            generated_token_ids=(),
+                            text="",
                             prompt_tokens=len(req.prompt_token_ids),
                             completion_tokens=0,
-                        ),
-                    )
-                    continue
-                self._active_stream = stream
+                            ttft_ms=None,
+                            total_ms=0.0,
+                            error_message=f"Device poisoned: {self._poison_reason}",
+                        )
+                        stream._finish(
+                            res,
+                            TokenEvent(
+                                request_id=req.request_id,
+                                step_index=0,
+                                token_id=None,
+                                text_delta="",
+                                finish_reason=FinishReason.ERROR,
+                                prompt_tokens=len(req.prompt_token_ids),
+                                completion_tokens=0,
+                            ),
+                        )
+                        continue
+                    self._active_stream = stream
 
-            self._execute_request(runner, req, stream)
+                self._execute_request(runner, req, stream)
 
-            with self._cond:
-                self._active_stream = None
-                if self._poisoned:
-                    self._fail_queued_locked()
-                self._cond.notify_all()
+                with self._cond:
+                    self._active_stream = None
+                    if self._poisoned:
+                        self._fail_queued_locked()
+                    self._cond.notify_all()
+        finally:
+            if self._owns_runner and self._runner_created_on_worker and not self._runner_closed:
+                self._runner_closed = True
+                try:
+                    runner.close()
+                except Exception:
+                    pass
 
     def _fail_queued_locked(self) -> None:
         while self._queue:
