@@ -79,6 +79,7 @@ def test_contracts_have_no_forbidden_imports_or_workarounds() -> None:
         REPO_ROOT / "ail" / "contracts" / "__init__.py",
         REPO_ROOT / "ail" / "contracts" / "errors.py",
         REPO_ROOT / "ail" / "contracts" / "backend.py",
+        REPO_ROOT / "ail" / "contracts" / "runtime.py",
     ]
     for file_path in contract_files:
         source = file_path.read_text(encoding="utf-8")
@@ -102,13 +103,11 @@ def test_contracts_have_no_forbidden_imports_or_workarounds() -> None:
 def test_t0_boundary_no_tla_or_future_shells() -> None:
     forbidden_dirs = [
         REPO_ROOT / "ail" / "backends" / "tla",
-        REPO_ROOT / "ail" / "serving",
-        REPO_ROOT / "ail" / "runtime",
         REPO_ROOT / "ail" / "collaboration",
         REPO_ROOT / "ail" / "compiler",
     ]
     for directory in forbidden_dirs:
-        assert not directory.exists(), f"Forbidden T0/post-P1 directory exists: {directory}"
+        assert not directory.exists(), f"Forbidden T0/post-P3 future directory exists: {directory}"
     models_dir = REPO_ROOT / "ail" / "models"
     if models_dir.exists():
         subdirs = sorted(p.name for p in models_dir.iterdir() if p.is_dir() and p.name != "__pycache__")
