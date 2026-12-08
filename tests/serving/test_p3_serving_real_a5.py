@@ -227,8 +227,10 @@ def test_npu_p3_openai_http_sse_cancel_reset_and_sustained_leak_free(tmp_path: P
         _, met_base = _http_get(srv.port, "/metrics?format=json")
         base_cids = met_base["worker_occupied_cids"]
         base_hbm = met_base["hbm_used_bytes"]
+        assert isinstance(base_hbm, int) and base_hbm > 0
 
         # 4. Sustained 12-request mixed /v1/chat/completions + /v1/completions loop
+        hbm_samples: list[int] = []
         for idx in range(12):
             if idx % 2 == 0:
                 st_r, res_r = _http_post_json(
@@ -258,6 +260,10 @@ def test_npu_p3_openai_http_sse_cancel_reset_and_sustained_leak_free(tmp_path: P
                 )
                 assert st_r == 200
                 assert len(res_r["choices"][0]["text"]) > 0
+            _, met_step = _http_get(srv.port, "/metrics?format=json")
+            step_hbm = met_step["hbm_used_bytes"]
+            assert isinstance(step_hbm, int) and step_hbm > 0
+            hbm_samples.append(step_hbm)
 
         _, met_end = _http_get(srv.port, "/metrics?format=json")
         assert met_end["queued_requests"] == 0
@@ -267,8 +273,18 @@ def test_npu_p3_openai_http_sse_cancel_reset_and_sustained_leak_free(tmp_path: P
         assert met_end["is_poisoned"] is False
         assert met_end["worker_occupied_cids"] == base_cids == 9
         assert int(met_end["vm_hwm_bytes"]) < 12 * 1024 * 1024 * 1024
-        assert isinstance(base_hbm, int) and base_hbm > 0
-        assert isinstance(met_end["hbm_used_bytes"], int) and met_end["hbm_used_bytes"] > 0
-        assert abs(met_end["hbm_used_bytes"] - base_hbm) <= 64 * 1024 * 1024
+        end_hbm = met_end["hbm_used_bytes"]
+        assert isinstance(end_hbm, int) and end_hbm > 0
+        mib = 1024 * 1024
+        print(
+            f"\n[P3_CARD2_TELEMETRY] base_hbm_mb={base_hbm / mib:.1f} "
+            f"end_hbm_mb={end_hbm / mib:.1f} "
+            f"hbm_samples_mb={[round(v / mib, 1) for v in hbm_samples]} "
+            f"vm_hwm_mb={int(met_end['vm_hwm_bytes']) / mib:.1f} "
+            f"cids={met_end['worker_occupied_cids']}"
+        )
+        assert end_hbm - base_hbm <= 64 * mib
+        mid_idx = len(hbm_samples) // 2
+        assert hbm_samples[-1] - hbm_samples[mid_idx] <= 64 * mib
     finally:
         srv.close()
