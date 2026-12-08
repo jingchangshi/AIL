@@ -79,6 +79,7 @@ def test_contracts_have_no_forbidden_imports_or_workarounds() -> None:
         REPO_ROOT / "ail" / "contracts" / "__init__.py",
         REPO_ROOT / "ail" / "contracts" / "errors.py",
         REPO_ROOT / "ail" / "contracts" / "backend.py",
+        REPO_ROOT / "ail" / "contracts" / "cache.py",
         REPO_ROOT / "ail" / "contracts" / "runtime.py",
     ]
     for file_path in contract_files:
