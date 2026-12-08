@@ -1,9 +1,9 @@
 # Milestone review receipt / 四联审阅回执 — AIL v0.4 P2-PERF（`Qwen/Qwen3.8-27B` 端到端性能优化、三 Runtime 实证与返工闭环）
 
-> **Status note（验收状态）**: **P2-PERF Rework（Findings 1–6）收口为 `READY_FOR_REVIEW`；`ail-npu-model`（smoke）、`ail-npu-model-regression`（`78/78` 含 `test_qwen3_8_full_a5.py` `10/10`）与 `ail-npu-model-perf`（`paired`）全部 `PASS`，但 3 条冻结必测 `PERF_SEQ_*` 的严格双参考数值契约如实保留 `PARTIAL`（见 §3.4 & §4）；`run-pool` 保留环境 `BLOCKED`；Human acceptance: `PENDING`**
-> - **Code HEAD（所有 `ail/`、`tests/`、`experiments/`、`configs/` 最终验证提交）**: `c03891760a767a86c34b2d1dc838c5676aa4ab1a`（`c0389176`，分支 `milestone/p2-perf`）
-> - **AIL Base Commit（`main`）**: `9e94c43ac7689a42f41c3d5747fe5cd680ab43be`（`9e94c43a`，洁净未改动）
-> - **AgentGates Branch & Commit**: `feat/p2-perf-r0-gates` @ `d50e0f17d575714c79551abf136e3952a700731d`（`d50e0f17`，基于 `main` `dd689d6b6fafdf1d663b8b811dd7d1fffdf680cd`；`ail-npu-model` smoke `e4868bd5` 与 `ail-npu-model-regression` `fc9bcbaf` 运行于 `fc519d3e`，此后 `d50e0f17` 仅强化 `ail-npu-model-perf` 的 `testsSkipped == 0` 校验且两份既有收据 `testsSkipped` 均为 `0`，`ail-npu-model-perf` `c7268b1b` 直接绑定 `d50e0f17`）
+> **Status note（验收状态）**: **P2-PERF（含 Rework Findings 1–6）已获项目负责人正式 `ACCEPTED`（`2026-12-08T10:14:21+08:00`），并完成本地 `ff-only` 合入双仓 `main` 与合入后 `run-pool` 全链路复测 `PASS`（`runId=31f6c031`）；`ail-npu-model`（smoke）、`ail-npu-model-regression`（`78/78` 含 `test_qwen3_8_full_a5.py` `10/10`）与 `ail-npu-model-perf`（`paired`）全部 `PASS`，3 条冻结必测 `PERF_SEQ_*` 的严格双参考数值契约如实记录为 `PARTIAL`（见 §3.4 & §4）；Human acceptance: `ACCEPTED` (`2026-12-08T10:14:21+08:00`)**
+> - **Code HEAD（所有 `ail/`、`tests/`、`experiments/`、`configs/` 最终验证提交）**: `c03891760a767a86c34b2d1dc838c5676aa4ab1a`（`c0389176`，分支 `milestone/p2-perf`，已 `ff-only` 合入 `AIL main` `6e780799`）
+> - **AIL Base -> Sign-off Merge (`main`)**: `9e94c43ac7689a42f41c3d5747fe5cd680ab43be` -> `ff-only` `6e780799b25d4a1d886aa0cff7590c588949f9b7` + 当前 `ACCEPTED` 收口提交（暂未推送远端）
+> - **AgentGates Merged `main` Commit**: `dd689d6b6fafdf1d663b8b811dd7d1fffdf680cd` -> `ff-only` `d50e0f17d575714c79551abf136e3952a700731d`（`feat/p2-perf-r0-gates` 已本地 `ff-only` 合入 `main`，暂未推送远端）
 > - **硬件与范围边界**: 所有真机验证均通过外部 `AgentGates` `open_device_window(..., exclusive=True)` 在授权 `Ascend950PR` `npu:2`（`1650 MHz`，`OMP_NUM_THREADS=8`, `MALLOC_ARENA_MAX=2`）上独占执行；`Ascend950DT` 保持 **`NOT_RUN`**（主机 `dt_count=0`，非阻塞扩展；PR 结果永不替代 DT）。未触碰 MK3 Compiler、Serving HTTP、Continuous Batching、Paged KV、TLA 或 Modal（`$0`）。
 
 ---
@@ -16,7 +16,7 @@
   - 集成工作树：`$AIL_WORKTREES/p2-perf-integ`（分支 `milestone/p2-perf`）
   - 外部 `AgentGates` 工作树：`$AIL_WORKTREES/perf-r0-gates`（分支 `feat/p2-perf-r0-gates` @ `d50e0f17d575714c79551abf136e3952a700731d`）
   - 历史并行研发工作树保留：`p2-perf-r0` / `p2-perf-r1` / `p2-perf-r2-gdn` / `p2-perf-r2-attn-ffn` / `p2-perf-r3-tail` 及返工分支工作树 `p2-perf-rework-{a,b,c}`。
-  - `run-pool` 边界：宿主已安装 `systemd` worker 绑定至未合入本分支的 `AgentGates main`，导致 `agent_gates run-pool --gate ail-npu-model` 触发 `INTERRUPTED: EXECUTION_FAILED: unknown gate: ail-npu-model`（如实标为 `BLOCKED`；未修改系统 systemd 配置或强推 `main`）。
+  - `run-pool` 验证：双仓合入 `main` 前因宿主环境加载未合入分支的 `AgentGates main` 曾报 `unknown gate`（`run_pool_smoke.json`）；本地 `ff-only` 合入双仓 `main` 后实测 `agent_gates run-pool --workspace ail --adapter ail-npu --gate ail-npu-model --device-pool 2 --verify-requirements` 全量 **`PASS`**（`runId=31f6c0317bf9469254737881aaf1cd43`, `verification.satisfied=true`）。
 
 ### 1.1 Diff Summary & Rework Commits (`9e94c43a..c0389176`)
 
@@ -104,7 +104,7 @@
 | `GATE-SMOKE` | required | PR `npu:2` | `c0389176` / `fc519d3e` | `agent_gates run --gate ail-npu-model --device-id 2` (`gates/gate_smoke_run_final.json`, `runId=e4868bd5...`) | **`PASS`** | `cpu` / `build` / `device` / `model` 全 `PASS`（`testsSkipped=0`）；默认入口 `percounter + layer`，`197/67`，`12.92 tok/s`，`seq_t130` `32/32 PASS` |
 | `GATE-REG` | required | PR `npu:2` | `c0389176` / `fc519d3e` | `agent_gates run --gate ail-npu-model-regression --device-id 2` (`gates/gate_regression_run.json`, `runId=fc9bcbaf...`) | **`PASS`** | `cpu` / `build` / `device` / `model-regression` 全 `PASS`；**`78 passed, 0 failed, 0 skipped in 1867.79s`**（含 `test_qwen3_8_full_a5.py` `10/10 PASS`）；注：该门禁未涵盖 3 条 `PERF_SEQ_*` 与 `seq_t17` 32 步 decode 严格双参考检查 |
 | `GATE-PERF` | required | PR `npu:2` | `c0389176` / `d50e0f17` | `AIL_MODEL_PERF_STEP=paired agent_gates run --gate ail-npu-model-perf --device-id 2` (`gates/gate_perf_run.json`, `runId=c7268b1b...`) | **`PASS`** | `cpu(234/0)` / `build` / `device(5/0)` / `model-perf(7/0, testsSkipped=0)` 全 `PASS`；5 臂配对 `13.204 tok/s`（注：`AIL_MODEL_PERF_STEP=all` 由单测与 `R0` 历史基线覆盖） |
-| `GATE-RUN-POOL` | required | `run-pool` | `854a940` / — | `agent_gates run-pool --gate ail-npu-model --device-pool 2` (`gates/run_pool_smoke.json`) | **`BLOCKED`** | 宿主 systemd worker 指向未合入本分支的 `AgentGates main`，返回 `INTERRUPTED: unknown gate` |
+| `GATE-RUN-POOL` | required | `run-pool` (`npu:2`) | `6e780799` / `d50e0f17` | `agent_gates run-pool --workspace ail --adapter ail-npu --gate ail-npu-model --device-pool 2 --verify-requirements` (`gates/run_pool_smoke_main_verified.json`, `runId=31f6c031...`) | **`PASS`** | 合入 `main` 前曾因未合入分支呈 `BLOCKED`（`run_pool_smoke.json`）；双仓 `ff-only` 合入 `main` 后 `cpu(234/0)` / `build` / `device(5/0)` / `model(7/0, probe=True)` 与 `verification.satisfied=true` 全 `PASS` |
 | `INDEP-REVIEW` | required | Repo + Evidence | `c0389176` / `d50e0f17` | 冷启动独立审阅 2 轮（`independent_review/review_report{_r1,}.md`） | **`PASS`** | 第 1 轮 `CHANGES_REQUIRED` 全部核销，第 2 轮裁决 **`PASS`**（要求以 `READY_FOR_REVIEW / PARTIAL` 呈审） |
 | `P0-DT` | probe | Ascend950DT | — | 主机探测 | **`NOT_RUN`** | 主机 `dt_count=0`，非阻塞 |
 
@@ -112,10 +112,10 @@
 
 ## 4. Conclusion and human decision / 结论与人工决策
 
-- **Foundation status**: **`READY_FOR_REVIEW`** / 严格双参考数值项（`PERF_SEQ_*`）如实保留 **`PARTIAL`** / `run-pool` 保留 **`BLOCKED`**
-  - **已达成目标**：默认生产入口无覆写直达 `percounter + layer_composite`（`9/64` CID）；`seq_t130` `DEC_01` 已彻底修复并在 `ail-npu-model-regression`（`78/78`，含 `test_qwen3_8_full_a5.py` `10/10`）、`ail-npu-model` smoke 与 6 序列全测中均稳定 **`32/32 PASS`**；14 档 Tail Prefill 零退化（`cid_growth=0`, `tail=0`, `0/0` 层间搬运）与 Reset 隔离（`0.0`）全面通过；同卡同口径 5 臂配对达到 **`13.204 tok/s`**（未插桩 Decode 均值 **`41.91×`**、中位 **`38.57×`**、TTFT **`13.91×`**）；全 6 条序列 **`198/198` argmax 与 `192/192` 自由生成 `100%` 匹配 CPU Oracle**。
-  - **透明保留边界**：3 条冻结必测 `PERF_SEQ_*`（`id_134` `30/32`、`en_arch` `31/32`、`zh_sched` `31/32`）与 `seq_t17`（`27/32`）的严格双参考数值仍维持 **`PARTIAL`**（均发生在高敏感边界或 CPU 参考本身 BF16/FP32 分裂步，`argmax_match=True`）；`run-pool` 需等 `AgentGates` 合入 `main` 并重启 worker 后生效。
-- **Recommended next scope & human decision items**:
-  1. **契约与合入裁决（待项目负责人签批）**：是否按当前 `100%` 贪心/生成等价（`198/198` argmax、`192/192` generate）、`test_qwen3_8_full_a5.py 10/10 PASS`、`78/78` 回归全过、及已定位原因的 `PERF_SEQ_* PARTIAL` 接受 P2-PERF，并授权合入 AIL `main` 与 AgentGates `main`（合入后即可在 `run-pool` 补跑一轮确认）。
-  2. **P3 / MK3 后续方向**：基于当前 `13.204 tok/s` + `9` CID 基线推进 P3（Serving API / Batching）；突破单步设备物理上限（`~42.8 ms` / `~23.4 tok/s`）需面向跨层图捕获（消除剩余 `67` 次 Host/Sync 税）与低比特（W8A8/MXFP8）降访存研究。
-- **Human acceptance: `PENDING`**
+- **Foundation status**: **`ACCEPTED`（`2026-12-08T10:14:21+08:00` 人工签批通过，本地已 `ff-only` 合入双仓 `main`）** / 严格双参考数值项（`PERF_SEQ_*`）如实保留 **`PARTIAL`** 记录 / `run-pool` 合入后复测 **`PASS`**
+  - **已达成目标**：默认生产入口无覆写直达 `percounter + layer_composite`（`9/64` CID）；`seq_t130` `DEC_01` 已彻底修复并在 `ail-npu-model-regression`（`78/78`，含 `test_qwen3_8_full_a5.py` `10/10`）、`ail-npu-model` smoke 与 6 序列全测中均稳定 **`32/32 PASS`**；14 档 Tail Prefill 零退化（`cid_growth=0`, `tail=0`, `0/0` 层间搬运）与 Reset 隔离（`0.0`）全面通过；同卡同口径 5 臂配对达到 **`13.204 tok/s`**（未插桩 Decode 均值 **`41.91×`**、中位 **`38.57×`**、TTFT **`13.91×`**）；全 6 条序列 **`198/198` argmax 与 `192/192` 自由生成 `100%` 匹配 CPU Oracle**；合入后 `AIL main` `make test-cpu` **`234 passed`**、`AgentGates main` 单测 **`59 passed, 36 subtests`**、`run-pool --verify-requirements` **`PASS`**（`31f6c031`）。
+  - **透明保留边界**：3 条冻结必测 `PERF_SEQ_*`（`id_134` `30/32`、`en_arch` `31/32`、`zh_sched` `31/32`）与 `seq_t17`（`27/32`）的严格双参考数值仍如实记录为 **`PARTIAL`**（均发生在高敏感边界或 CPU 参考本身 BF16/FP32 分裂步，`argmax_match=True`）。
+- **Approved next direction**:
+  1. **本地合入与归档已完成**：`AgentGates main` -> `d50e0f17`、`AIL main` -> `6e780799` + 本签批提交（待人工明确授权后再推送远端或清理已合入 Worktree）。
+  2. **下一里程碑（P3 / Serving API）**：基于当前 `13.204 tok/s` + `9` CID 基线规划并推进 P3（HTTP/SSE、OpenAI SDK 兼容、请求生命周期与取消/隔离）；后续如需突破单步物理天花板（`~42.8 ms` / `~23.4 tok/s`），另行评估跨层图捕获与低比特研究。
+- **Human acceptance: `ACCEPTED` (`2026-12-08T10:14:21+08:00`)**

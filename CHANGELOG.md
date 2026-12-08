@@ -1,5 +1,20 @@
 # Changelog
 
+## AIL v0.4 P2-PERF (Qwen3.8-27B 64 层 Layer-Composite、Resident Tail Prefill、`percounter` 默认与返工闭环, `ACCEPTED`) — 2026-12-08
+
+- **人工验收与收口结论**：
+  - 项目负责人正式 **`ACCEPTED`** AIL P2-PERF（含 Rework Findings 1–6，`2026-12-08T10:14:21+08:00`），并完成双仓本地 `ff-only` 合入 `main`（`AgentGates` `feat/p2-perf-r0-gates` @ `d50e0f17d575714c79551abf136e3952a700731d`、`59 passed, 36 subtests`；`AIL` `milestone/p2-perf` @ 代码 `c0389176` + 文档 `6e780799`，`make test-cpu` `234 passed, 126 deselected in 86.18s`，暂未推送远端或清理 Worktree）。
+  - 合入 `main` 后补充执行 `agent_gates run-pool --workspace ail --adapter ail-npu --gate ail-npu-model --device-pool 2 --verify-requirements` 全量 **`PASS`**（`runId=31f6c0317bf9469254737881aaf1cd43`, `verification.satisfied=true`, `ail-npu-cpu 234/0`, `build PASS`, `device 5/0`, `model 7/0`）。
+  - `Ascend950DT`（`dt_count=0`）继续保留 **`NOT_RUN`**；全部真机验证串行运行于授权单卡 `Ascend950PR` `npu:2`（`1650 MHz`, `OMP_NUM_THREADS=8`, `MALLOC_ARENA_MAX=2`）。
+- **核心架构与性能优化交付（绑定 `c0389176` / `d50e0f17`）**：
+  - **默认生产入口与单一编排**：`PyPTOBackend.select_default_runtime()` + `PyPTOQwen38Runner.DEFAULT_PRODUCTION_RUNTIME = "percounter"` 使无覆写默认入口直达 `percounter` + `use_layer_composite=True`（显式指定 `TMR`/`HBG` 或已用 backend 严格保留原值）；`PyPTOQwen38Runner._run_chunk_device` 统一委派 `PyPTODecoderLayerRunner.forward_layers_resident`，消除重复编排。
+  - **64 层 Layer-Composite 与 Resident Tail Prefill**：将 `48` 层 GDN 与 `16` 层 FullAttn 融合为单 Launch 层级 Program（Decode `947 -> 67` launches/step；`T=134` Prefill `7,658 -> 197` launches，`tail_decode_steps=0`），14 档变长扫描（`1..257`）共享 `9 / 64` CID（`cid_growth=0`, 层间 `H2D/D2H=0/0`），Reset 隔离 `max_abs_diff=0.0`。
+  - **复合层数值与状态回归修复**：在 `ail/backends/pypto/layer_composite.py` 全部 4 处 `res1` 残差路径显式先将 `acc_o` 舍入 BF16 对齐 `full_golden`，彻底修复 `seq_t130` `DEC_01`（`32/32 PASS`, `test_qwen3_8_full_a5.py 10/10 PASS`）；修复 Attn 溢出前检、GDN `T=17` 设备 `BufferHandle` 回退、单层 ping-pong 防别名及 `_config_tag` 超参编码（专项 NPU `10/10 PASS`）。
+  - **同卡同口径 5 臂配对基准（`ail-npu-model-perf` `c7268b1b`, `AIL_MODEL_PERF_STEP=paired`）**：`candidate_uninstrumented` 实测 Caller TTFT **`705.98 ms`**、Decode 均值 **`75.73 ms`**（中位 **`75.41 ms`**, `IQR=1.10 ms`, **`13.204 tok/s`**），相对同口径 `r0_tmr_uninstrumented` 实现 TTFT **`13.91x`**、Decode 均值 **`41.91x`**（中位 **`38.57x`**）；`[STRACE]` 同口径实现 Host 均值 **`36.10x`**、Device Wall 均值 **`3.91x`**（中位 **`3.55x`**, `42.81 ms`, AICore `39.32 ms`），`0` NaN/Inf。
+  - **真机回归与透明边界**：`ail-npu-model` smoke（`e4868bd5`, `12.92 tok/s`）与 `ail-npu-model-regression`（`fc9bcbaf`, **`78/78 PASS`**）全过；6 条冻结序列 **`198/198` argmax 与 `192/192` 自由 `runner.generate()` 100% 匹配 CPU Oracle**，`seq_t130` 与 `perf_seq_code_bit` 严格双参考 **`32/32 PASS`**；3 条必测 `PERF_SEQ_*`（`id_134` `30/32`, `en_arch` `31/32`, `zh_sched` `31/32`）与 `seq_t17`（`27/32`）严格双参考如实记为 **`PARTIAL`**（`en_arch` Step 30 经纯 CPU `v3_lin_fp32_res1_bf16` 验证系 `L50->L51` BF16/FP32 边界固有放大）。
+  - **AgentGates 收口**：`ail-npu` 收紧缺失文件与缺权重 fail-closed（`CONFIG / exit 75`）、在 `smoke`/`regression`/`perf` 全模式强制 `testsSkipped == 0` 并默认导出 `OMP_NUM_THREADS=8` 与 `MALLOC_ARENA_MAX=2`。
+- **审阅回执**：签署并归档 [docs/P2_PERF_review.md](docs/P2_PERF_review.md)（`ACCEPTED`），并同步更新 [docs/architecture.md](docs/architecture.md)。
+
 ## AIL v0.4 P2 (Qwen3.8-27B BF16 完整模型 Ascend950 PR 执行, `ACCEPTED`) — 2026-12-05
 
 - **人工验收与收口结论**：
