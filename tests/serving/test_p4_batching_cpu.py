@@ -609,7 +609,8 @@ def test_p4_http_sse_concurrent_4client_stress() -> None:
             "Gamma medium prompt 12345",
             "Delta 中文多字节 concurrent",
         ]
-        expected: dict[str, str] = {}
+        expected_chat: dict[str, str] = {}
+        expected_comp: dict[str, str] = {}
         for p in test_prompts:
             st, body = _post_json(
                 srv.port,
@@ -623,32 +624,66 @@ def test_p4_http_sse_concurrent_4client_stress() -> None:
                 },
             )
             assert st == 200
-            expected[p] = str(body["choices"][0]["message"]["content"])
+            expected_chat[p] = str(body["choices"][0]["message"]["content"])
 
-        # 4 concurrent clients × 12 waves = 48 mixed /v1/chat/completions + /v1/completions
+            st_c, body_c = _post_json(
+                srv.port,
+                "/v1/completions",
+                {
+                    "model": "Qwen/Qwen3.8-27B",
+                    "prompt": p,
+                    "temperature": 0.0,
+                    "max_tokens": 16,
+                    "stream": False,
+                },
+            )
+            assert st_c == 200
+            expected_comp[p] = str(body_c["choices"][0]["text"])
+
+        # 4 concurrent clients x 12 waves = 48 mixed /v1/chat/completions + /v1/completions
         errors: list[str] = []
 
         def _worker(client_id: int) -> None:
             for wave in range(12):
                 p = test_prompts[(client_id + wave) % len(test_prompts)]
-                st_r, body_r = _post_json(
-                    srv.port,
-                    "/v1/chat/completions",
-                    {
-                        "model": "Qwen/Qwen3.8-27B",
-                        "messages": [{"role": "user", "content": p}],
-                        "temperature": 0.0,
-                        "max_tokens": 16,
-                        "stream": False,
-                    },
-                )
-                if st_r != 200:
-                    errors.append(f"client {client_id} wave {wave}: status {st_r}")
-                    return
-                got = str(body_r["choices"][0]["message"]["content"])
-                if got != expected[p]:
-                    errors.append(f"client {client_id} wave {wave}: {got!r} != {expected[p]!r}")
-                    return
+                if (client_id + wave) % 2 == 0:
+                    st_r, body_r = _post_json(
+                        srv.port,
+                        "/v1/chat/completions",
+                        {
+                            "model": "Qwen/Qwen3.8-27B",
+                            "messages": [{"role": "user", "content": p}],
+                            "temperature": 0.0,
+                            "max_tokens": 16,
+                            "stream": False,
+                        },
+                    )
+                    if st_r != 200:
+                        errors.append(f"client {client_id} wave {wave}: status {st_r}")
+                        return
+                    got = str(body_r["choices"][0]["message"]["content"])
+                    if got != expected_chat[p]:
+                        errors.append(f"client {client_id} wave {wave}: {got!r} != {expected_chat[p]!r}")
+                        return
+                else:
+                    st_r, body_r = _post_json(
+                        srv.port,
+                        "/v1/completions",
+                        {
+                            "model": "Qwen/Qwen3.8-27B",
+                            "prompt": p,
+                            "temperature": 0.0,
+                            "max_tokens": 16,
+                            "stream": False,
+                        },
+                    )
+                    if st_r != 200:
+                        errors.append(f"client {client_id} wave {wave}: status {st_r}")
+                        return
+                    got = str(body_r["choices"][0]["text"])
+                    if got != expected_comp[p]:
+                        errors.append(f"client {client_id} wave {wave}: {got!r} != {expected_comp[p]!r}")
+                        return
 
         threads = [threading.Thread(target=_worker, args=(cid,)) for cid in range(4)]
         for t in threads:
@@ -695,7 +730,7 @@ def test_p4_http_sse_concurrent_4client_stress() -> None:
         assert snap_end.active_requests == 0
         assert snap_end.failed_requests == 0
         assert snap_end.cancelled_requests >= 1
-        assert snap_end.completed_requests == 52
+        assert snap_end.completed_requests == 56
         cs = engine.cache_stats()
         assert cs.active_slots == 0 and cs.used_kv_pages == 0 and cs.shared_kv_pages == 0
     finally:
@@ -776,3 +811,239 @@ def test_batch_engine_closes_factory_runner_on_init_worker_thread() -> None:
     assert len(created_fail) == 1
     assert created_fail[0].closed is True
     assert created_fail[0].close_tid == created_fail[0].init_tid
+
+
+def test_p4_review_r1_fault_isolation_and_threadsafe_stats() -> None:
+    from ail.backends.pypto.batched_adapter import PyPTOQwen38BatchedServingAdapter
+    from ail.backends.pypto.decoder_layer import HybridDeviceState
+    from ail.backends.pypto.qwen3_8_runner import PyPTOQwen38Runner
+    from ail.contracts.backend import BufferSpec
+    from ail.models.qwen3_8_gdn.full_config import QWEN3_8_27B_FULL_CONFIG
+
+    # 1. Important-1: reset_slot failure in _release_slot_safe drains queued requests without spin
+    class _ResetFailRunner(_FakeBatchedTextModelRunner):
+        def __init__(self) -> None:
+            super().__init__(max_slots=2, max_seq=256, prefill_chunk_tokens=64, max_output_bytes=2)
+            self.fail_on_reset = False
+
+        def execute_batch_plan(self, plan: BatchPlan) -> BatchStepOutput:
+            self.fail_on_reset = True
+            return super().execute_batch_plan(plan)
+
+        def reset_slot(self, slot_id: int) -> None:
+            if self.fail_on_reset:
+                raise RuntimeError("reset hardware fault")
+            super().reset_slot(slot_id)
+
+    r1_runner = _ResetFailRunner()
+    eng1 = ContinuousBatchingEngine(
+        runner=r1_runner,
+        max_queue_size=8,
+        max_batch_size=1,
+        owns_runner=True,
+    )
+    try:
+        eng1.wait_ready(timeout=5.0)
+        s1 = eng1.submit([20, 21], sampling=SamplingParams(max_tokens=1), request_id="active-1")
+        s2 = eng1.submit([22, 23], sampling=SamplingParams(max_tokens=1), request_id="queued-2")
+        assert s1.result(timeout=5.0).status == RequestStatus.COMPLETED
+        res2 = s2.result(timeout=5.0)
+        assert res2.status == RequestStatus.FAILED
+        assert eng1.metrics_snapshot().runner_health.is_poisoned is True
+        assert eng1.metrics_snapshot().queued_requests == 0
+    finally:
+        eng1.close(timeout=5.0)
+
+    # 2. Important-2: deferred reset_slot failure after clear_in_flight must NOT trigger KeyError in commit
+    class _DeferredResetFailRunner(_FakeBatchedTextModelRunner):
+        def __init__(self) -> None:
+            super().__init__(max_slots=4, max_seq=256, prefill_chunk_tokens=64, max_output_bytes=10)
+            self.entered_step = threading.Event()
+            self.allow_finish = threading.Event()
+            self.fail_next_reset = False
+
+        def execute_batch_plan(self, plan: BatchPlan) -> BatchStepOutput:
+            self.entered_step.set()
+            assert self.allow_finish.wait(timeout=5.0)
+            return super().execute_batch_plan(plan)
+
+        def reset_slot(self, slot_id: int) -> None:
+            if self.fail_next_reset:
+                raise RuntimeError("deferred reset fault")
+            super().reset_slot(slot_id)
+
+    r2_runner = _DeferredResetFailRunner()
+    eng2 = ContinuousBatchingEngine(
+        runner=r2_runner,
+        max_queue_size=8,
+        max_batch_size=2,
+        owns_runner=True,
+    )
+    try:
+        eng2.wait_ready(timeout=5.0)
+        sa = eng2.submit([30, 31], sampling=SamplingParams(max_tokens=4), request_id="cancel-in-flight")
+        sb = eng2.submit([32, 33], sampling=SamplingParams(max_tokens=4), request_id="sibling")
+        assert r2_runner.entered_step.wait(timeout=5.0)
+        assert sa.cancel() is True
+        r2_runner.fail_next_reset = True
+        r2_runner.allow_finish.set()
+        res_a = sa.result(timeout=5.0)
+        res_b = sb.result(timeout=5.0)
+        assert res_a.status in (RequestStatus.CANCELLED, RequestStatus.FAILED)
+        assert res_b.status == RequestStatus.FAILED
+        assert eng2.metrics_snapshot().runner_health.is_poisoned is True
+        assert eng2._worker.is_alive() is True
+    finally:
+        r2_runner.allow_finish.set()
+        eng2.close(timeout=5.0)
+
+    # 3. Important-3: copy_slot_state failure on prefix snapshot rolls back snapshot and poisons cleanly
+    class _CopyFailRunner(_FakeBatchedTextModelRunner):
+        def copy_slot_state(self, src_slot_id: int, dst_slot_id: int) -> None:
+            raise RuntimeError("prefix snapshot H2D copy failed")
+
+    r3_runner = _CopyFailRunner(max_slots=6, max_seq=512, prefill_chunk_tokens=64)
+    eng3 = ContinuousBatchingEngine(
+        runner=r3_runner,
+        max_queue_size=8,
+        max_batch_size=2,
+        enable_prefix_caching=True,
+        owns_runner=True,
+    )
+    try:
+        eng3.wait_ready(timeout=5.0)
+        long_p = [40 + (i % 50) for i in range(130)]
+        res3 = eng3.submit(long_p, sampling=SamplingParams(max_tokens=4), request_id="snap-fail").result(
+            timeout=5.0
+        )
+        assert res3.status == RequestStatus.FAILED
+        assert eng3.metrics_snapshot().runner_health.is_poisoned is True
+        assert eng3.cache_stats().prefix_snapshots == 0
+        assert eng3.cache_stats().active_slots == 0
+        assert eng3.cache_stats().used_kv_pages == 0
+    finally:
+        eng3.close(timeout=5.0)
+
+    # 4. Important-4: multi-thread HybridCacheManager.stats() stress during concurrent mutations
+    cfg4 = HybridCacheConfig(
+        model_id="Qwen/Qwen3.8-27B",
+        model_revision="test",
+        dtype="bf16",
+        page_size=64,
+        num_kv_pages=64,
+        max_active_slots=8,
+        max_prefix_snapshots=4,
+    )
+    mgr4 = HybridCacheManager(cfg4)
+    race_errors: list[str] = []
+    stop_readers = threading.Event()
+
+    def _stats_reader() -> None:
+        while not stop_readers.is_set():
+            try:
+                _ = mgr4.stats()
+            except Exception as exc:
+                race_errors.append(f"{type(exc).__name__}: {exc}")
+                return
+
+    readers = [threading.Thread(target=_stats_reader) for _ in range(4)]
+    for t in readers:
+        t.start()
+    try:
+        for step in range(200):
+            rid = f"r-{step}"
+            mgr4.match_and_allocate(rid, [10 + (i % 20) for i in range(65)])
+            mgr4.commit(rid, 64)
+            if step % 3 == 0:
+                mgr4.register_prefix_snapshot(rid, [10 + (i % 20) for i in range(64)])
+            mgr4.release(rid)
+    finally:
+        stop_readers.set()
+        for t in readers:
+            t.join(timeout=5.0)
+    assert not race_errors, race_errors
+
+    # 5. Minor-1 & Minor-2: alloc_slot frees invalid old state; copy_state marks dst invalid on error
+    class _FakeStateRunner:
+        def __init__(self) -> None:
+            self._max_seq = 512
+            self._config = QWEN3_8_27B_FULL_CONFIG
+            self._chunk_tokens = 64
+            self.freed: list[HybridDeviceState] = []
+            self.alloc_calls = 0
+
+        def alloc_state(self, *, max_seq: int | None = None) -> HybridDeviceState:
+            self.alloc_calls += 1
+            return HybridDeviceState(
+                config=self._config,
+                layer_types=self._config.layer_types,
+                max_seq=512 if max_seq is None else max_seq,
+            )
+
+        def free_state(self, state: HybridDeviceState) -> None:
+            self.freed.append(state)
+
+    @dataclass
+    class _DummyBuf:
+        spec: BufferSpec
+        is_valid: bool = True
+
+    class _FakeDummyBackend:
+        _runtime_name = "percounter"
+        _poisoned = False
+
+        def copy_d2h(self, handle: _DummyBuf) -> torch.Tensor:
+            return torch.zeros(handle.spec.shape, dtype=torch.float32)
+
+        def copy_h2d(self, handle: _DummyBuf, tensor: torch.Tensor) -> None:
+            raise RuntimeError("H2D transfer failed mid-copy")
+
+    vocab_m, _ = _make_byte_vocab()
+    tok_m = Qwen38Tokenizer.from_vocab_merges(vocab=vocab_m, merges=())
+    fake_sr = _FakeStateRunner()
+    fake_be = _FakeDummyBackend()
+    adapter_m = object.__new__(PyPTOQwen38BatchedServingAdapter)
+    adapter_m._backend = fake_be
+    adapter_m._runner = fake_sr
+    adapter_m._tokenizer = tok_m
+    adapter_m._max_slots = 2
+    adapter_m._closed = False
+    adapter_m._slots = {}
+    adapter_m.alloc_slot(0)
+    old_st = adapter_m._slots[0]
+    old_st.is_valid = False
+    adapter_m.alloc_slot(0)
+    assert fake_sr.freed == [old_st]
+    assert adapter_m._slots[0] is not old_st and adapter_m._slots[0].is_valid is True
+
+    # Verify PyPTOQwen38Runner.copy_state sets dst_state.is_valid = False when copy fails mid-way
+    class _FailCopyRunner(PyPTOQwen38Runner):
+        def _require_open(self) -> None:
+            return
+
+    fc_runner = object.__new__(_FailCopyRunner)
+    fc_runner._backend = fake_be
+    fc_runner._default_state = None
+    fc_runner._config = QWEN3_8_27B_FULL_CONFIG
+    buf_a = _DummyBuf(spec=BufferSpec((1, 4), "fp32", "state"))
+    buf_b = _DummyBuf(spec=BufferSpec((1, 4), "fp32", "state"))
+    src_hs = HybridDeviceState(
+        config=QWEN3_8_27B_FULL_CONFIG,
+        layer_types=QWEN3_8_27B_FULL_CONFIG.layer_types,
+        max_seq=512,
+        gdn_conv_states={0: buf_a},
+        seq_pos=17,
+        is_valid=True,
+    )
+    dst_hs = HybridDeviceState(
+        config=QWEN3_8_27B_FULL_CONFIG,
+        layer_types=QWEN3_8_27B_FULL_CONFIG.layer_types,
+        max_seq=512,
+        gdn_conv_states={0: buf_b},
+        seq_pos=0,
+        is_valid=True,
+    )
+    with pytest.raises(RuntimeError, match="H2D transfer failed"):
+        fc_runner.copy_state(src_hs, dst_hs)
+    assert dst_hs.is_valid is False
+    assert dst_hs.invalid_reason is not None and "copy_state failed" in dst_hs.invalid_reason

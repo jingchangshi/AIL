@@ -78,6 +78,7 @@ def test_npu_p4_batched_concurrent_equivalence_cancel_and_hbm(tmp_path: Path) ->
         max_batch_size=3,
         max_queue_size=16,
         max_prefill_chunks_per_turn=1,
+        enable_prefix_caching=True,
         compile_root=tmp_path / "p4_build_output",
         validate_full_inventory=False,
         verify_live_hbm=True,
@@ -147,6 +148,10 @@ def test_npu_p4_batched_concurrent_equivalence_cancel_and_hbm(tmp_path: Path) ->
         assert not concurrent_errors, concurrent_errors
         for i in range(3):
             assert concurrent_results[i] == expected_texts[i]
+        cs_after_batch = srv._engine.cache_stats()
+        assert cs_after_batch.prefix_hits >= 1, (
+            f"Expected real-NPU prefix snapshot hit, got {cs_after_batch}"
+        )
 
         # 3. Mid-stream cancel of one client alongside healthy concurrent client
         sock = socket.create_connection(("127.0.0.1", srv.port), timeout=30.0)
@@ -217,7 +222,8 @@ def test_npu_p4_batched_concurrent_equivalence_cancel_and_hbm(tmp_path: Path) ->
             f"\n[P4_CARD_TELEMETRY] base_hbm_mb={base_hbm / mib:.1f} "
             f"end_hbm_mb={end_hbm / mib:.1f} "
             f"vm_hwm_mb={int(met_end['vm_hwm_bytes']) / mib:.1f} "
-            f"cids={met_end['worker_occupied_cids']}"
+            f"cids={met_end['worker_occupied_cids']} "
+            f"prefix_hits={cs_after_batch.prefix_hits}"
         )
         assert end_hbm - base_hbm <= 64 * mib
     finally:
