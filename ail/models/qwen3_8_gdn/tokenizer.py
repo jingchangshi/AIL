@@ -428,16 +428,108 @@ def format_chat_prompt(
     enable_thinking: bool = False,
 ) -> str:
     """Format a single-turn chat prompt matching Qwen3.8 `tokenizer_config.json` template."""
-    parts: list[str] = []
+    messages: list[dict[str, str]] = []
     if system_prompt:
-        parts.append(f"<|im_start|>system\n{system_prompt.strip()}<|im_end|>\n")
-    parts.append(f"<|im_start|>user\n{user_prompt.strip()}<|im_end|>\n")
-    parts.append("<|im_start|>assistant\n")
-    if enable_thinking:
-        parts.append("<think>\n")
-    else:
-        parts.append("<think>\n\n</think>\n\n")
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": user_prompt})
+    return format_chat_messages(messages, enable_thinking=enable_thinking)
+
+
+def format_chat_messages(
+    messages: Sequence[Mapping[str, str]],
+    *,
+    enable_thinking: bool = False,
+) -> str:
+    """Format multi-turn OpenAI-style chat messages matching Qwen3.8 ChatML template."""
+    if not messages:
+        raise ValueError("messages must be non-empty")
+    parts: list[str] = []
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content")
+        if role not in ("system", "user", "assistant"):
+            raise ValueError(f"Unsupported chat role {role!r}")
+        if not isinstance(content, str):
+            raise TypeError(f"Message content must be str, got {type(content).__name__}")
+        parts.append(f"<|im_start|>{role}\n{content.strip()}<|im_end|>\n")
+    if messages[-1].get("role") != "assistant":
+        parts.append("<|im_start|>assistant\n")
+        parts.append("<think>\n" if enable_thinking else "<think>\n\n</think>\n\n")
     return "".join(parts)
+
+
+class IncrementalTokenDecoder:
+    """Streaming token-by-token UTF-8 decoder preserving split multi-byte characters."""
+
+    def __init__(self, tokenizer: Qwen38Tokenizer, *, skip_special_tokens: bool = True) -> None:
+        self._tokenizer = tokenizer
+        self._skip_special_tokens = bool(skip_special_tokens)
+        self._pending_bytes = bytearray()
+
+    @staticmethod
+    def _utf8_complete_prefix_len(buf: bytes | bytearray) -> int:
+        """Return byte length of the longest prefix ending on complete UTF-8 codepoints."""
+        n = len(buf)
+        if n == 0:
+            return 0
+        # Inspect up to the last 3 bytes for an incomplete multi-byte UTF-8 sequence.
+        tail_start = max(0, n - 4)
+        for i in range(n - 1, tail_start - 1, -1):
+            b = buf[i]
+            if b < 0x80:
+                return i + 1
+            if (b & 0xC0) != 0x80:
+                # Leading byte of a 2, 3, or 4-byte UTF-8 sequence.
+                if (b & 0xE0) == 0xC0:
+                    expected = 2
+                elif (b & 0xF0) == 0xE0:
+                    expected = 3
+                elif (b & 0xF8) == 0xF0:
+                    expected = 4
+                else:
+                    return n
+                if n - i < expected:
+                    return i
+                return n
+        return n
+
+    def push_token(self, token_id: int) -> str:
+        """Decode one token ID incrementally and return newly completed UTF-8 text."""
+        if isinstance(token_id, bool) or isinstance(token_id, float):
+            raise TypeError(f"token_id must be int, got {type(token_id).__name__}")
+        tid = operator.index(token_id)
+        if self._skip_special_tokens and tid in self._tokenizer.special_token_ids:
+            return ""
+        if tid in self._tokenizer._id_to_added:
+            prefix = self.flush()
+            return prefix + self._tokenizer._id_to_added[tid]
+        tok = self._tokenizer.id_to_token.get(tid)
+        if tok is None:
+            raise KeyError(f"Unknown token id {tid}")
+
+        out_parts: list[str] = []
+        for ch in tok:
+            b = _BYTE_DECODER.get(ch)
+            if b is None:
+                if self._pending_bytes:
+                    out_parts.append(self.flush())
+                out_parts.append(ch)
+            else:
+                self._pending_bytes.append(b)
+        split_at = self._utf8_complete_prefix_len(self._pending_bytes)
+        if split_at > 0:
+            ready = bytes(self._pending_bytes[:split_at])
+            del self._pending_bytes[:split_at]
+            out_parts.append(ready.decode("utf-8", errors="replace"))
+        return "".join(out_parts)
+
+    def flush(self) -> str:
+        """Flush any trailing buffered bytes with replacement on truncation."""
+        if not self._pending_bytes:
+            return ""
+        text = bytes(self._pending_bytes).decode("utf-8", errors="replace")
+        self._pending_bytes.clear()
+        return text
 
 
 __all__ = [
@@ -445,10 +537,12 @@ __all__ = [
     "ENDOFTEXT_TOKEN_ID",
     "IM_END_TOKEN_ID",
     "IM_START_TOKEN_ID",
+    "IncrementalTokenDecoder",
     "Qwen38Tokenizer",
     "THINK_END_TOKEN_ID",
     "THINK_START_TOKEN_ID",
     "bytes_to_unicode",
+    "format_chat_messages",
     "format_chat_prompt",
     "qwen2_pretokenize",
 ]

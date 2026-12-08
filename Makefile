@@ -82,6 +82,7 @@ test-cpu:
 	if [ -d "tests/p1" ]; then TEST_DIRS="$$TEST_DIRS tests/p1"; fi
 	if [ -d "tests/p2" ]; then TEST_DIRS="$$TEST_DIRS tests/p2"; fi
 	if [ -d "tests/e2e/p2" ]; then TEST_DIRS="$$TEST_DIRS tests/e2e/p2"; fi
+	if [ -d "tests/serving" ]; then TEST_DIRS="$$TEST_DIRS tests/serving"; fi
 	PATH="$$PY_BIN:$$PATH" \
 		PYTHONPATH="$(CURDIR)$${PYTHONPATH:+:$$PYTHONPATH}" \
 		ASCEND_RT_VISIBLE_DEVICES="" \
