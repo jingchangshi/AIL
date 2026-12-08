@@ -16,6 +16,9 @@ import time
 import pytest
 import torch
 
+from ail.backends.pypto.qwen3_8_runner import LiveHbmInfo
+from ail.backends.pypto.serving_adapter import PyPTOQwen38ServingAdapter
+from ail.contracts.backend import BackendTarget
 from ail.contracts.errors import BackendError, DevicePoisonedError, QueueFullError
 from ail.contracts.runtime import FinishReason, IncrementalDecoder, RequestStatus, RunnerHealthSnapshot, SamplingParams
 from ail.models.qwen3_8_gdn.tokenizer import (
@@ -28,7 +31,7 @@ from ail.models.qwen3_8_gdn.tokenizer import (
 )
 from ail.runtime.engine import S0RequestEngine
 from ail.runtime.sampling import sample_next_token
-from ail.serving.server import AILHttpServer
+from ail.serving.server import AILHttpServer, _InternalHTTPServer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -554,3 +557,218 @@ def test_p3_http_openai_endpoints_sse_disconnect_cancel_and_200_req_stress() -> 
         assert met["completed_requests"] >= 203
     finally:
         srv.close()
+
+
+def _http_raw(
+    port: int,
+    method: str,
+    path: str,
+    body: bytes | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    try:
+        headers: dict[str, str] = {}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, resp_headers, resp.read()
+    finally:
+        conn.close()
+
+
+def test_p3_review_regressions_hbm_405_poison_and_eos_flush(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. PyPTOQwen38ServingAdapter.health_snapshot maps LiveHbmInfo.used_bytes/total_bytes
+    #    and eos_token_ids delegates to tokenizer.eos_token_ids
+    vocab, _, _ = _make_byte_level_vocab()
+    custom_eos = (ENDOFTEXT_TOKEN_ID, IM_END_TOKEN_ID, 248069)
+    custom_tok = Qwen38Tokenizer.from_vocab_merges(
+        vocab=vocab,
+        merges=(),
+        added_tokens={
+            "<|endoftext|>": ENDOFTEXT_TOKEN_ID,
+            "<|im_start|>": 248045,
+            "<|im_end|>": IM_END_TOKEN_ID,
+            "<think>": 248068,
+            "</think>": 248069,
+        },
+        eos_token_ids=custom_eos,
+    )
+
+    class _StubBackend:
+        _poisoned = False
+        _poison_reason = None
+        _target = BackendTarget("ascend950", "onboard", "percounter", 0)
+        _runtime_name = "percounter"
+
+        def callable_resource_status(self) -> dict[str, int]:
+            return {"worker_occupied_cids": 9, "max_registered_callable_ids": 64}
+
+    class _StubRunner:
+        _max_seq = 512
+        _weights = object()
+        _runtime = "percounter"
+
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "2")
+    monkeypatch.setattr(
+        "ail.backends.pypto.serving_adapter.query_live_npu_hbm_info",
+        lambda phys: LiveHbmInfo(
+            physical_device_id=phys,
+            device_model="Ascend950PR",
+            health="OK",
+            total_bytes=137_438_953_472,
+            used_bytes=56_000_000_000,
+            free_bytes=81_438_953_472,
+            occupancy="idle",
+            process_count=1,
+            process_memory_bytes=56_000_000_000,
+        ),
+    )
+
+    adapter = PyPTOQwen38ServingAdapter.__new__(PyPTOQwen38ServingAdapter)
+    object.__setattr__(adapter, "_backend", _StubBackend())
+    object.__setattr__(adapter, "_runner", _StubRunner())
+    adapter._tokenizer = custom_tok
+    adapter._model_id = "Qwen/Qwen3.8-27B"
+    adapter._owns_backend = False
+    adapter._closed = False
+
+    snap_h = adapter.health_snapshot()
+    assert snap_h.is_ready is True
+    assert snap_h.hbm_used_bytes == 56_000_000_000
+    assert snap_h.hbm_total_bytes == 137_438_953_472
+    assert snap_h.worker_occupied_cids == 9
+    assert adapter.eos_token_ids == custom_eos
+
+    # 2. HTTP 405 + Allow + OpenAI JSON errors, HEAD empty body, 404 unknown route, and ?format=json parsing
+    runner = _FakeTextModelRunner(scripted_bytes=b"ok")
+    engine = S0RequestEngine(runner=runner, max_queue_size=4)
+    srv = AILHttpServer(engine, host="127.0.0.1", port=0)
+    srv.start(wait_ready_timeout=10.0)
+    try:
+        st, hdrs, raw = _http_raw(srv.port, "GET", "/v1/chat/completions")
+        assert st == 405 and hdrs.get("allow") == "POST"
+        assert json.loads(raw.decode("utf-8"))["error"]["code"] == "method_not_allowed"
+
+        st, hdrs, raw = _http_raw(srv.port, "POST", "/healthz", b"{}")
+        assert st == 405 and hdrs.get("allow") == "GET"
+        assert json.loads(raw.decode("utf-8"))["error"]["code"] == "method_not_allowed"
+
+        st, hdrs, raw = _http_raw(srv.port, "PUT", "/v1/models", b"{}")
+        assert st == 405 and hdrs.get("allow") == "GET"
+
+        st, hdrs, raw = _http_raw(srv.port, "DELETE", "/v1/completions")
+        assert st == 405 and hdrs.get("allow") == "POST"
+
+        st, hdrs, raw = _http_raw(srv.port, "HEAD", "/v1/chat/completions")
+        assert st == 405 and hdrs.get("allow") == "POST" and raw == b""
+
+        st, hdrs, raw = _http_raw(srv.port, "PUT", "/v1/unknown", b"{}")
+        assert st == 404
+        assert json.loads(raw.decode("utf-8"))["error"]["code"] == "route_not_found"
+
+        st, hdrs, raw = _http_raw(srv.port, "GET", "/metrics?xformat=json")
+        assert st == 200 and hdrs.get("content-type", "").startswith("text/plain")
+        assert b"ail_requests_completed_total" in raw
+    finally:
+        srv.close()
+
+    # 3. Engine-level poison on runner.reset() failure updates /healthz -> 503 and /v1/models -> 503
+    class _ResetFailRunner(_FakeTextModelRunner):
+        def reset(self) -> None:
+            if self.active_dirty:
+                raise RuntimeError("reset hardware fault")
+            super().reset()
+
+    poison_reset_runner = _ResetFailRunner(scripted_bytes=b"hi")
+    eng_rp = S0RequestEngine(runner=poison_reset_runner, max_queue_size=4)
+    srv_rp = AILHttpServer(eng_rp, host="127.0.0.1", port=0)
+    srv_rp.start(wait_ready_timeout=10.0)
+    try:
+        st1, body1 = _http_json(
+            srv_rp.port,
+            "POST",
+            "/v1/chat/completions",
+            {"model": "Qwen/Qwen3.8-27B", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8},
+        )
+        assert st1 == 200 and body1["choices"][0]["message"]["content"] == "hi"
+
+        st_hz, body_hz = _http_json(srv_rp.port, "GET", "/healthz")
+        assert st_hz == 503
+        assert body_hz["ready"] is False and body_hz["poisoned"] is True
+
+        st_mod, body_mod = _http_json(srv_rp.port, "GET", "/v1/models")
+        assert st_mod == 503 and body_mod["error"]["code"] == "device_poisoned"
+
+        st2, _ = _http_json(
+            srv_rp.port,
+            "POST",
+            "/v1/chat/completions",
+            {"model": "Qwen/Qwen3.8-27B", "messages": [{"role": "user", "content": "next"}], "max_tokens": 4},
+        )
+        assert st2 == 503
+    finally:
+        srv_rp.close()
+
+    # 4. Startup runner_factory failure returns clean 503 JSON on /healthz, /v1/models, POST & 200 /metrics
+    def _failing_factory() -> _FakeTextModelRunner:
+        raise RuntimeError("npu init exploded")
+
+    eng_fail = S0RequestEngine(runner_factory=_failing_factory, max_queue_size=2)
+    with pytest.raises(RuntimeError, match="npu init exploded"):
+        eng_fail.wait_ready(timeout=5.0)
+    httpd_fail = _InternalHTTPServer(("127.0.0.1", 0), eng_fail)
+    t_fail = threading.Thread(target=httpd_fail.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t_fail.start()
+    try:
+        fail_port = int(httpd_fail.server_address[1])
+        st_fh, body_fh = _http_json(fail_port, "GET", "/healthz")
+        assert st_fh == 503 and body_fh["ready"] is False and body_fh["poisoned"] is True
+
+        st_fm, body_fm = _http_json(fail_port, "GET", "/metrics?format=json")
+        assert st_fm == 200 and body_fm["is_poisoned"] is True
+
+        st_fmod, _ = _http_json(fail_port, "GET", "/v1/models")
+        assert st_fmod == 503
+
+        st_fp, _ = _http_json(
+            fail_port,
+            "POST",
+            "/v1/chat/completions",
+            {"model": "Qwen/Qwen3.8-27B", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert st_fp == 503
+    finally:
+        httpd_fail.shutdown()
+        httpd_fail.server_close()
+        t_fail.join(timeout=5.0)
+        eng_fail.close()
+
+    # 5. is_eos branch flushes decoder trailing text through stop_buf in proper order
+    class _SplitStopFlushDecoder:
+        def push_token(self, token_id: int) -> str:
+            return chr(token_id)
+
+        def flush(self) -> str:
+            return "OP"
+
+    class _FlushOrderRunner(_FakeTextModelRunner):
+        def new_incremental_decoder(self) -> IncrementalDecoder:
+            return _SplitStopFlushDecoder()
+
+    eos_runner = _FlushOrderRunner(scripted_bytes=b"abST")
+    eng_eos = S0RequestEngine(runner=eos_runner, max_queue_size=2)
+    try:
+        st_eos = eng_eos.submit(
+            eos_runner.encode_text("go"),
+            sampling=SamplingParams(max_tokens=16, stop=("STOP",)),
+        )
+        res_eos = st_eos.result(timeout=5.0)
+        assert res_eos.status == RequestStatus.COMPLETED
+        assert res_eos.finish_reason == FinishReason.STOP
+        assert res_eos.text == "ab"
+    finally:
+        eng_eos.close()

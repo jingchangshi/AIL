@@ -267,7 +267,8 @@ def test_npu_p3_openai_http_sse_cancel_reset_and_sustained_leak_free(tmp_path: P
         assert met_end["is_poisoned"] is False
         assert met_end["worker_occupied_cids"] == base_cids == 9
         assert int(met_end["vm_hwm_bytes"]) < 12 * 1024 * 1024 * 1024
-        if isinstance(base_hbm, int) and isinstance(met_end["hbm_used_bytes"], int):
-            assert abs(met_end["hbm_used_bytes"] - base_hbm) <= 64 * 1024 * 1024
+        assert isinstance(base_hbm, int) and base_hbm > 0
+        assert isinstance(met_end["hbm_used_bytes"], int) and met_end["hbm_used_bytes"] > 0
+        assert abs(met_end["hbm_used_bytes"] - base_hbm) <= 64 * 1024 * 1024
     finally:
         srv.close()
