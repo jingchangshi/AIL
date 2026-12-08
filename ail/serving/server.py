@@ -14,8 +14,7 @@ from ail.contracts.errors import (
     QueueFullError,
     RequestRejectedError,
 )
-from ail.contracts.runtime import FinishReason, RequestStatus
-from ail.runtime.engine import S0RequestEngine
+from ail.contracts.runtime import FinishReason, RequestStatus, ServingEngineProtocol
 from ail.serving.openai_protocol import (
     SSE_DONE_BYTES,
     format_chat_completion_response,
@@ -39,7 +38,7 @@ class _InternalHTTPServer(ThreadingHTTPServer):
     def __init__(
         self,
         server_address: tuple[str, int],
-        engine: S0RequestEngine,
+        engine: ServingEngineProtocol,
     ) -> None:
         self.engine = engine
         self.started_at = int(time.time())
@@ -389,7 +388,7 @@ class AILHttpServer:
 
     def __init__(
         self,
-        engine: S0RequestEngine,
+        engine: ServingEngineProtocol,
         *,
         host: str = "127.0.0.1",
         port: int = 0,
@@ -400,7 +399,7 @@ class AILHttpServer:
         self._closed = False
 
     @property
-    def engine(self) -> S0RequestEngine:
+    def engine(self) -> ServingEngineProtocol:
         return self._engine
 
     @property

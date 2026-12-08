@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 import math
 from typing import Protocol, runtime_checkable
 
 from ail.contracts.backend import HostArray
+from ail.contracts.cache import BatchPlan, BatchStepOutput
 
 
 class RequestStatus(str, Enum):
@@ -201,15 +202,168 @@ class TextModelRunner(Protocol):
     def close(self) -> None: ...
 
 
+@runtime_checkable
+class BatchedTextModelRunner(Protocol):
+    """Backend-neutral multi-slot batched model execution contract for P4 runtime."""
+
+    @property
+    def model_id(self) -> str: ...
+
+    @property
+    def model_revision(self) -> str: ...
+
+    @property
+    def dtype(self) -> str: ...
+
+    @property
+    def max_seq(self) -> int: ...
+
+    @property
+    def vocab_size(self) -> int: ...
+
+    @property
+    def eos_token_ids(self) -> tuple[int, ...]: ...
+
+    @property
+    def max_slots(self) -> int: ...
+
+    @property
+    def prefill_chunk_tokens(self) -> int: ...
+
+    def encode_text(self, text: str) -> list[int]: ...
+
+    def encode_chat(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        enable_thinking: bool = False,
+    ) -> list[int]: ...
+
+    def new_incremental_decoder(self) -> IncrementalDecoder: ...
+
+    def alloc_slot(self, slot_id: int) -> None: ...
+
+    def reset_slot(self, slot_id: int) -> None: ...
+
+    def free_slot(self, slot_id: int) -> None: ...
+
+    def copy_slot_state(self, src_slot_id: int, dst_slot_id: int) -> None: ...
+
+    def execute_batch_plan(self, plan: BatchPlan) -> BatchStepOutput: ...
+
+    def health_snapshot(self) -> RunnerHealthSnapshot: ...
+
+    def close(self) -> None: ...
+
+
+@runtime_checkable
+class RequestStreamProtocol(Protocol):
+    """Stream handle contract returned by serving engines."""
+
+    def events(self) -> Iterator[TokenEvent]: ...
+
+    def result(self, timeout: float | None = None) -> RequestResult: ...
+
+    def cancel(self) -> None: ...
+
+
+@runtime_checkable
+class RuntimeMetricsProtocol(Protocol):
+    """Metrics snapshot contract consumed by HTTP /healthz and /metrics."""
+
+    @property
+    def queued_requests(self) -> int: ...
+
+    @property
+    def active_requests(self) -> int: ...
+
+    @property
+    def completed_requests(self) -> int: ...
+
+    @property
+    def cancelled_requests(self) -> int: ...
+
+    @property
+    def failed_requests(self) -> int: ...
+
+    @property
+    def total_prompt_tokens(self) -> int: ...
+
+    @property
+    def total_completion_tokens(self) -> int: ...
+
+    @property
+    def vm_rss_bytes(self) -> int: ...
+
+    @property
+    def vm_hwm_bytes(self) -> int: ...
+
+    @property
+    def runner_health(self) -> RunnerHealthSnapshot: ...
+
+
+@runtime_checkable
+class ServingRunnerMetaProtocol(Protocol):
+    """Minimal runner metadata/tokenization contract exposed by engines to HTTP handlers."""
+
+    @property
+    def model_id(self) -> str: ...
+
+    @property
+    def max_seq(self) -> int: ...
+
+    @property
+    def vocab_size(self) -> int: ...
+
+    @property
+    def eos_token_ids(self) -> tuple[int, ...]: ...
+
+    def encode_text(self, text: str) -> list[int]: ...
+
+    def encode_chat(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        enable_thinking: bool = False,
+    ) -> list[int]: ...
+
+
+@runtime_checkable
+class ServingEngineProtocol(Protocol):
+    """Common engine contract implemented by S0 and S1/S2 serving engines."""
+
+    def wait_ready(self, timeout: float | None = None) -> None: ...
+
+    @property
+    def runner(self) -> ServingRunnerMetaProtocol: ...
+
+    def submit(
+        self,
+        prompt_token_ids: Sequence[int],
+        *,
+        sampling: SamplingParams | None = None,
+        request_id: str | None = None,
+    ) -> RequestStreamProtocol: ...
+
+    def metrics_snapshot(self) -> RuntimeMetricsProtocol: ...
+
+    def close(self, timeout: float | None = 30.0) -> None: ...
+
+
 __all__ = [
+    "BatchedTextModelRunner",
     "ChatMessage",
     "FinishReason",
     "GenerationRequest",
     "IncrementalDecoder",
     "RequestResult",
     "RequestStatus",
+    "RequestStreamProtocol",
     "RunnerHealthSnapshot",
+    "RuntimeMetricsProtocol",
     "SamplingParams",
+    "ServingEngineProtocol",
+    "ServingRunnerMetaProtocol",
     "TextModelRunner",
     "TokenEvent",
 ]

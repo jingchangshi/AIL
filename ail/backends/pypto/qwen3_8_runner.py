@@ -2027,6 +2027,95 @@ class PyPTOQwen38Runner:
             target_state.invalid_reason = f"{type(exc).__name__}: {exc}"
             raise
 
+    def prefill_chunk(
+        self,
+        token_ids: Sequence[int] | torch.Tensor,
+        *,
+        state: HybridDeviceState | None = None,
+        compute_logits: bool = True,
+    ) -> torch.Tensor | None:
+        """Run one chunk (`1 <= T <= chunk_tokens`) of incremental prefill on `state`."""
+        self._require_open()
+        weights = self._require_weights()
+        target_state = self._resolve_state(state)
+
+        try:
+            ids_list = _coerce_token_id_list(token_ids, self._config.vocab_size)
+        except Exception as exc:
+            target_state.is_valid = False
+            target_state.invalid_reason = f"{type(exc).__name__}: {exc}"
+            raise
+
+        ct = self._chunk_tokens
+        valid_t = len(ids_list)
+        if valid_t <= 0 or valid_t > ct:
+            raise UnsupportedShapeError(
+                f"prefill_chunk expects 1 <= len(token_ids) <= {ct}, got {valid_t}"
+            )
+        self._validate_and_check_state_capacity(target_state, valid_t)
+        self._enforce_callable_budget(
+            max_seq=target_state.max_seq,
+            need_prefill=True,
+            need_decode=False,
+            include_batched_lm_head=False,
+            include_embed_valid_t=True,
+        )
+        self._decoder_runner.prepare_prefill(max_seq=target_state.max_seq)
+        self._token_io.prepare(
+            include_batched_lm_head=False,
+            include_embed_valid_t=True,
+        )
+        self._ensure_token_ids_buf(ct)
+        self._prepared = True
+        self._assert_callable_budget_after_prepare()
+
+        ids_t = torch.tensor(ids_list, dtype=torch.int32)
+        ids_padded = torch.zeros((ct,), dtype=torch.int32)
+        ids_padded[:valid_t].copy_(ids_t)
+        try:
+            c_logits, _, _, _, _, _, _, _, _, _ = self._run_chunk_device(
+                ids_padded,
+                weights,
+                target_state,
+                valid_t=valid_t,
+                compute_logits=compute_logits,
+                all_logits_in_chunk=False,
+                capture_layer_outputs=False,
+            )
+            return c_logits
+        except Exception as exc:
+            target_state.is_valid = False
+            target_state.invalid_reason = f"{type(exc).__name__}: {exc}"
+            raise
+
+    def copy_state(self, src: HybridDeviceState, dst: HybridDeviceState) -> None:
+        """Duplicate resident device buffers and sequence position from `src` to `dst`."""
+        self._require_open()
+        src_state = self._resolve_state(src)
+        dst_state = self._resolve_state(dst)
+        if not src_state.is_valid:
+            raise BackendError(
+                f"Cannot copy from invalidated HybridDeviceState: {src_state.invalid_reason or 'error'}"
+            )
+        if src_state.config != dst_state.config or src_state.layer_types != dst_state.layer_types:
+            raise ValueError("Source and destination HybridDeviceState configs do not match")
+        if src_state.max_seq != dst_state.max_seq:
+            raise ValueError(
+                f"HybridDeviceState max_seq mismatch: {src_state.max_seq} != {dst_state.max_seq}"
+            )
+        for map_src, map_dst in (
+            (src_state.gdn_conv_states, dst_state.gdn_conv_states),
+            (src_state.gdn_recurrent_states, dst_state.gdn_recurrent_states),
+            (src_state.attn_k_caches, dst_state.attn_k_caches),
+            (src_state.attn_v_caches, dst_state.attn_v_caches),
+        ):
+            for layer_idx, src_buf in map_src.items():
+                dst_buf = map_dst[layer_idx]
+                self._backend.copy_h2d(dst_buf, self._backend.copy_d2h(src_buf))
+        dst_state.seq_pos = int(src_state.seq_pos)
+        dst_state.is_valid = True
+        dst_state.invalid_reason = None
+
     def decode_step(
         self,
         token_id: int | torch.Tensor,
