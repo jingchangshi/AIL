@@ -6,7 +6,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from ail.contracts.errors import (
     BackendError,
@@ -49,6 +49,13 @@ class _InternalHTTPServer(ThreadingHTTPServer):
 class _AILRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: _InternalHTTPServer
+    _ROUTE_METHODS: dict[str, tuple[str, ...]] = {
+        "/healthz": ("GET",),
+        "/metrics": ("GET",),
+        "/v1/models": ("GET",),
+        "/v1/chat/completions": ("POST",),
+        "/v1/completions": ("POST",),
+    }
 
     def log_message(self, format: str, *args: object) -> None:
         return
@@ -58,13 +65,19 @@ class _AILRequestHandler(BaseHTTPRequestHandler):
         status: int,
         content_type: str,
         body: bytes,
+        *,
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for key, val in extra_headers.items():
+                self.send_header(key, val)
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
         self.wfile.flush()
 
     def _send_error_json(
@@ -74,12 +87,60 @@ class _AILRequestHandler(BaseHTTPRequestHandler):
         *,
         error_type: str,
         code: str | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         body = format_openai_error(message, error_type=error_type, code=code)
-        self._send_bytes(status, "application/json; charset=utf-8", body)
+        self._send_bytes(
+            status,
+            "application/json; charset=utf-8",
+            body,
+            extra_headers=extra_headers,
+        )
+
+    def _send_method_not_allowed(self, path: str, allowed: tuple[str, ...]) -> None:
+        allow_val = ", ".join(allowed)
+        self._send_error_json(
+            int(HTTPStatus.METHOD_NOT_ALLOWED),
+            f"Method {self.command} not allowed for {path!r}; allowed: {allow_val}",
+            error_type="invalid_request_error",
+            code="method_not_allowed",
+            extra_headers={"Allow": allow_val},
+        )
+
+    def _handle_unsupported_method(self) -> None:
+        parsed = urlparse(self.path)
+        allowed = self._ROUTE_METHODS.get(parsed.path)
+        if allowed is not None:
+            self._send_method_not_allowed(parsed.path, allowed)
+            return
+        self._send_error_json(
+            int(HTTPStatus.NOT_FOUND),
+            f"Unknown route {parsed.path!r}",
+            error_type="invalid_request_error",
+            code="route_not_found",
+        )
+
+    def do_PUT(self) -> None:
+        self._handle_unsupported_method()
+
+    def do_DELETE(self) -> None:
+        self._handle_unsupported_method()
+
+    def do_PATCH(self) -> None:
+        self._handle_unsupported_method()
+
+    def do_HEAD(self) -> None:
+        self._handle_unsupported_method()
+
+    def do_OPTIONS(self) -> None:
+        self._handle_unsupported_method()
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        allowed = self._ROUTE_METHODS.get(parsed.path)
+        if allowed is not None and "GET" not in allowed:
+            self._send_method_not_allowed(parsed.path, allowed)
+            return
         engine = self.server.engine
         if parsed.path == "/healthz":
             snap = engine.metrics_snapshot()
@@ -92,7 +153,7 @@ class _AILRequestHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/metrics":
             snap = engine.metrics_snapshot()
-            if "format=json" in (parsed.query or ""):
+            if parse_qs(parsed.query).get("format") == ["json"]:
                 self._send_bytes(
                     int(HTTPStatus.OK),
                     "application/json; charset=utf-8",
@@ -106,7 +167,25 @@ class _AILRequestHandler(BaseHTTPRequestHandler):
                 )
             return
         if parsed.path == "/v1/models":
-            runner = engine.runner
+            snap = engine.metrics_snapshot()
+            if snap.runner_health.is_poisoned:
+                self._send_error_json(
+                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                    snap.runner_health.poison_reason or "Device poisoned",
+                    error_type="server_error",
+                    code="device_poisoned",
+                )
+                return
+            try:
+                runner = engine.runner
+            except Exception as exc:
+                self._send_error_json(
+                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                    f"{type(exc).__name__}: {exc}",
+                    error_type="server_error",
+                    code="engine_unavailable",
+                )
+                return
             self._send_bytes(
                 int(HTTPStatus.OK),
                 "application/json; charset=utf-8",
@@ -126,6 +205,10 @@ class _AILRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+        allowed = self._ROUTE_METHODS.get(parsed.path)
+        if allowed is not None and "POST" not in allowed:
+            self._send_method_not_allowed(parsed.path, allowed)
+            return
         if parsed.path not in ("/v1/chat/completions", "/v1/completions"):
             self._send_error_json(
                 int(HTTPStatus.NOT_FOUND),
@@ -165,6 +248,24 @@ class _AILRequestHandler(BaseHTTPRequestHandler):
         engine = self.server.engine
         try:
             runner = engine.runner
+        except DevicePoisonedError as exc:
+            self._send_error_json(
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+                str(exc),
+                error_type="server_error",
+                code="device_poisoned",
+            )
+            return
+        except Exception as exc:
+            self._send_error_json(
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+                f"{type(exc).__name__}: {exc}",
+                error_type="server_error",
+                code="engine_unavailable",
+            )
+            return
+
+        try:
             req = parse_completion_request(body, is_chat=is_chat, runner=runner)
             stream = engine.submit(
                 req.prompt_token_ids,
@@ -273,10 +374,6 @@ class _AILRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(SSE_DONE_BYTES)
                 self.wfile.flush()
                 return
-            # Emit [DONE] even after non-error early exit; skip if broken socket.
-            if stream.result().finish_reason != FinishReason.ERROR:
-                self.wfile.write(SSE_DONE_BYTES)
-                self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             stream.cancel()
             try:

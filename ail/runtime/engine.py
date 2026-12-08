@@ -285,9 +285,7 @@ class S0RequestEngine:
         return stream
 
     def metrics_snapshot(self) -> RuntimeMetricsSnapshot:
-        """Return live request counters, host RSS/HWM, and runner health telemetry."""
-        self.wait_ready()
-        assert self._runner is not None
+        """Return live request counters, host RSS/HWM, and merged runner/engine health telemetry."""
         with self._cond:
             queued = len(self._queue)
             active = 1 if self._active_stream is not None else 0
@@ -296,8 +294,67 @@ class S0RequestEngine:
             failed = self._failed_requests
             prompt_toks = self._total_prompt_tokens
             comp_toks = self._total_completion_tokens
+            poisoned = self._poisoned
+            poison_reason = self._poison_reason
+            closed = self._closed
+            startup_err = self._startup_error
+            runner = self._runner
+
         rss, hwm = _read_proc_mem_status_bytes()
-        health = self._runner.health_snapshot()
+        if runner is None:
+            err_poisoned = poisoned or (startup_err is not None)
+            reason = poison_reason
+            if reason is None:
+                if startup_err is not None:
+                    reason = f"{type(startup_err).__name__}: {startup_err}"
+                elif closed:
+                    reason = "closed"
+                else:
+                    reason = "initializing"
+            health = RunnerHealthSnapshot(
+                is_ready=False,
+                is_poisoned=err_poisoned,
+                model_id="",
+                max_seq=0,
+                runtime_name="unavailable",
+                worker_occupied_cids=None,
+                max_registered_cids=None,
+                hbm_used_bytes=None,
+                hbm_total_bytes=None,
+                poison_reason=reason,
+            )
+        else:
+            try:
+                raw_health = runner.health_snapshot()
+                merged_poisoned = raw_health.is_poisoned or poisoned or (startup_err is not None)
+                merged_ready = raw_health.is_ready and not merged_poisoned and not closed
+                merged_reason = (poison_reason or raw_health.poison_reason) if merged_poisoned else None
+                health = RunnerHealthSnapshot(
+                    is_ready=merged_ready,
+                    is_poisoned=merged_poisoned,
+                    model_id=raw_health.model_id,
+                    max_seq=raw_health.max_seq,
+                    runtime_name=raw_health.runtime_name,
+                    worker_occupied_cids=raw_health.worker_occupied_cids,
+                    max_registered_cids=raw_health.max_registered_cids,
+                    hbm_used_bytes=raw_health.hbm_used_bytes,
+                    hbm_total_bytes=raw_health.hbm_total_bytes,
+                    poison_reason=merged_reason,
+                )
+            except Exception as exc:
+                health = RunnerHealthSnapshot(
+                    is_ready=False,
+                    is_poisoned=True,
+                    model_id=runner.model_id,
+                    max_seq=runner.max_seq,
+                    runtime_name="unavailable",
+                    worker_occupied_cids=None,
+                    max_registered_cids=None,
+                    hbm_used_bytes=None,
+                    hbm_total_bytes=None,
+                    poison_reason=poison_reason or f"{type(exc).__name__}: {exc}",
+                )
+
         return RuntimeMetricsSnapshot(
             queued_requests=queued,
             active_requests=active,
@@ -565,8 +622,13 @@ class S0RequestEngine:
                     terminal_reason = FinishReason.STOP
                     if is_eos:
                         flushed_dec = decoder.flush()
-                        tail_stop = stop_buf.flush()
-                        delta = delta + flushed_dec + tail_stop
+                        if flushed_dec:
+                            d2, hit_stop2 = stop_buf.push(flushed_dec)
+                            delta += d2
+                            if not hit_stop2:
+                                delta += stop_buf.flush()
+                        else:
+                            delta += stop_buf.flush()
                 elif hit_length:
                     terminal_reason = FinishReason.LENGTH
                     flushed_dec = decoder.flush()

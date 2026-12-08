@@ -19,8 +19,6 @@ from ail.contracts.errors import BackendError, DevicePoisonedError
 from ail.contracts.runtime import IncrementalDecoder, RunnerHealthSnapshot
 from ail.models.qwen3_8_gdn.full_config import QWEN3_8_27B_FULL_CONFIG, Qwen38FullConfig
 from ail.models.qwen3_8_gdn.tokenizer import (
-    ENDOFTEXT_TOKEN_ID,
-    IM_END_TOKEN_ID,
     IncrementalTokenDecoder,
     Qwen38Tokenizer,
     format_chat_messages,
@@ -115,7 +113,7 @@ class PyPTOQwen38ServingAdapter:
 
     @property
     def eos_token_ids(self) -> tuple[int, ...]:
-        return (ENDOFTEXT_TOKEN_ID, IM_END_TOKEN_ID)
+        return tuple(self._tokenizer.eos_token_ids)
 
     @property
     def raw_runner(self) -> PyPTOQwen38Runner:
@@ -180,8 +178,8 @@ class PyPTOQwen38ServingAdapter:
         try:
             phys = resolve_physical_device_id(self._backend._target.device_id)
             hbm = query_live_npu_hbm_info(phys)
-            hbm_used = int(hbm.hbm_used_bytes)
-            hbm_total = int(hbm.hbm_total_bytes)
+            hbm_used = int(hbm.used_bytes)
+            hbm_total = int(hbm.total_bytes)
         except Exception:
             pass
 
