@@ -1,5 +1,16 @@
 # Changelog
 
+## AIL v0.4 P5 (PyPTO Program 粒度合并、零拷贝槽位池与真批处理解码, `ACCEPTED`) — 2026-12-10
+
+- **人工验收与收口结论**：
+  - 项目负责人正式 **`ACCEPTED`** AIL v0.4 P5（`2026-12-10T11:21:07+08:00`），并完成 `feat/p5-opt` 本地 `ff-only` 合入 `AIL main`、推送 `origin/main` 与临时 Linked Worktree 清理；经负责人批准，`use_llla_block_decode` 与 `use_batched_llla_decode` 当前保留 `False` opt-in 默认值（后续专项 PR 升格为默认生产路径），验收后直接启动 P6。
+  - `Code HEAD @ d742e876` 全套定版核验：`make test-cpu` **`258 passed, 135 deselected in 106.62s`**、`AgentGates ail-npu-cpu` **`PASS`**（`runId=80422f54ba3eec65d252d0a212b32ec1`, `249/249`）、独占 `Ascend950PR Card 2` NPU **`7 passed, 9 deselected in 572.99s`**、冷启动独立审阅（`Gemini 4 Hydrogen High`）复跑 CPU **`258/258`** 后裁决 **`VERDICT: APPROVE`**（0 Critical / 0 Important / 4 Non-blocking Minor）。
+  - `Ascend950DT`（`P0-DT`：`dt_device_count=0`）与同精度 `vLLM Ascend` 对照（`VLLM-ASCEND-MATCHED`）均严格标注为 **`NOT_RUN`**。
+- **核心架构与性能交付**：
+  - **P5-1 4 层 LLLA Decode 与融合 LM Head（`ail/backends/pypto/p5_program_granularity.py`, `layer_composite.py`）**：将 16 组 `LLLA`（`3 × linear_attention + 1 × full_attention`）内联为 4 层合一 `@pl.jit` DAG 并融合 `final_norm + lm_head`，单请求 64 层 Decode 发射次数由 **`67` 次收敛至 `18` 次**（`11/64` CIDs，层间 `H2D/D2H=0/0`）；真实 64 层 `Qwen/Qwen3.8-27B` BF16 实测 `8/8` 步 `rel_l2=0.0, argmax=8/8`，干净延迟 **`88.77 ms (11.27 tok/s) -> 68.39 ms (14.62 tok/s)`（`1.298x`）**。
+  - **P5-2 零拷贝连续槽位池与真批处理 LLLA Decode（`p5_batched_decode.py`, `backend.py`, `handles.py`, `qwen3_8_runner.py`, `batched_adapter.py`, `serving_adapter.py`, `app.py`）**：新增 `alloc_buffer_view`（基于 `ChipWorker.view_tensor` 与 `simpler.Worker` 偏移拷贝 `_worker_copy_h2d` / `_worker_copy_d2h`）、`ContiguousSlotStatePool` 与 `PyPTOBatchedLLLAExecutor`，以每批总计 **`18` 次发射**执行 `1 <= active_b <= max_slots <= 16`（`13/64` CIDs）；`B=4` 异构位置 `24/24` 点 `rel_l2=0.0, argmax=24/24`，吞吐达 `B=1` `15.92 tok/s` -> `B=4` **`58.52 tok/s`（`3.675x`）** -> `B=8` **`105.55 tok/s`（`6.628x`）**（`[STRACE]` `B=8` `host_step=79.10 ms, device_wall=53.63 ms`）。
+- **审阅回执**：签署并归档 [docs/P5_review.md](docs/P5_review.md)（`ACCEPTED`），并同步更新 [docs/architecture.md](docs/architecture.md)。
+
 ## AIL v0.4 P2-PERF (Qwen3.8-27B 64 层 Layer-Composite、Resident Tail Prefill、`percounter` 默认与返工闭环, `ACCEPTED`) — 2026-12-08
 
 - **人工验收与收口结论**：

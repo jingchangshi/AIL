@@ -1,9 +1,9 @@
 # Milestone review receipt / 四联审阅回执 — AIL v0.4 P5（PyPTO Program 粒度合并、零拷贝槽位池与真批处理解码）
 
-> **Status note（审阅状态）**: **`READY_FOR_REVIEW`（P5 已完成 `Code HEAD` 全套 CPU 回归、外部 `AgentGates ail-npu-cpu` 门禁、独占 Ascend950PR Card 2 真机全套核验与冷启动独立审阅 `APPROVE`；`Human acceptance: PENDING`，双仓 `main` 均保持洁净未合入、未推送远端、未开启 P6。）**
+> **Status note（审阅状态）**: **P5 已获项目负责人正式 `ACCEPTED`（`2026-12-10T11:21:07+08:00`），并已本地 `ff-only` 合入 `AIL main` 及推送 `origin/main`；Human acceptance: `ACCEPTED` (`2026-12-10T11:21:07+08:00`)**
 > - **Code HEAD（全部 `ail/`、`tests/` 与 `Makefile` 最终验证提交）**: `d742e87639bc13c00b4a6dcd1acbd1f5745634eb`（分支 `feat/p5-opt`）
-> - **AIL Base (`main` & `origin/main`)**: `d0a6c614f7af0b9c03b1d408b6d43db00892c38b`（P4 `ACCEPTED` 基线）
-> - **硬件与范围边界**：真机验证在 `AgentGates` `device_runtime.open_device_window("2", exclusive=True)` 独占窗口内使用授权 `Ascend950PR` Physical Card 2（`npu:2`）与真实 `Qwen/Qwen3.8-27B` BF16 64 层权重执行；`Ascend950DT`（`P0-DT`，`dt_device_count = 0`）与同精度 `vLLM Ascend` 基线对齐（`VLLM-ASCEND-MATCHED`）均严格标注为 **`NOT_RUN`**。新特性标志 `use_llla_block_decode` 与 `use_batched_llla_decode` 当前保持 `False` 默认值（opt-in 启用），100% 兼容 P2/P3/P4 冻结契约与 `9/10` CID 断言。
+> - **AIL Base (`main` at merge)**: `d0a6c614f7af0b9c03b1d408b6d43db00892c38b`（P4 `ACCEPTED` 基线）
+> - **硬件与范围边界**：真机验证在 `AgentGates` `device_runtime.open_device_window("2", exclusive=True)` 独占窗口内使用授权 `Ascend950PR` Physical Card 2（`npu:2`）与真实 `Qwen/Qwen3.8-27B` BF16 64 层权重执行；`Ascend950DT`（`P0-DT`，`dt_device_count = 0`）与同精度 `vLLM Ascend` 基线对齐（`VLLM-ASCEND-MATCHED`）均严格标注为 **`NOT_RUN`**。新特性标志 `use_llla_block_decode` 与 `use_batched_llla_decode` 在 P5 验收基线保持 `False` 默认值（opt-in 启用，由负责人批准在后续专项变更中升格为默认生产路径），验收后直接启动 P6。
 
 ---
 
@@ -124,7 +124,7 @@ ContinuousBatchingEngine
 
 ## 4. Conclusion and human decision / 结论与人工决策
 
-- **Foundation status**：**`READY_FOR_REVIEW`**
+- **Foundation status**：**`ACCEPTED`（`2026-12-10T11:21:07+08:00` 人工签批通过，已本地 `ff-only` 合入 `AIL main` 并推送 `origin/main`）**
   - P5-1（`4` 层 LLLA Decode + 融合 `final_norm + lm_head`）与 P5-2/P5-3（`alloc_buffer_view`、`simpler.Worker` 偏移拷贝、`ContiguousSlotStatePool`、真批处理 `18`-launch Decode 与 serving 可选透传）已全部实现，并在精确 `Code HEAD @ d742e87` 上通过 Host CPU（`258/258`）、`AgentGates ail-npu-cpu`（`PASS`）、`Ascend950PR Card 2` 全套真机测试（`7/7`）与冷启动独立审阅（`VERDICT: APPROVE`）。
 - **Probe / Non-blocking disclosures**：
   - `Ascend950DT`（`P0-DT`）与同精度 `vLLM Ascend` 基线对照（`VLLM-ASCEND-MATCHED`）保留为 **`NOT_RUN`**。
@@ -133,8 +133,7 @@ ContinuousBatchingEngine
   - Identity：**Cold-Start Independent Reviewer (Round 1) / `Gemini 4 Hydrogen High`**（`agy --model gemini-4-hydrogen-high --mode plan`）。
   - Reviewed Revision：`d742e87639bc13c00b4a6dcd1acbd1f5745634eb`（覆盖 `d0a6c61..d742e87`）。
   - Rerun & Verdict：独立重跑 `make test-cpu` **`258 passed, 135 deselected in 105.67s`** 并核验 `ail_npu_cpu_final.json`、`p5_final_card2.log`、`p5_1_64l_report.json` 与 `p5_2_batched_64l_report.json`，裁决 **`VERDICT: APPROVE`**。
-- **Recommended next scope / 待人工决策事项**：
-  1. **P5 验收签批与合入主线**：若认可当前 `READY_FOR_REVIEW` 成果及 `P0-DT`/`VLLM-ASCEND-MATCHED` 诚实披露，请回复签批 **`ACCEPTED`**，并明确是否授权将 `feat/p5-opt` 合入本地 `main`、推送 `origin/main` 与清理临时 Worktree。
-  2. **P5 优化开关默认策略**：当前 `use_llla_block_decode` 与 `use_batched_llla_decode` 默认保持 `False`（避免静默改变既有 P2/P3/P4 `9/10` CID 测试断言）；请决定继续保持 opt-in 默认值，或在后续专项 PR 中将生产默认入口切换至 `True`（同步调整 `9/10` CID 断言及开展 `vLLM Ascend` 对照压测）。
-  3. **下一阶段授权（P6 或先补 `vLLM Ascend` 对照）**：请决定是否按 `docs/architecture.md` §8 启动 P6（协同推理算法实验），或先补测同精度 `vLLM Ascend` 对照与端到端 HTTP/SSE 高并发批处理基准。
-- **Human acceptance**: `PENDING`（待项目负责人审阅后签批）
+- **Recommended next scope / 后续已授权推进方向**：
+  1. **开关默认化专项变更**：依负责人决策，在后续专项 PR 中将 `use_llla_block_decode` 与 `use_batched_llla_decode` 升格为默认生产路径，并同步更新既有 `9/10` CID 回归断言。
+  2. **立即启动 P6（协同推理算法实验）**：依 `docs/architecture.md` §7 与 §8 启动 P6（`TaskController`、`ModelSession`、前缀同步、Early Exit / Step Routing 与质量-成本 Pareto Frontier 实验）。
+- **Human acceptance**: `ACCEPTED` (`2026-12-10T11:21:07+08:00`，验收基线：`feat/p5-opt @ d742e87639bc13c00b4a6dcd1acbd1f5745634eb`)
