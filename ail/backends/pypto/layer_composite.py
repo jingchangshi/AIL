@@ -211,8 +211,10 @@ def make_attn_decoder_layer_decode_kernel(
     cfg: Qwen38FullConfig,
     *,
     max_seq: int,
+    inline: bool = False,
+    name_prefix: str = "",
 ) -> Callable[..., object]:
-    """Build 1-launch @pl.jit DAG for T=1 FullAttn Decoder Layer."""
+    """Build 1-launch @pl.jit DAG (or @pl.jit.inline subgraph) for T=1 FullAttn Decoder Layer."""
     validate_attn_a5_config(cfg)
     _validate_positive_int("max_seq", max_seq)
     if cfg.intermediate_size % A5_CUBE_FRACTAL_ALIGN != 0:
@@ -261,9 +263,19 @@ def make_attn_decoder_layer_decode_kernel(
     q_tile = ATTN_DECODE_Q_TILE
     kv_tile = ATTN_DECODE_KV_TILE
     lane_rows = q_tile // _AIV_LANES
+    hint_in_norm = f"{name_prefix}attn_dec_in_norm"
+    hint_q_proj = f"{name_prefix}attn_dec_q_proj"
+    hint_k_proj = f"{name_prefix}attn_dec_k_proj"
+    hint_v_proj = f"{name_prefix}attn_dec_v_proj"
+    hint_qkn_rope = f"{name_prefix}attn_dec_qkn_rope_kv"
+    hint_gqa = f"{name_prefix}attn_dec_gqa"
+    hint_o_proj = f"{name_prefix}attn_dec_o_proj_res1"
+    hint_post_norm = f"{name_prefix}attn_dec_post_norm"
+    hint_ffn_gu = f"{name_prefix}attn_dec_ffn_gu"
+    hint_ffn_down = f"{name_prefix}attn_dec_ffn_down_res2"
 
-    @pl.jit
-    def attn_decoder_layer_decode(
+    @pl.jit.inline
+    def _attn_decoder_layer_decode_inline(
         x: pl.Tensor[[1, hs], pl.BF16],
         in_ln_w: pl.Tensor[[hs], pl.BF16],
         q_proj_w: pl.Tensor[[qg_w, hs], pl.BF16],
@@ -278,9 +290,9 @@ def make_attn_decoder_layer_decode_kernel(
         w_up: pl.Tensor[[inter_dim, hs], pl.BF16],
         w_down: pl.Tensor[[hs, inter_dim], pl.BF16],
         seq_pos: pl.Scalar[pl.INT32],
-        k_cache: pl.InOut[pl.Tensor[[max_seq, hkv, d], pl.BF16]],
-        v_cache: pl.InOut[pl.Tensor[[max_seq, hkv, d], pl.BF16]],
-        out: pl.Out[pl.Tensor[[1, hs], pl.BF16]],
+        k_cache: pl.Tensor[[max_seq, hkv, d], pl.BF16],
+        v_cache: pl.Tensor[[max_seq, hkv, d], pl.BF16],
+        out: pl.Tensor[[1, hs], pl.BF16],
     ) -> tuple[
         pl.Tensor[[max_seq, hkv, d], pl.BF16],
         pl.Tensor[[max_seq, hkv, d], pl.BF16],
@@ -297,7 +309,7 @@ def make_attn_decoder_layer_decode_kernel(
         ffn_act = pl.create_tensor([1, inter_dim], dtype=pl.BF16)
 
         in_w_2d = pl.reshape(in_ln_w, [1, hs])
-        for blk in pl.spmd(1, name_hint="attn_dec_in_norm"):
+        for blk in pl.spmd(1, name_hint=hint_in_norm):
             if blk == 0:
                 sq_8 = pl.full([1, sub_rows], dtype=pl.FP32, value=0.0)
                 for hb in pl.range(n_h_norm):
@@ -338,7 +350,7 @@ def make_attn_decoder_layer_decode_kernel(
 
         for blk in pl.spmd(
             qg_w // n_q,
-            name_hint="attn_dec_q_proj",
+            name_hint=hint_q_proj,
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
             n0 = blk * n_q
@@ -363,7 +375,7 @@ def make_attn_decoder_layer_decode_kernel(
 
         for blk in pl.spmd(
             kv_w // n_kv,
-            name_hint="attn_dec_k_proj",
+            name_hint=hint_k_proj,
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
             n0 = blk * n_kv
@@ -388,7 +400,7 @@ def make_attn_decoder_layer_decode_kernel(
 
         for blk in pl.spmd(
             kv_w // n_kv,
-            name_hint="attn_dec_v_proj",
+            name_hint=hint_v_proj,
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
             n0 = blk * n_kv
@@ -420,7 +432,7 @@ def make_attn_decoder_layer_decode_kernel(
         qw_2d = pl.reshape(q_norm_w, [1, d])
         kw_2d = pl.reshape(k_norm_w, [1, d])
 
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="attn_dec_qkn_rope_kv"):
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint=hint_qkn_rope):
             qw_f = pl.cast(pl.load(qw_2d, [0, 0], [1, d]), target_type=pl.FP32)
             kw_f = pl.cast(pl.load(kw_2d, [0, 0], [1, d]), target_type=pl.FP32)
             if zero_centered:
@@ -504,7 +516,7 @@ def make_attn_decoder_layer_decode_kernel(
         n_kv_blocks = (kv_len + kv_tile - 1) // kv_tile
         for kh in pl.spmd(
             hkv,
-            name_hint="attn_dec_gqa",
+            name_hint=hint_gqa,
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
             q_head0 = kh * grp
@@ -588,7 +600,7 @@ def make_attn_decoder_layer_decode_kernel(
 
         for blk in pl.spmd(
             hs // n_hs,
-            name_hint="attn_dec_o_proj_res1",
+            name_hint=hint_o_proj,
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
             n0 = blk * n_hs
@@ -619,7 +631,7 @@ def make_attn_decoder_layer_decode_kernel(
             )
 
         post_w_2d = pl.reshape(post_ln_w, [1, hs])
-        for blk in pl.spmd(1, name_hint="attn_dec_post_norm"):
+        for blk in pl.spmd(1, name_hint=hint_post_norm):
             if blk == 0:
                 sq_8b = pl.full([1, sub_rows], dtype=pl.FP32, value=0.0)
                 for hb in pl.range(n_h_norm):
@@ -660,7 +672,7 @@ def make_attn_decoder_layer_decode_kernel(
 
         for blk in pl.spmd(
             inter_dim // n_inter,
-            name_hint="attn_dec_ffn_gu",
+            name_hint=hint_ffn_gu,
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
             n0 = blk * n_inter
@@ -701,7 +713,7 @@ def make_attn_decoder_layer_decode_kernel(
 
         for blk in pl.spmd(
             hs // n_hs,
-            name_hint="attn_dec_ffn_down_res2",
+            name_hint=hint_ffn_down,
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
             n0 = blk * n_hs
@@ -731,7 +743,67 @@ def make_attn_decoder_layer_decode_kernel(
 
         return k_cache, v_cache, out
 
+    if inline:
+        return _attn_decoder_layer_decode_inline
+
+    @pl.jit
+    def attn_decoder_layer_decode(
+        x: pl.Tensor[[1, hs], pl.BF16],
+        in_ln_w: pl.Tensor[[hs], pl.BF16],
+        q_proj_w: pl.Tensor[[qg_w, hs], pl.BF16],
+        k_proj_w: pl.Tensor[[kv_w, hs], pl.BF16],
+        v_proj_w: pl.Tensor[[kv_w, hs], pl.BF16],
+        o_proj_w: pl.Tensor[[hs, q_w], pl.BF16],
+        q_norm_w: pl.Tensor[[d], pl.BF16],
+        k_norm_w: pl.Tensor[[d], pl.BF16],
+        inv_freq: pl.Tensor[[1, half_rot], pl.FP32],
+        post_ln_w: pl.Tensor[[hs], pl.BF16],
+        w_gate: pl.Tensor[[inter_dim, hs], pl.BF16],
+        w_up: pl.Tensor[[inter_dim, hs], pl.BF16],
+        w_down: pl.Tensor[[hs, inter_dim], pl.BF16],
+        seq_pos: pl.Scalar[pl.INT32],
+        k_cache: pl.InOut[pl.Tensor[[max_seq, hkv, d], pl.BF16]],
+        v_cache: pl.InOut[pl.Tensor[[max_seq, hkv, d], pl.BF16]],
+        out: pl.Out[pl.Tensor[[1, hs], pl.BF16]],
+    ) -> tuple[
+        pl.Tensor[[max_seq, hkv, d], pl.BF16],
+        pl.Tensor[[max_seq, hkv, d], pl.BF16],
+        pl.Tensor[[1, hs], pl.BF16],
+    ]:
+        k_cache, v_cache, out = _attn_decoder_layer_decode_inline(
+            x,
+            in_ln_w,
+            q_proj_w,
+            k_proj_w,
+            v_proj_w,
+            o_proj_w,
+            q_norm_w,
+            k_norm_w,
+            inv_freq,
+            post_ln_w,
+            w_gate,
+            w_up,
+            w_down,
+            seq_pos,
+            k_cache,
+            v_cache,
+            out,
+        )
+        return k_cache, v_cache, out
+
     return attn_decoder_layer_decode
+
+
+def make_attn_decoder_layer_decode_inline(
+    cfg: Qwen38FullConfig,
+    *,
+    max_seq: int,
+    name_prefix: str = "",
+) -> Callable[..., object]:
+    """Build reusable @pl.jit.inline subgraph for T=1 FullAttn Decoder Layer."""
+    return make_attn_decoder_layer_decode_kernel(
+        cfg, max_seq=max_seq, inline=True, name_prefix=name_prefix
+    )
 
 
 def make_attn_decoder_layer_prefill_kernel(
@@ -1269,8 +1341,13 @@ def make_attn_decoder_layer_prefill_kernel(
     return attn_decoder_layer_prefill
 
 
-def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[..., object]:
-    """Build 1-launch @pl.jit DAG for T=1 GDN Decoder Layer."""
+def make_gdn_decoder_layer_decode_kernel(
+    cfg: Qwen38FullConfig,
+    *,
+    inline: bool = False,
+    name_prefix: str = "",
+) -> Callable[..., object]:
+    """Build 1-launch @pl.jit DAG (or @pl.jit.inline subgraph) for T=1 GDN Decoder Layer."""
     gdn_cfg = _validate_gdn_layer_a5_config(cfg)
 
     hs = cfg.hidden_size
@@ -1315,9 +1392,22 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
     hg_pad_gdn = _ceil_align(hg, 8)
     dk_pad_gdn = _ceil_align(dk, 8)
     k_conv_pad = _ceil_align(k_conv, 16)
+    hint_in_norm = f"{name_prefix}gdn_dec_in_norm"
+    hint_in_qkv = f"{name_prefix}gdn_dec_in_qkv"
+    hint_in_z = f"{name_prefix}gdn_dec_in_z"
+    hint_in_ab = f"{name_prefix}gdn_dec_in_ab"
+    hint_short_conv = f"{name_prefix}gdn_dec_short_conv"
+    hint_qk_norm = f"{name_prefix}gdn_dec_qk_norm"
+    hint_gates = f"{name_prefix}gdn_dec_gates"
+    hint_delta = f"{name_prefix}gdn_dec_delta"
+    hint_gated_rmsnorm = f"{name_prefix}gdn_dec_gated_rmsnorm"
+    hint_out_proj = f"{name_prefix}gdn_dec_out_proj_res1"
+    hint_post_norm = f"{name_prefix}gdn_dec_post_norm"
+    hint_ffn_gu = f"{name_prefix}gdn_dec_ffn_gu"
+    hint_ffn_down = f"{name_prefix}gdn_dec_ffn_down_res2"
 
-    @pl.jit
-    def gdn_decoder_layer_decode(
+    @pl.jit.inline
+    def _gdn_decoder_layer_decode_inline(
         x: pl.Tensor[[1, hs], pl.BF16],
         in_ln_w: pl.Tensor[[hs], pl.BF16],
         w_qkv: pl.Tensor[[qkv_w, hs], pl.BF16],
@@ -1333,9 +1423,9 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
         w_gate: pl.Tensor[[inter_dim, hs], pl.BF16],
         w_up: pl.Tensor[[inter_dim, hs], pl.BF16],
         w_down: pl.Tensor[[hs, inter_dim], pl.BF16],
-        conv_state: pl.InOut[pl.Tensor[[hist_rows, qkv_w], pl.FP32]],
-        recurrent_state: pl.InOut[pl.Tensor[[h_v, dk, dv], pl.FP32]],
-        out: pl.Out[pl.Tensor[[1, hs], pl.BF16]],
+        conv_state: pl.Tensor[[hist_rows, qkv_w], pl.FP32],
+        recurrent_state: pl.Tensor[[h_v, dk, dv], pl.FP32],
+        out: pl.Tensor[[1, hs], pl.BF16],
     ) -> tuple[
         pl.Tensor[[hist_rows, qkv_w], pl.FP32],
         pl.Tensor[[h_v, dk, dv], pl.FP32],
@@ -1358,7 +1448,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
         ffn_act = pl.create_tensor([1, inter_dim], dtype=pl.BF16)
 
         in_w_2d = pl.reshape(in_ln_w, [1, hs])
-        for blk in pl.spmd(1, name_hint="gdn_dec_in_norm"):
+        for blk in pl.spmd(1, name_hint=hint_in_norm):
             if blk == 0:
                 sq_8 = pl.full([1, sub_rows], dtype=pl.FP32, value=0.0)
                 for hb in pl.range(n_h_norm):
@@ -1399,7 +1489,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
 
         for blk in pl.spmd(
             qkv_w // n_qkv,
-            name_hint="gdn_dec_in_qkv",
+            name_hint=hint_in_qkv,
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
             n0 = blk * n_qkv
@@ -1422,7 +1512,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
 
         for blk in pl.spmd(
             val_w // n_val,
-            name_hint="gdn_dec_in_z",
+            name_hint=hint_in_z,
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
             n0 = blk * n_val
@@ -1445,7 +1535,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
 
         for blk in pl.spmd(
             n_hv_16,
-            name_hint="gdn_dec_in_ab",
+            name_hint=hint_in_ab,
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
             n0 = blk * h_ab_tile
@@ -1481,7 +1571,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
             b_raw = pl.assemble(b_raw, pl.set_validshape(acc_b, 1, h_ab_tile), [0, n0])
 
         w_2d = pl.reshape(conv1d_weight, [qkv_w, k_conv])
-        for blk in pl.spmd(qkv_w // dk, name_hint="gdn_dec_short_conv"):
+        for blk in pl.spmd(qkv_w // dk, name_hint=hint_short_conv):
             c0 = blk * dk
             w_tile = pl.load(w_2d, [c0, 0], [dk, k_conv_pad], valid_shape=[dk, k_conv], clamp=True)
             w_t = pl.tile.transpose(pl.tile.cast(w_tile, pl.FP32), 0, 1)
@@ -1508,7 +1598,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
         a_log_2d = pl.reshape(a_log, [1, h_v])
         dt_bias_2d = pl.reshape(dt_bias, [1, h_v])
 
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="gdn_dec_qk_norm"):
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint=hint_qk_norm):
             qf = pl.load(q_2d, [0, 0], [hg_pad_gdn, dk_pad_gdn], valid_shape=[hg, dk], clamp=True)
             q_inv = pl.tile.rsqrt(
                 pl.tile.adds(
@@ -1531,7 +1621,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
             )
             k_norm = pl.store(pl.tile.row_expand_mul(kf, k_inv), [0, 0], k_norm)
 
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="gdn_dec_gates"):
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint=hint_gates):
             log_row = pl.tile.cast(
                 pl.load(a_log_2d, [0, 0], [1, h_pad_gdn], valid_shape=[1, h_v], clamp=True), pl.FP32
             )
@@ -1562,7 +1652,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
             v_2d = qkv_conv[2 * hg : qkv_w // dk, 0:dk]
         else:
             v_slice = pl.reshape(qkv_conv[2 * hg : qkv_w // dk, 0:dk], [1, val_w])
-        for work in pl.spmd(h_v * n_v_tiles_dec, name_hint="gdn_dec_delta"):
+        for work in pl.spmd(h_v * n_v_tiles_dec, name_hint=hint_delta):
             hh = work // n_v_tiles_dec
             vt = work % n_v_tiles_dec
             v0 = vt * dv_tile_dec
@@ -1594,7 +1684,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
             )
             gdn_o[0:1, v_col_off : v_col_off + dv_tile_dec] = pl.col_sum(pl.mul(s_new, q_mat))
 
-        for blk in pl.spmd(1, name_hint="gdn_dec_gated_rmsnorm"):
+        for blk in pl.spmd(1, name_hint=hint_gated_rmsnorm):
             if blk == 0:
                 w_gr = pl.cast(pl.reshape(norm_w[:], [1, dv]), target_type=pl.FP32)
                 of = pl.reshape(gdn_o[0:1, :], [h_v, dv])
@@ -1610,7 +1700,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
 
         for blk in pl.spmd(
             hs // n_hs,
-            name_hint="gdn_dec_out_proj_res1",
+            name_hint=hint_out_proj,
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
             n0 = blk * n_hs
@@ -1641,7 +1731,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
             )
 
         post_w_2d = pl.reshape(post_ln_w, [1, hs])
-        for blk in pl.spmd(1, name_hint="gdn_dec_post_norm"):
+        for blk in pl.spmd(1, name_hint=hint_post_norm):
             if blk == 0:
                 sq_8b = pl.full([1, sub_rows], dtype=pl.FP32, value=0.0)
                 for hb in pl.range(n_h_norm):
@@ -1682,7 +1772,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
 
         for blk in pl.spmd(
             inter_dim // n_inter,
-            name_hint="gdn_dec_ffn_gu",
+            name_hint=hint_ffn_gu,
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
             n0 = blk * n_inter
@@ -1723,7 +1813,7 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
 
         for blk in pl.spmd(
             hs // n_hs,
-            name_hint="gdn_dec_ffn_down_res2",
+            name_hint=hint_ffn_down,
             optimizations=[pl.cross_core_slot(slot_num=1)],
         ):
             n0 = blk * n_hs
@@ -1753,7 +1843,66 @@ def make_gdn_decoder_layer_decode_kernel(cfg: Qwen38FullConfig) -> Callable[...,
 
         return conv_state, recurrent_state, out
 
+    if inline:
+        return _gdn_decoder_layer_decode_inline
+
+    @pl.jit
+    def gdn_decoder_layer_decode(
+        x: pl.Tensor[[1, hs], pl.BF16],
+        in_ln_w: pl.Tensor[[hs], pl.BF16],
+        w_qkv: pl.Tensor[[qkv_w, hs], pl.BF16],
+        w_z: pl.Tensor[[val_w, hs], pl.BF16],
+        w_a: pl.Tensor[[h_v, hs], pl.BF16],
+        w_b: pl.Tensor[[h_v, hs], pl.BF16],
+        conv1d_weight: pl.Tensor[[qkv_w, 1, k_conv], pl.BF16],
+        a_log: pl.Tensor[[h_v], pl.BF16],
+        dt_bias: pl.Tensor[[h_v], pl.BF16],
+        norm_w: pl.Tensor[[dv], pl.BF16],
+        w_out_proj: pl.Tensor[[hs, val_w], pl.BF16],
+        post_ln_w: pl.Tensor[[hs], pl.BF16],
+        w_gate: pl.Tensor[[inter_dim, hs], pl.BF16],
+        w_up: pl.Tensor[[inter_dim, hs], pl.BF16],
+        w_down: pl.Tensor[[hs, inter_dim], pl.BF16],
+        conv_state: pl.InOut[pl.Tensor[[hist_rows, qkv_w], pl.FP32]],
+        recurrent_state: pl.InOut[pl.Tensor[[h_v, dk, dv], pl.FP32]],
+        out: pl.Out[pl.Tensor[[1, hs], pl.BF16]],
+    ) -> tuple[
+        pl.Tensor[[hist_rows, qkv_w], pl.FP32],
+        pl.Tensor[[h_v, dk, dv], pl.FP32],
+        pl.Tensor[[1, hs], pl.BF16],
+    ]:
+        conv_state, recurrent_state, out = _gdn_decoder_layer_decode_inline(
+            x,
+            in_ln_w,
+            w_qkv,
+            w_z,
+            w_a,
+            w_b,
+            conv1d_weight,
+            a_log,
+            dt_bias,
+            norm_w,
+            w_out_proj,
+            post_ln_w,
+            w_gate,
+            w_up,
+            w_down,
+            conv_state,
+            recurrent_state,
+            out,
+        )
+        return conv_state, recurrent_state, out
+
     return gdn_decoder_layer_decode
+
+
+def make_gdn_decoder_layer_decode_inline(
+    cfg: Qwen38FullConfig,
+    *,
+    name_prefix: str = "",
+) -> Callable[..., object]:
+    """Build reusable @pl.jit.inline subgraph for T=1 GDN Decoder Layer."""
+    return make_gdn_decoder_layer_decode_kernel(cfg, inline=True, name_prefix=name_prefix)
 
 
 def _make_gdn_prefill_delta_ops(
@@ -4649,8 +4798,10 @@ class PyPTOCompositeLayerExecutor:
 
 __all__ = [
     "PyPTOCompositeLayerExecutor",
+    "make_attn_decoder_layer_decode_inline",
     "make_attn_decoder_layer_decode_kernel",
     "make_attn_decoder_layer_prefill_kernel",
+    "make_gdn_decoder_layer_decode_inline",
     "make_gdn_decoder_layer_decode_kernel",
     "make_gdn_decoder_layer_prefill_kernel",
     "make_gdn_decoder_layer_prefill_split_kernels",
