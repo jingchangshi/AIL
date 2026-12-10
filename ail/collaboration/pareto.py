@@ -167,15 +167,20 @@ def evaluate_pareto_frontier(
     ]
     collab_improves = False
     improving_names: list[str] = []
-    for pol, rate, cost, _ in raw_stats:
-        if pol not in _COLLAB_POLICIES:
-            continue
-        dominated_by_baseline = any(
-            _dominates(br, bc, rate, cost) for _bp, br, bc in baseline_stats
-        )
-        if not dominated_by_baseline:
-            collab_improves = True
-            improving_names.append(pol)
+    if baseline_stats:
+        for pol, rate, cost, _ in raw_stats:
+            if pol not in _COLLAB_POLICIES:
+                continue
+            dominated_by_baseline = any(
+                _dominates(br, bc, rate, cost) for _bp, br, bc in baseline_stats
+            )
+            tied_with_baseline = any(
+                abs(br - rate) <= 1e-12 and abs(bc - cost) <= 1e-12
+                for _bp, br, bc in baseline_stats
+            )
+            if not dominated_by_baseline and not tied_with_baseline:
+                collab_improves = True
+                improving_names.append(pol)
 
     decision: TokenFusionDecision = (
         "recommend_further_study" if collab_improves else "defer_token_level_fusion"

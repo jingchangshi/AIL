@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from ail.collaboration.verifier import majority_vote_answers
+from ail.collaboration.verifier import estimate_answer_confidence, majority_vote_answers
 from ail.contracts.collaboration import (
     CollabBudget,
     CollabPolicyKind,
@@ -187,7 +187,11 @@ class TaskController:
         confidence: float | None = None,
         text_delta: str = "",
         note: str = "",
-    ) -> None:
+    ) -> bool:
+        if len(state.history) >= state.budget.max_steps:
+            if not state.stop_reason:
+                state.stop_reason = "budget_exhausted_steps"
+            return False
         state.history.append(
             CollabStepRecord(
                 step_index=len(state.history),
@@ -206,6 +210,7 @@ class TaskController:
                 note=note,
             )
         )
+        return True
 
     def _generate_candidate(
         self,
@@ -221,6 +226,9 @@ class TaskController:
         if block is not None:
             state.stop_reason = block
             return None
+        if len(state.history) + 2 > state.budget.max_steps:
+            state.stop_reason = "budget_exhausted_steps"
+            return None
         role = session.role_spec
         desired = role.max_step_tokens if max_tokens_override is None else max_tokens_override
         pre_rem = self._remaining_tokens_budget(state, desired)
@@ -232,12 +240,14 @@ class TaskController:
         used = state.total_prompt_tokens + state.total_generated_tokens
         max_tok = min(desired, state.budget.max_total_tokens - used - pre_sync.new_cursor)
         if max_tok <= 0:
+            session.reset()
             state.stop_reason = "budget_exhausted_tokens"
             return None
         if (
             state.budget.max_sync_tokens is not None
             and state.total_sync_tokens + pre_sync.sync_tokens > state.budget.max_sync_tokens
         ):
+            session.reset()
             state.stop_reason = "budget_exhausted_sync"
             return None
 
@@ -385,12 +395,14 @@ class TaskController:
         if not candidates:
             return cand_b is not None
 
+        reconciled = False
         if (
             cand_a is not None
             and cand_b is not None
             and self._cfg.fusion_reconcile_on_disagree
             and cand_a.extracted != cand_b.extracted
             and self._budget_block_reason(state) is None
+            and len(state.history) + 3 <= state.budget.max_steps
         ):
             reconcile_prompt = (
                 f"{state.prompt}\n\n"
@@ -399,31 +411,40 @@ class TaskController:
                 "Verify which candidate is exact and output only `FINAL: <answer>`."
             )
             sync_b = self._session_b.sync_prefix(reconcile_prompt)
-            self._append_record(
-                state,
-                action="sync",
-                role_id=self._session_b.role_spec.role_id,
-                model_id=self._session_b.model_id,
-                sync_tokens=sync_b.sync_tokens,
-                device_seconds=sync_b.device_seconds,
-                note=f"reconcile_rollback={sync_b.rolled_back_tokens}",
-            )
-            cand_r = self._generate_candidate(
-                state,
-                self._session_b,
-                verifier,
-                shared_text=reconcile_prompt,
-                max_tokens_override=self._cfg.fusion_reconcile_tokens,
-            )
-            if cand_r is not None:
-                candidates.append(cand_r)
+            if (
+                state.budget.max_sync_tokens is not None
+                and state.total_sync_tokens + sync_b.sync_tokens > state.budget.max_sync_tokens
+            ):
+                self._session_b.reset()
+                state.stop_reason = "budget_exhausted_sync"
+            else:
+                self._append_record(
+                    state,
+                    action="sync",
+                    role_id=self._session_b.role_spec.role_id,
+                    model_id=self._session_b.model_id,
+                    sync_tokens=sync_b.sync_tokens,
+                    device_seconds=sync_b.device_seconds,
+                    note=f"reconcile_rollback={sync_b.rolled_back_tokens}",
+                )
+                cand_r = self._generate_candidate(
+                    state,
+                    self._session_b,
+                    verifier,
+                    shared_text=reconcile_prompt,
+                    max_tokens_override=self._cfg.fusion_reconcile_tokens,
+                )
+                if cand_r is not None:
+                    candidates.append(cand_r)
+                    reconciled = True
 
         winner = self._select_best_candidate(candidates)
-        stop = (
-            "fusion_agreed"
-            if (cand_a is not None and cand_b is not None and cand_a.extracted == cand_b.extracted)
-            else "fusion_reconciled"
-        )
+        if cand_a is not None and cand_b is not None and cand_a.extracted == cand_b.extracted:
+            stop = "fusion_agreed"
+        elif reconciled:
+            stop = "fusion_reconciled"
+        else:
+            stop = "fusion_selected_best"
         self._commit_winner(state, winner, candidates, stop_reason=state.stop_reason or stop)
         return cand_b is not None
 
@@ -436,11 +457,25 @@ class TaskController:
         if cand_a is None:
             return False
 
-        should_exit = cand_a.confidence >= self._cfg.early_exit_threshold and (
+        exit_conf = (
+            cand_a.confidence
+            if self._cfg.require_verifier_for_early_exit
+            else estimate_answer_confidence(cand_a.text, parsed=bool(cand_a.extracted))
+        )
+        should_exit = exit_conf >= self._cfg.early_exit_threshold and (
             cand_a.passed or not self._cfg.require_verifier_for_early_exit
         )
         if should_exit:
             self._commit_winner(state, cand_a, (cand_a,), stop_reason="early_exit_a")
+            return False
+
+        block_reason = self._budget_block_reason(state)
+        if block_reason is None and len(state.history) + 4 > state.budget.max_steps:
+            block_reason = "budget_exhausted_steps"
+        if block_reason is not None:
+            self._commit_winner(
+                state, cand_a, (cand_a,), stop_reason=state.stop_reason or block_reason
+            )
             return False
 
         # Route / escalate to ModelSession B with shared draft context.
@@ -451,12 +486,6 @@ class TaskController:
             model_id=self._session_b.model_id,
             note=f"escalate_from_a:passed={cand_a.passed},conf={cand_a.confidence:.2f}",
         )
-        block_reason = self._budget_block_reason(state)
-        if block_reason is not None:
-            self._commit_winner(
-                state, cand_a, (cand_a,), stop_reason=state.stop_reason or block_reason
-            )
-            return False
 
         escalated_prompt = (
             f"{state.prompt}\n\n"
@@ -464,6 +493,15 @@ class TaskController:
             "Re-solve carefully and finish with `FINAL: <answer>`."
         )
         sync_b = self._session_b.sync_prefix(escalated_prompt)
+        if (
+            state.budget.max_sync_tokens is not None
+            and state.total_sync_tokens + sync_b.sync_tokens > state.budget.max_sync_tokens
+        ):
+            self._session_b.reset()
+            self._commit_winner(
+                state, cand_a, (cand_a,), stop_reason="budget_exhausted_sync"
+            )
+            return False
         self._append_record(
             state,
             action="sync",

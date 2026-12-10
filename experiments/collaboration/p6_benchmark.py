@@ -259,7 +259,6 @@ def run_cpu_sim_experiment(*, output_path: Path | None = None) -> dict[str, obje
         sess_b_adv,
         tasks,
         budget=budget,
-        controller_cfg=ControllerConfig(early_exit_threshold=1.0, require_verifier_for_early_exit=True),
     )
 
     payload: dict[str, object] = {

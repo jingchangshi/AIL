@@ -91,8 +91,8 @@ def build_p6_benchmark_tasks() -> tuple[CollabBenchmarkTask, ...]:
                 "Solve carefully: Find the remainder when (17 * 23 + 45 * 19) is divided by 13. "
                 "Check arithmetic twice and end with `FINAL: <integer>`."
             ),
-            expected_answer="2",
-            verifier=ExactNumericVerifier(2),
+            expected_answer="11",
+            verifier=ExactNumericVerifier(11),
         ),
         CollabBenchmarkTask(
             task_id="p6_hard_09",
