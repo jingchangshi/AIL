@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
 import struct
 import urllib.request
@@ -182,6 +183,33 @@ class _CpuFakeWorker:
 
     def free_tensor(self, dt: _CpuFakeTensor) -> None:
         self._live.pop(dt.data_ptr, None)
+
+    def view_tensor(
+        self,
+        source: _CpuFakeTensor,
+        shape: Sequence[int],
+        *,
+        byte_offset: int = 0,
+    ) -> _CpuFakeTensor:
+        if source.data_ptr not in self._live:
+            raise RuntimeError("view_tensor source is not owned by worker")
+        if type(byte_offset) is not int or byte_offset < 0:
+            raise ValueError("view_tensor byte_offset must be a nonnegative int")
+        view_shape = tuple(int(d) for d in shape)
+        elem_size = int(source.tensor.element_size())
+        if byte_offset % elem_size != 0:
+            raise ValueError("view_tensor byte_offset must be dtype-aligned")
+        nbytes = int(math.prod(view_shape)) * elem_size
+        if byte_offset + nbytes > source.nbytes:
+            raise ValueError("view_tensor range exceeds its source")
+        flat_u8 = source.tensor.contiguous().view(torch.uint8).reshape(-1)
+        sub_t = flat_u8[byte_offset : byte_offset + nbytes].view(source.dtype).reshape(view_shape)
+        # Keep unique synthetic key in _live even at byte_offset == 0 while sharing sub_t storage.
+        ptr = self._ptr_seq
+        self._ptr_seq += 0x1000
+        dt = _CpuFakeTensor(ptr, view_shape, source.dtype, nbytes, sub_t)
+        self._live[ptr] = dt
+        return dt
 
     def copy_to(self, dst_ptr: int, src_ptr: int, nbytes: int) -> None:
         import ctypes
