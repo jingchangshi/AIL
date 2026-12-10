@@ -10,6 +10,7 @@ import torch
 from ail.backends.pypto.backend import PyPTOBackend
 from ail.backends.pypto.checkpoint import release_host_memory
 from ail.backends.pypto.decoder_layer import HybridDeviceState
+from ail.backends.pypto.p5_batched_decode import ContiguousSlotStatePool
 from ail.backends.pypto.qwen3_8_runner import (
     PyPTOQwen38Runner,
     query_live_npu_hbm_info,
@@ -31,6 +32,9 @@ from ail.models.qwen3_8_gdn.weights import QWEN3_8_27B_BF16_REVISION
 class PyPTOQwen38BatchedServingAdapter:
     """Multi-slot batched runner exposing `PyPTOQwen38Runner` as a `BatchedTextModelRunner`."""
 
+    _slot_pool: ContiguousSlotStatePool | None = None
+    _use_batched_llla_decode: bool = False
+
     def __init__(
         self,
         backend: PyPTOBackend,
@@ -41,6 +45,7 @@ class PyPTOQwen38BatchedServingAdapter:
         model_id: str = "Qwen/Qwen3.8-27B",
         model_revision: str = QWEN3_8_27B_BF16_REVISION,
         dtype: str = "bf16",
+        use_batched_llla_decode: bool = False,
         owns_backend: bool = True,
     ) -> None:
         if max_slots <= 0:
@@ -52,9 +57,16 @@ class PyPTOQwen38BatchedServingAdapter:
         self._model_id = model_id
         self._model_revision = model_revision
         self._dtype = dtype
+        self._use_batched_llla_decode = bool(use_batched_llla_decode)
         self._owns_backend = bool(owns_backend)
         self._closed = False
         self._slots: dict[int, HybridDeviceState] = {}
+        self._slot_pool: ContiguousSlotStatePool | None = None
+        if self._use_batched_llla_decode:
+            self._runner.prepare_batched_decode(max_slots=self._max_slots, max_seq=self.max_seq)
+            self._slot_pool = self._runner.alloc_slot_state_pool(
+                self._max_slots, max_seq=self.max_seq
+            )
 
     @classmethod
     def from_weights_dir(
@@ -69,6 +81,8 @@ class PyPTOQwen38BatchedServingAdapter:
         compile_root: str | Path | None = None,
         validate_full_inventory: bool = False,
         verify_live_hbm: bool = True,
+        use_llla_block_decode: bool = False,
+        use_batched_llla_decode: bool = False,
     ) -> PyPTOQwen38BatchedServingAdapter:
         """Initialize percounter backend, runner, and BF16 weights on caller thread."""
         wdir = Path(weights_dir)
@@ -97,9 +111,12 @@ class PyPTOQwen38BatchedServingAdapter:
                 config,
                 max_seq=max_seq,
                 verify_live_hbm=verify_live_hbm,
+                use_llla_block_decode=use_llla_block_decode,
                 owns_backend=False,
             )
             runner.prepare()
+            if use_batched_llla_decode:
+                runner.prepare_batched_decode(max_slots=max_slots, max_seq=max_seq)
             runner.load_weights(wdir, validate_full_inventory=validate_full_inventory)
             release_host_memory()
         except Exception:
@@ -113,6 +130,7 @@ class PyPTOQwen38BatchedServingAdapter:
             model_id=model_id,
             model_revision=model_revision,
             dtype="bf16",
+            use_batched_llla_decode=use_batched_llla_decode,
             owns_backend=True,
         )
 
@@ -183,22 +201,35 @@ class PyPTOQwen38BatchedServingAdapter:
             if existing.is_valid:
                 return
             self._slots.pop(slot_id, None)
-            self._runner.free_state(existing)
-        self._slots[slot_id] = self._runner.alloc_state(max_seq=self.max_seq)
+            if self._slot_pool is not None:
+                self._slot_pool.release_slot_state(slot_id)
+            else:
+                self._runner.free_state(existing)
+        if self._slot_pool is not None:
+            self._slots[slot_id] = self._slot_pool.borrow_slot_state(slot_id)
+        else:
+            self._slots[slot_id] = self._runner.alloc_state(max_seq=self.max_seq)
 
     def reset_slot(self, slot_id: int) -> None:
         state = self._require_slot(slot_id)
         self._runner.reset(state=state)
+        if self._slot_pool is not None:
+            self._slot_pool.mark_slot_dirty(slot_id)
 
     def free_slot(self, slot_id: int) -> None:
         state = self._slots.pop(slot_id, None)
         if state is not None:
-            self._runner.free_state(state)
+            if self._slot_pool is not None:
+                self._slot_pool.release_slot_state(slot_id)
+            else:
+                self._runner.free_state(state)
 
     def copy_slot_state(self, src_slot_id: int, dst_slot_id: int) -> None:
         src_state = self._require_slot(src_slot_id)
         dst_state = self._require_slot(dst_slot_id)
         self._runner.copy_state(src_state, dst_state)
+        if self._slot_pool is not None:
+            self._slot_pool.mark_slot_dirty(dst_slot_id)
 
     def execute_batch_plan(self, plan: BatchPlan) -> BatchStepOutput:
         if self._closed:
@@ -225,6 +256,31 @@ class PyPTOQwen38BatchedServingAdapter:
                             f"Expected Tensor logits from prefill_chunk, got {type(out).__name__}"
                         )
                     logits_by_req[item.request_id] = out
+        elif self._slot_pool is not None and plan.decode_items:
+            tok_ids: list[int] = []
+            slot_ids: list[int] = []
+            seq_positions: list[int] = []
+            states: list[HybridDeviceState] = []
+            for d_item in plan.decode_items:
+                state = self._require_slot(d_item.slot_id)
+                if state.seq_pos != d_item.seq_pos:
+                    raise BackendError(
+                        f"Decode slot {d_item.slot_id} seq_pos={state.seq_pos} != seq_pos={d_item.seq_pos}"
+                    )
+                tok_ids.append(int(d_item.token_id))
+                slot_ids.append(int(d_item.slot_id))
+                seq_positions.append(int(d_item.seq_pos))
+                states.append(state)
+            logits_batch = self._runner.decode_batch_step(
+                tok_ids,
+                slot_ids,
+                seq_positions,
+                pool=self._slot_pool,
+            )
+            for idx, d_item in enumerate(plan.decode_items):
+                states[idx].seq_pos += 1
+                committed[d_item.request_id] = 1
+                logits_by_req[d_item.request_id] = logits_batch[idx : idx + 1]
         else:
             for d_item in plan.decode_items:
                 state = self._require_slot(d_item.slot_id)
@@ -298,6 +354,11 @@ class PyPTOQwen38BatchedServingAdapter:
             for slot_id in list(self._slots.keys()):
                 try:
                     self.free_slot(slot_id)
+                except Exception:
+                    pass
+            if self._slot_pool is not None:
+                try:
+                    self._slot_pool.close()
                 except Exception:
                     pass
             self._runner.close()

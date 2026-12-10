@@ -716,14 +716,138 @@ class PyPTOBackend:
         )
         return handle
 
+    def alloc_buffer_view(
+        self,
+        parent: BufferHandle,
+        shape: tuple[int, ...],
+        *,
+        byte_offset: int = 0,
+        role: str | None = None,
+        slot_id: int | None = None,
+    ) -> BufferHandle:
+        """Create a zero-copy subview BufferHandle aliasing an existing live parent buffer."""
+        parent_rec = self._require_live_buffer(parent)
+        view_shape = validate_shape(shape)
+        if isinstance(byte_offset, bool) or not isinstance(byte_offset, int) or byte_offset < 0:
+            raise UnsupportedShapeError(f"byte_offset must be a non-negative int, got {byte_offset!r}")
+        resolved_slot = parent_rec.slot_id if slot_id is None else slot_id
+        if isinstance(resolved_slot, bool) or not isinstance(resolved_slot, int) or resolved_slot < 0:
+            raise ValueError(f"slot_id must be a non-negative int, got {resolved_slot!r}")
+        norm_dtype = parent_rec.handle.dtype
+        resolved_role = parent_rec.role if role is None else str(role)
+        BufferSpec(view_shape, norm_dtype, resolved_role)  # Validates role & shape contract.
+
+        itemsize = int(torch.empty((), dtype=ail_dtype_to_torch(norm_dtype)).element_size())
+        if byte_offset % itemsize != 0:
+            raise UnsupportedShapeError(
+                f"byte_offset={byte_offset} must be aligned to dtype itemsize={itemsize} ({norm_dtype})"
+            )
+        view_nbytes = int(math.prod(view_shape)) * itemsize
+        if byte_offset + view_nbytes > parent_rec.nbytes:
+            raise UnsupportedShapeError(
+                f"Buffer view range [{byte_offset}, {byte_offset + view_nbytes}) exceeds parent "
+                f"nbytes={parent_rec.nbytes}"
+            )
+
+        try:
+            dt = self._worker.view_tensor(
+                parent_rec.device_tensor,
+                view_shape,
+                byte_offset=byte_offset,
+            )
+        except Exception as exc:
+            raise BackendError(
+                f"alloc_buffer_view failed for parent={parent_rec.handle.handle_id!r}: {exc}"
+            ) from exc
+
+        handle_id = f"{self._backend_id}:buf-{self._buffer_seq}"
+        self._buffer_seq += 1
+        handle = PyPTOBufferHandle(
+            handle_id=handle_id,
+            shape=view_shape,
+            dtype=norm_dtype,
+            slot_id=resolved_slot,
+            _owner_id=self._backend_id,
+            _is_valid_fn=self._is_buffer_valid,
+        )
+        root_parent_id = (
+            parent_rec.parent_handle_id
+            if parent_rec.is_view and parent_rec.parent_handle_id is not None
+            else parent_rec.handle.handle_id
+        )
+        self._live_buffers[handle_id] = _BufferRecord(
+            handle=handle,
+            device_tensor=dt,
+            role=resolved_role,
+            nbytes=view_nbytes,
+            slot_id=resolved_slot,
+            valid=True,
+            is_view=True,
+            parent_handle_id=root_parent_id,
+        )
+        return handle
+
     def free_buffer(self, handle: BufferHandle) -> None:
         rec = self._require_live_buffer(handle)
+        if rec.is_view:
+            rec.valid = False
+            self._live_buffers.pop(rec.handle.handle_id, None)
+            return
+        child_ids = [
+            hid
+            for hid, candidate in self._live_buffers.items()
+            if candidate.is_view and candidate.parent_handle_id == rec.handle.handle_id
+        ]
+        for cid in child_ids:
+            child_rec = self._live_buffers.pop(cid, None)
+            if child_rec is not None:
+                child_rec.valid = False
         try:
             self._worker.free_tensor(rec.device_tensor)
         except Exception as exc:
             raise BackendError(f"free_buffer failed for {rec.handle.handle_id!r}: {exc}") from exc
         rec.valid = False
         self._live_buffers.pop(rec.handle.handle_id, None)
+
+    def _worker_copy_h2d(self, rec: _BufferRecord, src_host_ptr: int) -> None:
+        if rec.is_view:
+            parent_rec = (
+                self._live_buffers.get(rec.parent_handle_id)
+                if rec.parent_handle_id is not None
+                else None
+            )
+            if parent_rec is None or not parent_rec.valid:
+                raise BackendError(f"Parent allocation missing or freed for view {rec.handle.handle_id!r}")
+            owner_buf = getattr(rec.device_tensor, "buffer", None)
+            worker_impl = getattr(self._worker, "_impl", None)
+            if owner_buf is not None and worker_impl is not None:
+                if rec.nbytes <= 0:
+                    raise ValueError(f"nbytes must be a positive int, got {rec.nbytes!r}")
+                byte_offset = int(rec.device_tensor.byte_offset)
+                src = (ctypes.c_ubyte * rec.nbytes).from_address(src_host_ptr)
+                worker_impl.copy_to(owner_buf, src, dst_offset=byte_offset, nbytes=rec.nbytes)
+                return
+        self._worker.copy_to(rec.device_tensor.data_ptr, src_host_ptr, rec.nbytes)
+
+    def _worker_copy_d2h(self, dst_host_ptr: int, rec: _BufferRecord) -> None:
+        if rec.is_view:
+            parent_rec = (
+                self._live_buffers.get(rec.parent_handle_id)
+                if rec.parent_handle_id is not None
+                else None
+            )
+            if parent_rec is None or not parent_rec.valid:
+                raise BackendError(f"Parent allocation missing or freed for view {rec.handle.handle_id!r}")
+            owner_buf = getattr(rec.device_tensor, "buffer", None)
+            worker_impl = getattr(self._worker, "_impl", None)
+            if owner_buf is not None and worker_impl is not None:
+                if rec.nbytes <= 0:
+                    raise ValueError(f"nbytes must be a positive int, got {rec.nbytes!r}")
+                byte_offset = int(rec.device_tensor.byte_offset)
+                dst = (ctypes.c_ubyte * rec.nbytes).from_address(dst_host_ptr)
+                worker_impl.copy_from(dst, owner_buf, src_offset=byte_offset, nbytes=rec.nbytes)
+                return
+        self._worker.copy_from(dst_host_ptr, rec.device_tensor.data_ptr, rec.nbytes)
 
     def copy_h2d(self, handle: BufferHandle, host_array: HostArray) -> None:
         rec = self._require_live_buffer(handle)
@@ -733,7 +857,7 @@ class PyPTOBackend:
             expected_dtype=rec.handle.dtype,
         )
         try:
-            self._worker.copy_to(rec.device_tensor.data_ptr, tensor.data_ptr(), rec.nbytes)
+            self._worker_copy_h2d(rec, tensor.data_ptr())
         except Exception as exc:
             raise BackendError(f"copy_h2d failed for {rec.handle.handle_id!r}: {exc}") from exc
         self._h2d_count += 1
@@ -744,7 +868,7 @@ class PyPTOBackend:
         torch_dtype = ail_dtype_to_torch(rec.handle.dtype)
         out = torch.empty(rec.handle.shape, dtype=torch_dtype).contiguous()
         try:
-            self._worker.copy_from(out.data_ptr(), rec.device_tensor.data_ptr, rec.nbytes)
+            self._worker_copy_d2h(out.data_ptr(), rec)
         except Exception as exc:
             raise BackendError(f"copy_d2h failed for {rec.handle.handle_id!r}: {exc}") from exc
         self._d2h_count += 1
@@ -784,7 +908,7 @@ class PyPTOBackend:
                 f"Incompatible reset_buffer value {value!r} for dtype {norm_dtype}: {exc}"
             ) from exc
         try:
-            self._worker.copy_to(rec.device_tensor.data_ptr, fill.data_ptr(), rec.nbytes)
+            self._worker_copy_h2d(rec, fill.data_ptr())
         except Exception as exc:
             raise BackendError(f"reset_buffer failed for {rec.handle.handle_id!r}: {exc}") from exc
         self._h2d_count += 1
@@ -1237,7 +1361,7 @@ class PyPTOBackend:
         """Return live device buffer byte totals grouped by BufferSpec role."""
         totals: dict[str, int] = {}
         for rec in self._live_buffers.values():
-            if rec.valid:
+            if rec.valid and not rec.is_view:
                 totals[rec.role] = totals.get(rec.role, 0) + int(rec.nbytes)
         return totals
 

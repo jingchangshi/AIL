@@ -40,6 +40,19 @@ from ail.backends.pypto.p2_contracts import (
     MAX_REGISTERED_CALLABLE_IDS,
     SharedActivationWorkspaceSpec,
 )
+from ail.backends.pypto.p5_program_granularity import (
+    PyPTOLLLABlockExecutor,
+    fused_final_norm_lm_head_program_id,
+    llla_block_program_id,
+    partition_llla_blocks,
+)
+from ail.backends.pypto.p5_batched_decode import (
+    ContiguousSlotStatePool,
+    PyPTOBatchedLLLAExecutor,
+    batched_fused_head_program_id,
+    batched_llla_block_program_id,
+    validate_batched_max_slots,
+)
 from ail.backends.pypto.strace import StraceAggregate
 from ail.backends.pypto.tail_prefill import plan_tail_prefill_chunks
 from ail.backends.pypto.token_io import PyPTOTokenIO, deterministic_argmax
@@ -744,6 +757,7 @@ class PyPTOQwen38Runner:
         use_layer_composite: bool = True,
         use_attn_composite: bool = True,
         use_mlp_composite: bool = True,
+        use_llla_block_decode: bool = False,
         lm_head_out_dtype: str = "bf16",
         hbm_safety_margin_bytes: int | None = None,
         verify_live_hbm: bool | None = None,
@@ -824,6 +838,15 @@ class PyPTOQwen38Runner:
             raise ValueError("hbm_safety_margin_bytes must be >= 0")
         self._verify_live_hbm = verify_live_hbm
         self._hbm_query_fn = hbm_query_fn
+        self._use_llla_block_decode = bool(use_llla_block_decode)
+        if self._use_llla_block_decode:
+            if req_rt != "percounter":
+                raise CompilationError(
+                    f"use_llla_block_decode requires runtime='percounter', got {req_rt!r}"
+                )
+            if not use_layer_composite:
+                raise CompilationError("use_llla_block_decode requires use_layer_composite=True")
+            partition_llla_blocks(config.layer_types)
 
         self._decoder_runner = PyPTODecoderLayerRunner(
             backend,
@@ -839,6 +862,18 @@ class PyPTOQwen38Runner:
             use_mlp_composite=use_mlp_composite,
             owns_backend=False,
         )
+        self._llla_executor: PyPTOLLLABlockExecutor | None = (
+            PyPTOLLLABlockExecutor(
+                backend,
+                config,
+                max_seq=max_seq,
+                runtime=req_rt,
+                lm_head_out_dtype=lm_head_out_dtype,
+                owns_backend=False,
+            )
+            if self._use_llla_block_decode
+            else None
+        )
         self._token_io = PyPTOTokenIO(
             backend,
             config,
@@ -851,6 +886,7 @@ class PyPTOQwen38Runner:
         self._owns_weights = False
         self._default_state: HybridDeviceState | None = None
         self._token_ids_ws: dict[int, BufferHandle] = {}
+        self._batched_llla_executors: dict[tuple[int, int], PyPTOBatchedLLLAExecutor] = {}
         self._prepared = False
 
         # Telemetry & profiling state
@@ -1009,6 +1045,10 @@ class PyPTOQwen38Runner:
         """Return deduplicated registered CompiledProgramHandles across all sub-runners."""
         out: dict[str, CompiledProgramHandle] = {}
         out.update(self._decoder_runner.registered_programs())
+        if self._llla_executor is not None:
+            out.update(self._llla_executor.registered_programs())
+        for bexec in self._batched_llla_executors.values():
+            out.update(bexec.registered_programs())
         out.update(self._token_io.registered_program_handles())
         return {k: v for k, v in out.items() if v.is_registered}
 
@@ -1131,6 +1171,13 @@ class PyPTOQwen38Runner:
                 else:
                     required_pids.append(f"comp_gdn_layer_dec_{ltag}_rt_{rt}")
                     required_pids.append(f"comp_attn_layer_dec_{ltag}_ms{max_seq}_rt_{rt}")
+                    if self._use_llla_block_decode:
+                        required_pids.append(llla_block_program_id(cfg, max_seq=max_seq, runtime=rt))
+                        required_pids.append(
+                            fused_final_norm_lm_head_program_id(
+                                cfg, out_dtype=self._token_io.out_dtype, runtime=rt
+                            )
+                        )
             for pid in dict.fromkeys(required_pids):
                 dr, dc = _check_pid(pid)
                 add_reg += dr
@@ -1323,6 +1370,8 @@ class PyPTOQwen38Runner:
                     and layer_comp._attn_prefill_progs[ms].is_registered
                 )
             )
+            if self._llla_executor is not None:
+                already_has_ms = already_has_ms or self._llla_executor.has_decode_programs(max_seq=ms)
         else:
             attn_runner = self._decoder_runner._attn_runner
             already_has_ms = attn_runner is not None and (
@@ -1341,6 +1390,86 @@ class PyPTOQwen38Runner:
     def free_state(self, state: HybridDeviceState) -> None:
         """Release all device buffers owned by `state`."""
         self._decoder_runner.free_model_state(state)
+
+    def alloc_slot_state_pool(
+        self,
+        max_slots: int,
+        *,
+        max_seq: int | None = None,
+    ) -> ContiguousSlotStatePool:
+        """Allocate contiguous `[max_slots, ...]` state pools for true batched decode."""
+        self._require_open()
+        ms = self._max_seq if max_seq is None else max_seq
+        return ContiguousSlotStatePool(self._backend, self._config, max_slots=max_slots, max_seq=ms)
+
+    def prepare_batched_decode(
+        self,
+        *,
+        max_slots: int,
+        max_seq: int | None = None,
+    ) -> PyPTOBatchedLLLAExecutor:
+        """Compile and register P5.2 batched LLLA decode & batched fused head programs."""
+        self._require_open()
+        validate_batched_max_slots(max_slots)
+        ms = self._max_seq if max_seq is None else max_seq
+        if isinstance(ms, bool) or not isinstance(ms, int) or ms < MIN_P2_MAX_SEQ:
+            raise ValueError(f"max_seq must be an int >= {MIN_P2_MAX_SEQ}, got {ms!r}")
+        if self._runtime != "percounter":
+            raise CompilationError(
+                f"Batched LLLA decode requires runtime='percounter', got {self._runtime!r}"
+            )
+        if not self._decoder_runner.use_layer_composite:
+            raise CompilationError("Batched LLLA decode requires use_layer_composite=True")
+        partition_llla_blocks(self._config.layer_types)
+
+        key = (int(max_slots), int(ms))
+        existing = self._batched_llla_executors.get(key)
+        if existing is not None:
+            existing.prepare(max_seq=ms)
+            self._token_io.prepare(include_batched_lm_head=False, include_embed_valid_t=True)
+            return existing
+
+        backend_programs = getattr(self._backend, "_programs", {})
+        needed_pids = (
+            f"p2_vt_embed_tokens_v{self._config.vocab_size}_h{self._config.hidden_size}",
+            batched_llla_block_program_id(self._config, max_slots=max_slots, max_seq=ms, runtime=self._runtime),
+            batched_fused_head_program_id(
+                self._config,
+                max_slots=max_slots,
+                out_dtype=self._token_io.out_dtype,
+                runtime=self._runtime,
+            ),
+        )
+        add_reg = 0
+        for pid in needed_pids:
+            rec = backend_programs.get(pid)
+            reg = None if rec is None else getattr(rec, "registration_handle", None)
+            if not (reg is not None and not bool(getattr(reg, "closed", False))):
+                add_reg += 1
+        status = self._backend.callable_resource_status()
+        active = int(status["active_registered_handles"] or 0)
+        if active + add_reg >= MAX_REGISTERED_CALLABLE_IDS:
+            raise CompilationError(
+                f"Callable budget exceeded preparing batched decode: active={active} + {add_reg} "
+                f">= MAX_REGISTERED_CALLABLE_IDS={MAX_REGISTERED_CALLABLE_IDS}"
+            )
+
+        t0 = time.perf_counter()
+        self._token_io.prepare(include_batched_lm_head=False, include_embed_valid_t=True)
+        bexec = PyPTOBatchedLLLAExecutor(
+            self._backend,
+            self._config,
+            max_slots=max_slots,
+            max_seq=ms,
+            runtime=self._runtime,
+            lm_head_out_dtype=self._token_io.out_dtype,
+            owns_backend=False,
+        )
+        bexec.prepare(max_seq=ms)
+        self._batched_llla_executors[key] = bexec
+        self._compile_and_register_time_ms += (time.perf_counter() - t0) * 1000.0
+        self._assert_callable_budget_after_prepare()
+        return bexec
 
     def _ensure_default_state(self) -> HybridDeviceState:
         if self._default_state is None:
@@ -1374,6 +1503,8 @@ class PyPTOQwen38Runner:
         )
         t0 = time.perf_counter()
         self._decoder_runner.prepare(prefill=prefill, decode=decode, max_seq=self._max_seq)
+        if decode and self._llla_executor is not None:
+            self._llla_executor.prepare(max_seq=self._max_seq)
         self._token_io.prepare(
             include_batched_lm_head=include_batched_lm_head,
             include_embed_valid_t=include_embed_vt,
@@ -1661,72 +1792,124 @@ class PyPTOQwen38Runner:
         if s0 is not None:
             s_lm_emb = _add_strace_agg(s_lm_emb, self._backend.strace_snapshot().diff(s0))
 
-        # 2. All Decoder Layers strictly resident on device via unified `forward_layers_resident`.
-        layer_obs = _QwenRunnerLayerObserver(self._backend)
-        cur_buf, captured, layer_res = self._decoder_runner.forward_layers_resident(
-            ws.hidden,
-            weights.layers,
-            state,
-            valid_tokens=eff_valid_t,
-            physical_capacity=chunk_t,
-            out_buf=None,
-            capture_layer_outputs=capture_layer_outputs,
-            observer=layer_obs,
-            fuse_mlp_residual=False,
+        # 2. All Decoder Layers strictly resident on device.
+        use_llla_fast_decode = (
+            self._llla_executor is not None
+            and chunk_t == 1
+            and eff_valid_t == 1
+            and not capture_layer_outputs
         )
-        t_gdn = layer_obs.t_gdn
-        t_attn = layer_obs.t_attn
-        t_ffn = layer_obs.t_ffn
-        t_norm_res = layer_obs.t_norm_res
-        s_gdn = layer_obs.s_gdn
-        s_attn = layer_obs.s_attn
-        s_ffn = layer_obs.s_ffn
-        s_norm_res = layer_obs.s_norm_res
-        l_gdn = layer_obs.l_gdn
-        l_attn = layer_obs.l_attn
-        l_ffn = layer_obs.l_ffn
-        l_norm_res = layer_obs.l_norm_res
-        inter_h2d = int(layer_res.metadata["inter_layer_h2d_bytes"])
-        inter_d2h = int(layer_res.metadata["inter_layer_d2h_bytes"])
+        if use_llla_fast_decode:
+            assert self._llla_executor is not None
+            t_blk = time.perf_counter()
+            s0 = self._backend.strace_snapshot() if strace_on else None
+            r0 = self._backend.run_count
+            cur_buf, layer_res = self._llla_executor.forward_llla_blocks_resident(
+                ws.hidden,
+                weights.layers,
+                state,
+                advance_seq_pos=True,
+            )
+            t_gdn = (time.perf_counter() - t_blk) * 1000.0
+            t_attn = 0.0
+            t_ffn = 0.0
+            t_norm_res = 0.0
+            s_gdn = self._backend.strace_snapshot().diff(s0) if s0 is not None else StraceAggregate()
+            s_attn = StraceAggregate()
+            s_ffn = StraceAggregate()
+            s_norm_res = StraceAggregate()
+            l_gdn = self._backend.run_count - r0
+            l_attn = 0
+            l_ffn = 0
+            l_norm_res = 0
+            captured = None
+            inter_h2d = int(layer_res.metadata["inter_layer_h2d_bytes"])
+            inter_d2h = int(layer_res.metadata["inter_layer_d2h_bytes"])
+        else:
+            layer_obs = _QwenRunnerLayerObserver(self._backend)
+            cur_buf, captured, layer_res = self._decoder_runner.forward_layers_resident(
+                ws.hidden,
+                weights.layers,
+                state,
+                valid_tokens=eff_valid_t,
+                physical_capacity=chunk_t,
+                out_buf=None,
+                capture_layer_outputs=capture_layer_outputs,
+                observer=layer_obs,
+                fuse_mlp_residual=False,
+            )
+            t_gdn = layer_obs.t_gdn
+            t_attn = layer_obs.t_attn
+            t_ffn = layer_obs.t_ffn
+            t_norm_res = layer_obs.t_norm_res
+            s_gdn = layer_obs.s_gdn
+            s_attn = layer_obs.s_attn
+            s_ffn = layer_obs.s_ffn
+            s_norm_res = layer_obs.s_norm_res
+            l_gdn = layer_obs.l_gdn
+            l_attn = layer_obs.l_attn
+            l_ffn = layer_obs.l_ffn
+            l_norm_res = layer_obs.l_norm_res
+            inter_h2d = int(layer_res.metadata["inter_layer_h2d_bytes"])
+            inter_d2h = int(layer_res.metadata["inter_layer_d2h_bytes"])
 
         # 3. Final RMSNorm + LM Head (only on requested rows).
         logits_out: torch.Tensor | None = None
         if compute_logits:
-            t_s = time.perf_counter()
-            s0 = self._backend.strace_snapshot() if strace_on else None
-            r0 = self._backend.run_count
-            mlp_norm.rmsnorm_zero_centered(
-                cur_buf,
-                weights.final_norm,
-                out=ws.normed,
-                valid_t=eff_valid_t,
-                zero_centered=cfg.zero_centered_rmsnorm,
-                return_device_buffer=True,
-            )
-            t_norm_res += (time.perf_counter() - t_s) * 1000.0
-            l_norm_res += self._backend.run_count - r0
-            if s0 is not None:
-                s_norm_res = _add_strace_agg(s_norm_res, self._backend.strace_snapshot().diff(s0))
-
-            t_s = time.perf_counter()
-            s0 = self._backend.strace_snapshot() if strace_on else None
-            r0 = self._backend.run_count
             use_all = bool(all_logits_in_chunk and eff_valid_t > 1)
-            raw_logits, _ = self._token_io.lm_head(
-                ws.normed,
-                weights.lm_head,
-                row_idx=None if use_all else (eff_valid_t - 1),
-                all_tokens=use_all,
-                valid_t=eff_valid_t if (chunk_t > 1 or valid_t is not None) else None,
-                return_device_buffer=False,
-            )
-            if not isinstance(raw_logits, torch.Tensor):
-                raw_logits = torch.as_tensor(raw_logits)
-            logits_out = raw_logits.detach().cpu()
-            t_lm_emb += (time.perf_counter() - t_s) * 1000.0
-            l_lm_emb += self._backend.run_count - r0
-            if s0 is not None:
-                s_lm_emb = _add_strace_agg(s_lm_emb, self._backend.strace_snapshot().diff(s0))
+            if use_llla_fast_decode and not use_all:
+                assert self._llla_executor is not None
+                t_s = time.perf_counter()
+                s0 = self._backend.strace_snapshot() if strace_on else None
+                r0 = self._backend.run_count
+                raw_logits, _ = self._llla_executor.fused_final_norm_lm_head(
+                    cur_buf,
+                    weights.final_norm,
+                    weights.lm_head,
+                    return_device_buffer=False,
+                )
+                if not isinstance(raw_logits, torch.Tensor):
+                    raw_logits = torch.as_tensor(raw_logits)
+                logits_out = raw_logits.detach().cpu()
+                t_lm_emb += (time.perf_counter() - t_s) * 1000.0
+                l_lm_emb += self._backend.run_count - r0
+                if s0 is not None:
+                    s_lm_emb = _add_strace_agg(s_lm_emb, self._backend.strace_snapshot().diff(s0))
+            else:
+                t_s = time.perf_counter()
+                s0 = self._backend.strace_snapshot() if strace_on else None
+                r0 = self._backend.run_count
+                mlp_norm.rmsnorm_zero_centered(
+                    cur_buf,
+                    weights.final_norm,
+                    out=ws.normed,
+                    valid_t=eff_valid_t,
+                    zero_centered=cfg.zero_centered_rmsnorm,
+                    return_device_buffer=True,
+                )
+                t_norm_res += (time.perf_counter() - t_s) * 1000.0
+                l_norm_res += self._backend.run_count - r0
+                if s0 is not None:
+                    s_norm_res = _add_strace_agg(s_norm_res, self._backend.strace_snapshot().diff(s0))
+
+                t_s = time.perf_counter()
+                s0 = self._backend.strace_snapshot() if strace_on else None
+                r0 = self._backend.run_count
+                raw_logits, _ = self._token_io.lm_head(
+                    ws.normed,
+                    weights.lm_head,
+                    row_idx=None if use_all else (eff_valid_t - 1),
+                    all_tokens=use_all,
+                    valid_t=eff_valid_t if (chunk_t > 1 or valid_t is not None) else None,
+                    return_device_buffer=False,
+                )
+                if not isinstance(raw_logits, torch.Tensor):
+                    raw_logits = torch.as_tensor(raw_logits)
+                logits_out = raw_logits.detach().cpu()
+                t_lm_emb += (time.perf_counter() - t_s) * 1000.0
+                l_lm_emb += self._backend.run_count - r0
+                if s0 is not None:
+                    s_lm_emb = _add_strace_agg(s_lm_emb, self._backend.strace_snapshot().diff(s0))
 
         post_stats = self._backend.stats()
         post_runs = self._backend.run_count
@@ -2149,6 +2332,8 @@ class PyPTOQwen38Runner:
             include_batched_lm_head=False,
         )
         self._decoder_runner.prepare_decode(max_seq=target_state.max_seq)
+        if self._llla_executor is not None:
+            self._llla_executor.prepare(max_seq=target_state.max_seq)
         self._token_io.prepare(include_batched_lm_head=False)
         self._prepared = True
         self._assert_callable_budget_after_prepare()
@@ -2303,6 +2488,104 @@ class PyPTOQwen38Runner:
             target_state.is_valid = False
             target_state.invalid_reason = f"{type(exc).__name__}: {exc}"
             raise
+
+    def decode_batch_step(
+        self,
+        token_ids: Sequence[int],
+        slot_ids: Sequence[int],
+        seq_positions: Sequence[int],
+        *,
+        pool: ContiguousSlotStatePool,
+    ) -> torch.Tensor:
+        """Run one batched T=1 decode step across `1 <= B <= pool.max_slots` slots in 18 launches."""
+        self._require_open()
+        weights = self._require_weights()
+        pool.validate_all_pools_live()
+        if pool.config != self._config:
+            raise ValueError("ContiguousSlotStatePool config does not match runner config")
+
+        active_b = len(token_ids)
+        if active_b <= 0 or active_b > pool.max_slots:
+            raise UnsupportedShapeError(
+                f"decode_batch_step batch size must be in [1, {pool.max_slots}], got {active_b}"
+            )
+        if len(slot_ids) != active_b or len(seq_positions) != active_b:
+            raise UnsupportedShapeError(
+                "token_ids, slot_ids, and seq_positions must have matching lengths"
+            )
+
+        vocab = self._config.vocab_size
+        tids_list = _coerce_token_id_list(token_ids, vocab)
+        sids_list: list[int] = []
+        seen_sids: set[int] = set()
+        for sid in slot_ids:
+            if isinstance(sid, bool) or not isinstance(sid, int) or not (0 <= sid < pool.max_slots):
+                raise ValueError(f"slot_id must be int in [0, {pool.max_slots}), got {sid!r}")
+            if sid in seen_sids:
+                raise ValueError(f"Duplicate slot_id {sid} in decode_batch_step")
+            seen_sids.add(sid)
+            sids_list.append(sid)
+
+        spos_list: list[int] = []
+        for sp in seq_positions:
+            if isinstance(sp, bool) or not isinstance(sp, int) or not (0 <= sp < pool.max_seq):
+                raise ValueError(f"seq_pos must be int in [0, {pool.max_seq}), got {sp!r}")
+            spos_list.append(sp)
+
+        bexec = self.prepare_batched_decode(max_slots=pool.max_slots, max_seq=pool.max_seq)
+        io = bexec.ensure_io_buffers()
+
+        mb = pool.max_slots
+        pad_tids = torch.zeros((mb,), dtype=torch.int32)
+        pad_sids = torch.zeros((mb,), dtype=torch.int32)
+        pad_spos = torch.zeros((mb,), dtype=torch.int32)
+        pad_tids[:active_b].copy_(torch.tensor(tids_list, dtype=torch.int32))
+        pad_sids[:active_b].copy_(torch.tensor(sids_list, dtype=torch.int32))
+        pad_spos[:active_b].copy_(torch.tensor(spos_list, dtype=torch.int32))
+
+        pre_stats = self._backend.stats()
+        pre_runs = self._backend.run_count
+        self._backend.copy_h2d(io.token_ids, pad_tids)
+        self._backend.copy_h2d(io.slot_ids, pad_sids)
+        self._backend.copy_h2d(io.seq_positions, pad_spos)
+
+        self._token_io.embed_tokens(
+            io.token_ids,
+            weights.embed_tokens,
+            valid_t=active_b,
+            out=io.hidden_a,
+            return_device_buffer=True,
+        )
+        cur_buf, llla_res = bexec.forward_batched_llla_blocks(
+            io.hidden_a,
+            weights.layers,
+            pool,
+            slot_ids_buf=io.slot_ids,
+            seq_positions_buf=io.seq_positions,
+            active_b=active_b,
+        )
+        logits_batch, _ = bexec.fused_final_norm_lm_head_batched(
+            cur_buf,
+            weights.final_norm,
+            weights.lm_head,
+            active_b=active_b,
+            return_device_buffer=False,
+        )
+        if not isinstance(logits_batch, torch.Tensor):
+            logits_batch = torch.as_tensor(logits_batch)
+        logits_cpu = logits_batch.detach().cpu()
+
+        post_stats = self._backend.stats()
+        self._last_decode_h2d_bytes = int(post_stats.get("h2d_bytes", 0)) - int(
+            pre_stats.get("h2d_bytes", 0)
+        )
+        self._last_decode_d2h_bytes = int(post_stats.get("d2h_bytes", 0)) - int(
+            pre_stats.get("d2h_bytes", 0)
+        )
+        self._last_decode_host_launches = self._backend.run_count - pre_runs
+        self._inter_layer_h2d_bytes += int(llla_res.metadata["inter_layer_h2d_bytes"])
+        self._inter_layer_d2h_bytes += int(llla_res.metadata["inter_layer_d2h_bytes"])
+        return logits_cpu
 
     def generate(
         self,
@@ -2712,6 +2995,17 @@ class PyPTOQwen38Runner:
                     except Exception:
                         pass
         finally:
+            for bexec in self._batched_llla_executors.values():
+                try:
+                    bexec.close()
+                except Exception:
+                    pass
+            self._batched_llla_executors.clear()
+            if self._llla_executor is not None:
+                try:
+                    self._llla_executor.close()
+                except Exception:
+                    pass
             try:
                 self._token_io.close()
             except Exception:

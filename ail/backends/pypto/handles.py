@@ -52,6 +52,8 @@ class _BufferRecord:
     nbytes: int
     slot_id: int
     valid: bool = True
+    is_view: bool = False
+    parent_handle_id: str | None = None
 
 
 @dataclass
