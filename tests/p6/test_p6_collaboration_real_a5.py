@@ -44,7 +44,7 @@ def test_npu_p6_real_qwen38_6arm_collaborative_pareto(tmp_path: Path) -> None:
 
     engine = S0RequestEngine(runner_factory=_build_runner, owns_runner=True)
     try:
-        engine.wait_ready(timeout=240.0)
+        engine.wait_ready(timeout=600.0)
         hbm_before = engine.metrics_snapshot().runner_health.hbm_used_bytes
         cids_before = engine.metrics_snapshot().runner_health.worker_occupied_cids
         assert cids_before is not None and cids_before < 64

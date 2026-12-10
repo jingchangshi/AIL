@@ -424,7 +424,7 @@ def main(argv: list[str] | None = None) -> int:
     out = Path(args.output) if args.output else ev_dir / "p6_real_card2_pareto.json"
     engine = S0RequestEngine(runner_factory=_build_runner, owns_runner=True)
     try:
-        engine.wait_ready(timeout=240.0)
+        engine.wait_ready(timeout=600.0)
         payload = run_npu_real_experiment(engine, output_path=out, max_tasks=args.max_tasks)
         print(json.dumps(payload, indent=2))
     finally:
