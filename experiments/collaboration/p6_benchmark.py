@@ -325,18 +325,18 @@ def run_npu_real_experiment(
         temperature=0.0,
         max_step_tokens=24,
         enable_thinking=False,
-        system_prompt="Answer concisely. End immediately with FINAL: <answer>.",
+        system_prompt="Reply concisely and end immediately with FINAL: <answer>.",
         cost_weight=1.0,
     )
     role_b = ModelRoleSpec(
         role_id="profile_b_detailed_reasoner",
         model_id=model_id,
         temperature=0.0,
-        max_step_tokens=96,
+        max_step_tokens=160,
         enable_thinking=False,
         system_prompt=(
-            "Verify every intermediate arithmetic step carefully before concluding. "
-            "End with FINAL: <answer>."
+            "Show concise intermediate arithmetic steps (at most 3 short lines), "
+            "then end with FINAL: <answer>."
         ),
         cost_weight=1.0,
     )
