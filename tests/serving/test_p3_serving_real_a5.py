@@ -117,7 +117,7 @@ def test_npu_p3_openai_http_sse_cancel_reset_and_sustained_leak_free(tmp_path: P
         assert health["ready"] is True
         assert health["poisoned"] is False
         assert health["runtime"] == "percounter"
-        assert health["worker_occupied_cids"] == 9
+        assert health["worker_occupied_cids"] == 11
 
         st_m, models = _http_get(srv.port, "/v1/models")
         assert st_m == 200 and models["data"][0]["id"] == "Qwen/Qwen3.8-27B"
@@ -271,7 +271,7 @@ def test_npu_p3_openai_http_sse_cancel_reset_and_sustained_leak_free(tmp_path: P
         assert met_end["failed_requests"] == 0
         assert met_end["cancelled_requests"] >= 1
         assert met_end["is_poisoned"] is False
-        assert met_end["worker_occupied_cids"] == base_cids == 9
+        assert met_end["worker_occupied_cids"] == base_cids == 11
         assert int(met_end["vm_hwm_bytes"]) < 12 * 1024 * 1024 * 1024
         end_hbm = met_end["hbm_used_bytes"]
         assert isinstance(end_hbm, int) and end_hbm > 0

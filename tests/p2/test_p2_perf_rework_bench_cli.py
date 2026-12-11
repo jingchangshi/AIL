@@ -55,7 +55,7 @@ def test_bench_paired_arm_specs_and_speedup_helpers() -> None:
     assert bench_paired.ARM_SPECS["percounter_comp_uninstrumented"].use_layer_composite is False
     assert bench_paired.ARM_SPECS["candidate_uninstrumented"].runtime_override is None
     assert bench_paired.ARM_SPECS["candidate_uninstrumented"].expected_prefill_launches == 197
-    assert bench_paired.ARM_SPECS["candidate_uninstrumented"].expected_decode_launches == 67
+    assert bench_paired.ARM_SPECS["candidate_uninstrumented"].expected_decode_launches == 18
 
     assert bench_paired._resolve_arm_execution_order(
         ["r0_tmr_uninstrumented", "percounter_comp_uninstrumented", "candidate_uninstrumented", "r0_tmr_strace", "candidate_strace"],

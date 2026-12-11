@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from ail.backends.pypto.backend import PyPTOBackend
+import ail.backends.pypto.batched_adapter as batched_mod
 from ail.backends.pypto.batched_adapter import PyPTOQwen38BatchedServingAdapter
 from ail.backends.pypto.checkpoint import free_resident_model_weights
 from ail.backends.pypto.layer_composite import PyPTOCompositeLayerExecutor
@@ -306,7 +307,14 @@ def test_p5_batched_adapter_18_launch_and_engine_cpu(
         tmp_path / "bk_ser",
         target=BackendTarget("ascend950", "onboard", "percounter", 0),
     )
-    r_ser = PyPTOQwen38Runner(bk_ser, cfg64, max_seq=256, runtime="percounter", use_layer_composite=True)
+    r_ser = PyPTOQwen38Runner(
+        bk_ser,
+        cfg64,
+        max_seq=256,
+        runtime="percounter",
+        use_layer_composite=True,
+        use_llla_block_decode=False,
+    )
     r_ser.prepare(prefill=True, decode=True)
     r_ser.load_weights(w64)
     ad_ser = PyPTOQwen38BatchedServingAdapter(
@@ -590,7 +598,7 @@ def test_p5_view_offset_copy_and_serving_app_wiring_cpu(
         bk._live_buffers.clear()
         bk.close()
 
-    # 2. Verify serving/app.py forwards P5 opt-in flags cleanly with False defaults (without starting threads/sockets).
+    # 2. Verify serving/app.py forwards P5 default flags cleanly with True defaults and opt-out support.
     import ail.serving.app as app_mod
 
     recorded: list[tuple[str, dict[str, object]]] = []
@@ -628,7 +636,7 @@ def test_p5_view_offset_copy_and_serving_app_wiring_cpu(
 
     srv0_default = create_qwen38_serving_server(weights_dir=tmp_path, port=0)
     srv0_default.engine.runner_factory()
-    srv0_opt = create_qwen38_serving_server(weights_dir=tmp_path, port=0, use_llla_block_decode=True)
+    srv0_opt = create_qwen38_serving_server(weights_dir=tmp_path, port=0, use_llla_block_decode=False)
     srv0_opt.engine.runner_factory()
 
     srv2_default = create_qwen38_batched_serving_server(weights_dir=tmp_path, port=0)
@@ -636,19 +644,122 @@ def test_p5_view_offset_copy_and_serving_app_wiring_cpu(
     srv2_opt = create_qwen38_batched_serving_server(
         weights_dir=tmp_path,
         port=0,
-        use_llla_block_decode=True,
-        use_batched_llla_decode=True,
+        use_llla_block_decode=False,
+        use_batched_llla_decode=False,
     )
     srv2_opt.engine.runner_factory()
 
-    assert recorded[0] == ("s0", {**recorded[0][1], "use_llla_block_decode": False})
-    assert recorded[1] == ("s0", {**recorded[1][1], "use_llla_block_decode": True})
+    assert recorded[0] == ("s0", {**recorded[0][1], "use_llla_block_decode": True})
+    assert recorded[1] == ("s0", {**recorded[1][1], "use_llla_block_decode": False})
     assert recorded[2][0] == "s2"
-    assert recorded[2][1]["use_llla_block_decode"] is False
-    assert recorded[2][1]["use_batched_llla_decode"] is False
+    assert recorded[2][1]["use_llla_block_decode"] is True
+    assert recorded[2][1]["use_batched_llla_decode"] is True
     assert recorded[3][0] == "s2"
-    assert recorded[3][1]["use_llla_block_decode"] is True
-    assert recorded[3][1]["use_batched_llla_decode"] is True
+    assert recorded[3][1]["use_llla_block_decode"] is False
+    assert recorded[3][1]["use_batched_llla_decode"] is False
+
+    args_default = app_mod._parse_args(["--weights-dir", str(tmp_path)])
+    assert args_default.use_llla_block_decode is True
+    args_disabled = app_mod._parse_args(["--weights-dir", str(tmp_path), "--no-use-llla-block-decode"])
+    assert args_disabled.use_llla_block_decode is False
+    args_enabled = app_mod._parse_args(["--weights-dir", str(tmp_path), "--use-llla-block-decode"])
+    assert args_enabled.use_llla_block_decode is True
+
+    # Verify PyPTOQwen38Runner auto-resolves LLLA cleanly on percounter LLLA vs non-LLLA/other runtimes.
+    cfg_llla = _make_llla_cfg(layers=4)
+    bk_pc = _make_cpu_backend_with_optional_target(
+        monkeypatch, tmp_path / "bk_auto_pc", target=BackendTarget("ascend950", "onboard", "percounter", 0)
+    )
+    r_pc = PyPTOQwen38Runner(bk_pc, cfg_llla, max_seq=256)
+    try:
+        assert r_pc.use_llla_block_decode is True
+    finally:
+        r_pc.close()
+        bk_pc.close()
+
+    bk_tmr = _make_cpu_backend_with_optional_target(
+        monkeypatch,
+        tmp_path / "bk_auto_tmr",
+        target=BackendTarget("ascend950", "onboard", "tensormap_and_ringbuffer", 0),
+    )
+    r_tmr = PyPTOQwen38Runner(bk_tmr, cfg_llla, max_seq=256)
+    try:
+        assert r_tmr.use_llla_block_decode is False
+    finally:
+        r_tmr.close()
+        bk_tmr.close()
+
+    non_llla_cfg = make_test_full_config(
+        hidden_size=256,
+        intermediate_size=512,
+        layer_types=("full_attention", "full_attention", "full_attention", "full_attention"),
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        head_dim=128,
+        vocab_size=256,
+        linear_num_key_heads=4,
+        linear_num_value_heads=16,
+        linear_key_head_dim=64,
+        linear_value_head_dim=64,
+        chunk_size=64,
+    )
+    bk_nll = _make_cpu_backend_with_optional_target(
+        monkeypatch, tmp_path / "bk_auto_nll", target=BackendTarget("ascend950", "onboard", "percounter", 0)
+    )
+    r_nll = PyPTOQwen38Runner(bk_nll, non_llla_cfg, max_seq=256)
+    try:
+        assert r_nll.use_llla_block_decode is False
+    finally:
+        r_nll.close()
+        bk_nll.close()
+
+def test_p5_batched_from_weights_closes_backend_on_init_failure_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify PyPTOQwen38BatchedServingAdapter.from_weights_dir closes backend if __init__/pool alloc fails."""
+    wdir_fail = tmp_path / "wdir_fail"
+    wdir_fail.mkdir()
+    (wdir_fail / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (wdir_fail / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    created_backends: list[_FakeFailBackend] = []
+
+    class _FakeFailBackend:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self.closed = False
+            created_backends.append(self)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeFailRunner:
+        DEFAULT_PRODUCTION_RUNTIME = "percounter"
+
+        def __init__(self, *args: object, max_seq: int = 512, **kwargs: object) -> None:
+            self._max_seq = int(max_seq)
+
+        def prepare(self) -> None:
+            pass
+
+        def prepare_batched_decode(self, **kwargs: object) -> None:
+            pass
+
+        def load_weights(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def alloc_slot_state_pool(self, *args: object, **kwargs: object) -> object:
+            raise RuntimeError("simulated slot pool allocation failure")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(batched_mod, "PyPTOBackend", _FakeFailBackend)
+    monkeypatch.setattr(batched_mod, "PyPTOQwen38Runner", _FakeFailRunner)
+    monkeypatch.setattr(batched_mod.Qwen38Tokenizer, "from_files", classmethod(lambda cls, *a, **kw: object()))
+    monkeypatch.setattr(batched_mod, "release_host_memory", lambda: None)
+
+    with pytest.raises(RuntimeError, match="simulated slot pool allocation failure"):
+        PyPTOQwen38BatchedServingAdapter.from_weights_dir(wdir_fail, verify_live_hbm=False)
+    assert len(created_backends) == 1 and created_backends[0].closed is True
 
 
 # ---------------------------------------------------------------------------

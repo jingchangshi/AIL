@@ -112,6 +112,7 @@ def run_model_smoke(
     runner = PyPTOQwen38Runner(backend, cfg, max_seq=max_seq)
     actual_runtime = getattr(runner, "_runtime", None)
     actual_use_layer_composite = bool(getattr(runner._decoder_runner, "use_layer_composite", False))
+    actual_use_llla_block_decode = bool(getattr(runner, "use_llla_block_decode", False))
 
     caller_decode_steps_ms: list[float] = []
     try:
@@ -287,8 +288,9 @@ def run_model_smoke(
     invariants = {
         "runtime_is_percounter": actual_runtime == "percounter",
         "use_layer_composite_is_true": actual_use_layer_composite is True,
+        "use_llla_block_decode_is_true": actual_use_llla_block_decode is True,
         "prefill_launches_197": int(summary["last_prefill_host_launches"]) == 197,
-        "decode_launches_67": int(summary["last_decode_host_launches"]) == 67,
+        "decode_launches_18": int(summary["last_decode_host_launches"]) == 18,
         "tail_decode_steps_0": int(summary["tail_decode_steps"]) == 0,
         "inter_layer_h2d_0": int(summary["inter_layer_h2d_bytes"]) == 0,
         "inter_layer_d2h_0": int(summary["inter_layer_d2h_bytes"]) == 0,
@@ -317,6 +319,7 @@ def run_model_smoke(
         "passed": invariants_ok,
         "runtime": actual_runtime,
         "use_layer_composite": actual_use_layer_composite,
+        "use_llla_block_decode": actual_use_llla_block_decode,
         "strace_enabled": strace,
         "strace_log_path": str(strace_log_path) if strace else "NOT_RUN",
         "device_logical_id": logical_device_id,

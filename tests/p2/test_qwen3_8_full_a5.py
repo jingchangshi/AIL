@@ -1202,9 +1202,9 @@ def full_64l_npu_session() -> Any:
         _t0 = _time.perf_counter()
         print("[P2.1_SESSION] calling runner.prepare()...", flush=True)
         runner.prepare()
-        assert runner.registered_callable_count() == 9
+        assert runner.registered_callable_count() == 11
         print(
-            f"[P2.1_SESSION] prepare() done in {_time.perf_counter() - _t0:.2f}s (callables=9)",
+            f"[P2.1_SESSION] prepare() done in {_time.perf_counter() - _t0:.2f}s (callables=11)",
             flush=True,
         )
 
@@ -1305,7 +1305,7 @@ def test_npu_qwen3_8_64l_prefill_t17_and_t130_plus_32_decode_logits_parity(
     stats_after_dec = dict(backend.stats())
     dec_h2d_delta = int(stats_after_dec["h2d_bytes"]) - int(stats_before_dec["h2d_bytes"])
     assert dec_h2d_delta == 32 * 4, f"Expected 32*4=128B H2D during 32 decode steps, got {dec_h2d_delta}"
-    assert runner.registered_callable_count() == 9
+    assert runner.registered_callable_count() == 11
     assert int(stats_after_dec["aicpu_dlopen_count"]) == int(stats_before_pre["aicpu_dlopen_count"])
 
     # 3. Single streaming layer-by-layer CPU golden pass for T=17 and T=130 + 32 decode steps

@@ -540,7 +540,11 @@ def test_r4_step4_layer_composite_and_multi_runtime_cpu(
             assert dr.use_mlp_composite is True
             assert dr.use_gdn_composite is True
             q.prepare()
-            expected_cids = 10 if rt == "tensormap_and_ringbuffer" else 9
+            expected_cids = (
+                11
+                if q.use_llla_block_decode
+                else (10 if rt == "tensormap_and_ringbuffer" else 9)
+            )
             expected_dr_cids = 7 if rt == "tensormap_and_ringbuffer" else 6
             assert q.registered_callable_count() == expected_cids
             assert q.registered_callable_count() <= TARGET_P2_PERF_CALLABLE_BUDGET
@@ -556,15 +560,16 @@ def test_r4_step4_layer_composite_and_multi_runtime_cpu(
             expected_pre_launches = (1 + 3 * 2 + 1) + 2 if rt == "tensormap_and_ringbuffer" else (1 + 3 + 1) + 2
             assert q.last_execution_result.metadata["host_launch_count"] == expected_pre_launches
 
+            expected_dec_launches = 3 if q.use_llla_block_decode else 7
             r0 = bk.run_count
             logits_dec = q.decode_step(7)
             assert tuple(logits_dec.shape) == (1, cfg4.vocab_size)
-            assert bk.run_count - r0 == 7
-            assert q.last_execution_result.metadata["host_launch_count"] == 7
+            assert bk.run_count - r0 == expected_dec_launches
+            assert q.last_execution_result.metadata["host_launch_count"] == expected_dec_launches
             assert q.last_execution_result.metadata["inter_layer_h2d_bytes"] == 0
             assert q.last_execution_result.metadata["inter_layer_d2h_bytes"] == 0
 
-            # Verify multi-max_seq state allocation + execution (+2 Attn layer CIDs)
+            # Verify multi-max_seq state allocation + execution (+2 Attn CIDs, +1 LLLA decode block if enabled)
             st_192 = q.alloc_state(max_seq=192)
             try:
                 out_192 = q.prefill([1, 2, 3], state=st_192)
@@ -572,7 +577,8 @@ def test_r4_step4_layer_composite_and_multi_runtime_cpu(
                 assert q.registered_callable_count() == expected_cids + 1
                 dec_192 = q.decode_step(4, state=st_192)
                 assert tuple(dec_192.shape) == (1, cfg4.vocab_size)
-                assert q.registered_callable_count() == expected_cids + 2
+                expected_dec_192_cids = expected_cids + (3 if q.use_llla_block_decode else 2)
+                assert q.registered_callable_count() == expected_dec_192_cids
             finally:
                 q.free_state(st_192)
         finally:

@@ -86,7 +86,7 @@ def test_npu_p4_batched_concurrent_equivalence_cancel_and_hbm(tmp_path: Path) ->
     srv.start(wait_ready_timeout=600.0)
     try:
         st_h, health = _http_get(srv.port, "/healthz")
-        assert st_h == 200 and health["ready"] is True and health["worker_occupied_cids"] == 9
+        assert st_h == 200 and health["ready"] is True and health["worker_occupied_cids"] == 13
 
         prompts = [
             "What is 17 * 23? Answer briefly with the final integer in one sentence.",
@@ -213,7 +213,7 @@ def test_npu_p4_batched_concurrent_equivalence_cancel_and_hbm(tmp_path: Path) ->
         assert met_end["active_requests"] == 0
         assert met_end["failed_requests"] == 0
         assert met_end["cancelled_requests"] >= 1
-        assert met_end["worker_occupied_cids"] == 9
+        assert met_end["worker_occupied_cids"] == 13
         assert int(met_end["vm_hwm_bytes"]) < 12 * 1024 * 1024 * 1024
         end_hbm = met_end["hbm_used_bytes"]
         assert isinstance(end_hbm, int) and end_hbm > 0

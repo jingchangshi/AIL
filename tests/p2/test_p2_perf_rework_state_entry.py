@@ -265,6 +265,7 @@ def test_finding4_default_production_entry_selects_percounter_and_preserves_expl
         runner = PyPTOQwen38Runner(bk_default, cfg4, max_seq=160)
         try:
             assert runner._runtime == "percounter"
+            assert runner.use_llla_block_decode is True
             assert bk_default._runtime_name == "percounter"
             assert bk_default._target.runtime_kind == "percounter"
             assert seen_default == ["tensormap_and_ringbuffer", "percounter"]
@@ -273,7 +274,7 @@ def test_finding4_default_production_entry_selects_percounter_and_preserves_expl
             assert bk_default._worker.runtime_name == "percounter"
 
             runner.prepare()
-            assert runner.registered_callable_count() == 9
+            assert runner.registered_callable_count() == 11
             runner.load_weights(model4)
             logits = runner.prefill([1, 2, 3])
             assert tuple(logits.shape) == (1, cfg4.vocab_size)
@@ -316,6 +317,7 @@ def test_finding4_default_production_entry_selects_percounter_and_preserves_expl
             runner_exp = PyPTOQwen38Runner(bk_exp, cfg4, max_seq=160)
             try:
                 assert runner_exp._runtime == explicit_rt
+                assert runner_exp.use_llla_block_decode is False
                 assert bk_exp._runtime_name == explicit_rt
                 assert seen_exp == [explicit_rt]
                 runner_exp.prepare()
