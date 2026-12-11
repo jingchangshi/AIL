@@ -1,8 +1,8 @@
 # Milestone review receipt / 四联审阅回执 — AIL v0.4 P6（协同推理算法框架、控制loop与质量-成本 Pareto 实验）
 
-> **Status note（审阅状态）**: **`Foundation status: READY_FOR_REVIEW`** | **`Human acceptance: PENDING`**
+> **Status note（审阅状态）**: **P6 已获项目负责人正式 `ACCEPTED`（`2026-12-11T15:53:34+08:00`），并已本地 `ff-only` 合入 `AIL main` 及推送 `origin/main`；Human acceptance: `ACCEPTED` (`2026-12-11T15:53:34+08:00`)**
 > - **Code HEAD（全部 `ail/`、`experiments/`、`tests/` 与 `Makefile` 最终验证提交）**: `f75ab623bb25f3e643cdcad366367f8d9c75aab1`（分支 `feat/p6-collab`，基于 `main @ 95533cd3c0ab477807879693e4d1e04e7ad7f97c`）
-> - **Branch & Worktree**: `$AIL_WORKTREES/p6-collab`（分支 `feat/p6-collab`；未合入 `main`，未推送远端）
+> - **Branch & Worktree**: `feat/p6-collab` 已本地 `ff-only` 合入 `AIL main` 并推送 `origin/main`（临时 `$AIL_WORKTREES/p6-collab` 与 `feat/p6-collab` 已清理）
 > - **硬件与范围边界**：Host CPU（`263/263`）、`AgentGates ail-npu-cpu`（`249/249 PASS`）、`cpu-sim` 互补/对抗双重机制与 `Ascend950PR` Physical Card `2`（`npu:2`）真实 `Qwen/Qwen3.8-27B` BF16 `npu-real-single-model-dual-profile`（`percounter`，`11/64` CIDs）均在精确 `Code HEAD @ f75ab62` 上实测验证；Card 2 实测期间检测并如实记录了外部多容器共享卡争用（`external_contention_detected = true`），且 `Ascend950DT`（`P0-DT`）与物理双模型/第二模型协同（属 P7）均严格标注为 **`NOT_RUN`**。
 
 ---
@@ -146,7 +146,7 @@ experiments/collaboration/p6_benchmark.py (cpu-sim 或 npu-real-single-model-dua
 
 ## 4. Conclusion and human decision / 结论与人工决策
 
-- **Foundation status**：**`READY_FOR_REVIEW`**（停在人工签批前；`feat/p6-collab` 未合入 `main`、未推送远端、未提前启动 P7）。
+- **Foundation status**：**`ACCEPTED`（`2026-12-11T15:53:34+08:00` 人工签批通过，已本地 `ff-only` 合入 `AIL main` 并推送 `origin/main`）**
   - P6 已交付 `ail/contracts/collaboration.py` 协同契约、`ail/collaboration/` 控制与 Pareto 框架及 `experiments/collaboration/` 基准实验，并通过 Host CPU（`263/263`）、`AgentGates ail-npu-cpu`（`249/249`）、`cpu-sim` 双机制、`Ascend950PR Card 2` 真机 6 臂实验（`1/1`）及 Round 2 冷启动独立审阅 **`VERDICT: APPROVE`**。
 - **Non-blocking / Deferred Disclosures**：
   - `Ascend950DT`（`P0-DT`）保持 **`NOT_RUN`**（`dt_device_count = 0`）。
@@ -156,7 +156,8 @@ experiments/collaboration/p6_benchmark.py (cpu-sim 或 npu-real-single-model-dua
   - Identity：**Cold-Start Independent Reviewer (Round 2) / `Gemini 4 Hydrogen High`**（`agy --model gemini-4-hydrogen-high --mode plan`）。
   - Reviewed Revision：`f75ab623bb25f3e643cdcad366367f8d9c75aab1`（覆盖 `95533cd..f75ab62`，确认 R1 全部 5 项仓库内缺陷 `CLOSED`）。
   - Rerun & Verdict：独立重跑 `make test-cpu` **`263 passed, 136 deselected in 106.07s`**，核验全部 P6 JSON/日志证据，裁决 **`VERDICT: APPROVE`**（0 Critical / 0 Important / 0 Open Minor）。
-- **Recommended next scope & human decision points**：
-  1. 是否签批 **P6 `ACCEPTED`**，并授权将 `feat/p6-collab` 本地 `ff-only` 合入 `AIL main`、推送 `origin/main` 与清理 `$AIL_WORKTREES/p6-collab`？
-  2. 基于 P6 实验结果（结构化验证 + `dynamic_collab` Step-Level Escalation 已在互补场景显著降耗时且低拒绝浪费，而盲目 `independent_fusion` 与对抗场景均触达延后门控），是否采纳“**继续保持 Defer Token-Level Logits Fusion，P7 聚焦异构物理第二模型、`ModelSession` 跨设备调度与任务级成本实测**”（以及按既定计划推进 P5 `use_llla_block_decode` / `use_batched_llla_decode` 默认化专项 PR）？
-- **Human acceptance**: `PENDING`（waiting for project owner review and explicit `ACCEPTED` approval before any merge or P7 transition）
+- **Recommended next scope / 后续已授权推进方向（方案 A）**：
+  1. 继续保持 **Defer Token-Level Logits Fusion**（依 P6 Pareto 门控实测结论）。
+  2. 先推进 **P5 `use_llla_block_decode` 与 `use_batched_llla_decode` 默认生产路径升格专项 PR**（同步更新 9/10 CID 与 `67 -> 18` 发射回归断言，并可选补齐外部 `AgentGates ail-npu-cpu` 覆盖 `tests/p5` / `tests/p6`）。
+  3. 随后启动 **P7（异构物理第二模型选型、`ModelSession` 双设备调度与任务级成本实测）**。
+- **Human acceptance**: `ACCEPTED` (`2026-12-11T15:53:34+08:00`，验收基线：`feat/p6-collab @ f75ab623bb25f3e643cdcad366367f8d9c75aab1`)

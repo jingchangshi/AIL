@@ -1,5 +1,17 @@
 # Changelog
 
+## AIL v0.4 P6 (协同推理算法框架、控制循环与质量-成本 Pareto 实验, `ACCEPTED`) — 2026-12-11
+
+- **人工验收与收口结论**：
+  - 项目负责人正式 **`ACCEPTED`** AIL v0.4 P6（`2026-12-11T15:53:34+08:00`），并完成 `feat/p6-collab` 本地 `ff-only` 合入 `AIL main`、推送 `origin/main` 与临时 Linked Worktree 清理；依已批准**方案 A**，继续延后 Token-Level Logits Fusion，先行推进 P5 `use_llla_block_decode` 与 `use_batched_llla_decode` 默认生产路径升格专项 PR（含可选 `AgentGates ail-npu-cpu` 补齐 `tests/p5` / `tests/p6`），随后启动 P7。
+  - `Code HEAD @ f75ab623` 全套定版核验：`make test-cpu` **`263 passed, 136 deselected in 108.50s`**（`test_p6_collaboration_cpu.py` `5/5`）、`AgentGates ail-npu-cpu` **`PASS`**（`runId=a58cdf2d680b7779e405b40c31503ddb`, `249/249`）、`cpu-sim` 互补/对抗双机制（12 题 × 6 臂, Bootstrap `2000`, `seed=42`）、`Ascend950PR Card 2` 真机 `npu-real-single-model-dual-profile`（`1 passed in 566.70s`）与两轮冷启动独立审阅 **`VERDICT: APPROVE`**（R2 重跑 CPU `263/263` 确认全部 R1 缺陷 `CLOSED`，0 Critical / 0 Important / 0 Open Minor）。
+  - `Ascend950DT`（`P0-DT`：`dt_device_count=0`）与物理第二模型/双卡协同（属 P7）均严格标注为 **`NOT_RUN`**；Card 2 实测期间检测到的外部容器共享卡争用（`pre_init_card_hbm_mb=6691.0 > 6500.0`, `external_contention_detected=true`）已如实披露。
+- **核心架构与实验交付（`14 files, +2524/-2`）**：
+  - **协同契约层（`ail/contracts/collaboration.py`）**：定义 `CollabBudget`、`ModelRoleSpec`、`SyncResult`、`StepGenerationResult`、`CollabStepRecord`、`TaskState`、`CollabTaskResult`、`ParetoPoint`、`ParetoReport`、`CollabSessionProtocol` 与 `CollabVerifierProtocol`（保持严格有向依赖，零逆向导入）。
+  - **协同控制器与前沿评估（`ail/collaboration/{session,verifier,controller,pareto}.py`）**：实现 `EngineModelSession`（最长公共前缀匹配回滚与 `ServingEngineProtocol` 增量同步）、`ExactNumericVerifier`/`StructuredChoiceVerifier`/`CallableTaskVerifier`、`TaskController`（统一驱动六臂并严格前置拦截 `max_steps`/`max_total_tokens`/`max_sync_tokens`/`max_wall_seconds`）与 `evaluate_pareto_frontier`（含精确 `(rate, cost)` 打平与缺省基线自动触发 `defer_token_level_fusion`）。
+  - **基准套件与真机遥测（`experiments/collaboration/{tasks,p6_benchmark}.py`）**：`cpu-sim` 互补机制中 `dynamic_collab`（`6` Early Exit + `6` Escalated）以 `12/12`（`1.0000`）将平均 `device_seconds` 从 `single_b` `8.6766s` 降至 **`4.6862s`（`-46.0%`）**，对抗机制默认配置稳定触发 `defer_token_level_fusion`；Card 2 `Qwen/Qwen3.8-27B` 单模型双 Profile（`percounter`, `11/64` CIDs, `ail_owned_bytes_delta=0`）达成 `4/6` 匹配高预算基线且 `rejected_tokens` 显著低于 `multi_b`/`independent_fusion`。
+- **审阅回执**：签署并归档 [docs/P6_review.md](docs/P6_review.md)（`ACCEPTED`），并同步更新 [docs/architecture.md](docs/architecture.md)。
+
 ## AIL v0.4 P5 (PyPTO Program 粒度合并、零拷贝槽位池与真批处理解码, `ACCEPTED`) — 2026-12-10
 
 - **人工验收与收口结论**：
