@@ -33,7 +33,7 @@ class PyPTOQwen38BatchedServingAdapter:
     """Multi-slot batched runner exposing `PyPTOQwen38Runner` as a `BatchedTextModelRunner`."""
 
     _slot_pool: ContiguousSlotStatePool | None = None
-    _use_batched_llla_decode: bool = False
+    _use_batched_llla_decode: bool = True
 
     def __init__(
         self,
@@ -45,7 +45,7 @@ class PyPTOQwen38BatchedServingAdapter:
         model_id: str = "Qwen/Qwen3.8-27B",
         model_revision: str = QWEN3_8_27B_BF16_REVISION,
         dtype: str = "bf16",
-        use_batched_llla_decode: bool = False,
+        use_batched_llla_decode: bool = True,
         owns_backend: bool = True,
     ) -> None:
         if max_slots <= 0:
@@ -81,8 +81,8 @@ class PyPTOQwen38BatchedServingAdapter:
         compile_root: str | Path | None = None,
         validate_full_inventory: bool = False,
         verify_live_hbm: bool = True,
-        use_llla_block_decode: bool = False,
-        use_batched_llla_decode: bool = False,
+        use_llla_block_decode: bool = True,
+        use_batched_llla_decode: bool = True,
     ) -> PyPTOQwen38BatchedServingAdapter:
         """Initialize percounter backend, runner, and BF16 weights on caller thread."""
         wdir = Path(weights_dir)
@@ -119,20 +119,20 @@ class PyPTOQwen38BatchedServingAdapter:
                 runner.prepare_batched_decode(max_slots=max_slots, max_seq=max_seq)
             runner.load_weights(wdir, validate_full_inventory=validate_full_inventory)
             release_host_memory()
+            return cls(
+                backend,
+                runner,
+                tokenizer,
+                max_slots=max_slots,
+                model_id=model_id,
+                model_revision=model_revision,
+                dtype="bf16",
+                use_batched_llla_decode=use_batched_llla_decode,
+                owns_backend=True,
+            )
         except Exception:
             backend.close()
             raise
-        return cls(
-            backend,
-            runner,
-            tokenizer,
-            max_slots=max_slots,
-            model_id=model_id,
-            model_revision=model_revision,
-            dtype="bf16",
-            use_batched_llla_decode=use_batched_llla_decode,
-            owns_backend=True,
-        )
 
     @property
     def model_id(self) -> str:

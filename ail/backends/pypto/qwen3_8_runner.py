@@ -757,7 +757,7 @@ class PyPTOQwen38Runner:
         use_layer_composite: bool = True,
         use_attn_composite: bool = True,
         use_mlp_composite: bool = True,
-        use_llla_block_decode: bool = False,
+        use_llla_block_decode: bool | None = None,
         lm_head_out_dtype: str = "bf16",
         hbm_safety_margin_bytes: int | None = None,
         verify_live_hbm: bool | None = None,
@@ -838,15 +838,25 @@ class PyPTOQwen38Runner:
             raise ValueError("hbm_safety_margin_bytes must be >= 0")
         self._verify_live_hbm = verify_live_hbm
         self._hbm_query_fn = hbm_query_fn
-        self._use_llla_block_decode = bool(use_llla_block_decode)
-        if self._use_llla_block_decode:
-            if req_rt != "percounter":
-                raise CompilationError(
-                    f"use_llla_block_decode requires runtime='percounter', got {req_rt!r}"
-                )
-            if not use_layer_composite:
-                raise CompilationError("use_llla_block_decode requires use_layer_composite=True")
-            partition_llla_blocks(config.layer_types)
+        if use_llla_block_decode is None:
+            auto_llla = False
+            if req_rt == "percounter" and use_layer_composite:
+                try:
+                    partition_llla_blocks(config.layer_types)
+                    auto_llla = True
+                except UnsupportedShapeError:
+                    auto_llla = False
+            self._use_llla_block_decode = auto_llla
+        else:
+            self._use_llla_block_decode = bool(use_llla_block_decode)
+            if self._use_llla_block_decode:
+                if req_rt != "percounter":
+                    raise CompilationError(
+                        f"use_llla_block_decode requires runtime='percounter', got {req_rt!r}"
+                    )
+                if not use_layer_composite:
+                    raise CompilationError("use_llla_block_decode requires use_layer_composite=True")
+                partition_llla_blocks(config.layer_types)
 
         self._decoder_runner = PyPTODecoderLayerRunner(
             backend,
@@ -1040,6 +1050,11 @@ class PyPTOQwen38Runner:
         buf = self._backend.alloc_buffer(BufferSpec((tokens,), "int32", "io", zero_init=True))
         self._token_ids_ws[tokens] = buf
         return buf
+
+    @property
+    def use_llla_block_decode(self) -> bool:
+        """Return whether 4-layer LLLA decode block + fused final head execution is enabled."""
+        return self._use_llla_block_decode
 
     def registered_programs(self) -> dict[str, CompiledProgramHandle]:
         """Return deduplicated registered CompiledProgramHandles across all sub-runners."""
@@ -2886,6 +2901,7 @@ class PyPTOQwen38Runner:
             "resident_kv_cache_bytes": kv_b,
             "shared_workspace_bytes": ws_spec_bytes,
             "registered_callable_count": len(progs),
+            "use_llla_block_decode": self._use_llla_block_decode,
             "active_registered_handles": cid_status["active_registered_handles"],
             "worker_occupied_cids": cid_status["worker_occupied_cids"],
             "remaining_cid_headroom": cid_status["remaining_cid_headroom"],

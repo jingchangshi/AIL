@@ -27,7 +27,7 @@ def create_qwen38_serving_server(
     compile_root: str | Path | None = None,
     validate_full_inventory: bool = False,
     verify_live_hbm: bool = True,
-    use_llla_block_decode: bool = False,
+    use_llla_block_decode: bool = True,
 ) -> AILHttpServer:
     """Create `S0RequestEngine` + `AILHttpServer` initializing `PyPTOBackend` on worker thread."""
 
@@ -65,8 +65,8 @@ def create_qwen38_batched_serving_server(
     compile_root: str | Path | None = None,
     validate_full_inventory: bool = False,
     verify_live_hbm: bool = True,
-    use_llla_block_decode: bool = False,
-    use_batched_llla_decode: bool = False,
+    use_llla_block_decode: bool = True,
+    use_batched_llla_decode: bool = True,
 ) -> AILHttpServer:
     """Create `ContinuousBatchingEngine` + `AILHttpServer` wiring multi-slot PyPTO execution."""
     extra_slots = 2 if enable_prefix_caching else 0
@@ -108,7 +108,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-queue-size", type=int, default=32)
     parser.add_argument("--model-id", default="Qwen/Qwen3.8-27B")
     parser.add_argument("--compile-root", default=None)
-    parser.add_argument("--use-llla-block-decode", action="store_true")
+    parser.add_argument(
+        "--use-llla-block-decode",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     return parser.parse_args(argv)
 
 

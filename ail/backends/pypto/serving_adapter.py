@@ -55,7 +55,7 @@ class PyPTOQwen38ServingAdapter:
         compile_root: str | Path | None = None,
         validate_full_inventory: bool = False,
         verify_live_hbm: bool = True,
-        use_llla_block_decode: bool = False,
+        use_llla_block_decode: bool = True,
     ) -> PyPTOQwen38ServingAdapter:
         """Construct default production backend + runner on the caller thread and load weights."""
         wdir = Path(weights_dir)
