@@ -1,8 +1,8 @@
 # Milestone review receipt / 四联审阅回执 — AIL v0.4 P5 默认生产路径升格（LLLA + Batched Decode Default Promotion）与 AgentGates `ail-npu-cpu` 扩展
 
-> **Status note（审阅状态）**: **`Foundation status: READY_FOR_REVIEW`** | **`Human acceptance: PENDING`**
-> - **AIL Code HEAD（`ail/`、`experiments/`、`tests/` 最终验证提交）**: `58090d62763c58fadeb792b837b824235d9e01dd`（分支 `feat/p5-default-prod`，工作树 `$AIL_WORKTREES/p5-default-prod`，基于 `main @ f4a7aaa1e2082fe9afe2ffbc56d19a5e486b3fbb`，未合入 `main`、未推送远端）
-> - **AgentGates Code HEAD**: `f02e94783c3381ed7ad311f0992dac22c5e38290`（分支 `feat/ail-npu-cpu-p5-p6`，工作树 `$AIL_WORKTREES/agentgates-p5-p6`，基于 `main @ 8d6e95d`，`manifest.json` SHA-256 `eb2b96849d528d15b657cc61e2a9f39a9e5c1ee0a247e8f353961250d3a6356c`，未合入 `main`、未推送远端）
+> **Status note（审阅状态）**: **P5 默认生产路径升格专项与外部 `AgentGates ail-npu-cpu` P5/P6 扩展已获项目负责人正式 `ACCEPTED`（`2026-12-11T17:20:11+08:00`），并已完成双仓本地 `ff-only` 合入各自 `main`、推送 `origin/main` 与临时 Worktree 清理；Human acceptance: `ACCEPTED` (`2026-12-11T17:20:11+08:00`)**
+> - **AIL Code HEAD（`ail/`、`experiments/`、`tests/` 最终验证提交）**: `58090d62763c58fadeb792b837b824235d9e01dd`（分支 `feat/p5-default-prod` 已本地 `ff-only` 合入 `AIL main` 并推送 `origin/main`，临时 Worktree 与特性分支已清理）
+> - **AgentGates Code HEAD**: `f02e94783c3381ed7ad311f0992dac22c5e38290`（分支 `feat/ail-npu-cpu-p5-p6` 已本地 `ff-only` 合入 `AgentGates main` 并推送 `origin/main`，`manifest.json` SHA-256 `eb2b96849d528d15b657cc61e2a9f39a9e5c1ee0a247e8f353961250d3a6356c`，临时 Worktree 与特性分支已清理）
 > - **硬件与范围边界**：全部 CPU 与 `Ascend950PR` Physical Card `2`（`npu:2`）真机门禁均在精确最终代码提交上执行并通过；`Ascend950DT`（`P0-DT`，`dt_device_count = 0`）保持 **`NOT_RUN`**；P7（异构物理第二模型与双卡调度）尚未启动（**`NOT_RUN`**）。
 
 ---
@@ -67,12 +67,11 @@
 
 ## 4. Conclusion and human decision / 结论与人工决策
 
-- **Foundation status**：**`READY_FOR_REVIEW`**（停在人工签批前；`feat/p5-default-prod` 与 `feat/ail-npu-cpu-p5-p6` 均未合入各自 `main`、未推送远端、未提前启动 P7）。
+- **Foundation status**：**`ACCEPTED`（`2026-12-11T17:20:11+08:00` 人工签批通过，双仓已本地 `ff-only` 合入各自 `main` 并推送 `origin/main`）**
 - **Non-blocking / Honest Disclosures**：
   - `Ascend950DT`（`P0-DT`）保持 **`NOT_RUN`**；P7 保留未启动。
   - Card 2 实测期间宿主机存在外部共享容器活动（初次 `ail-npu-serving` 因外部容器同期拉升卡级 HBM `5707 -> 6678 MiB` 导致 `npu-smi` 差值超过 `64 MiB`；在保持严苛断言完全不变的条件下，外部状态平稳后复测 `ail-npu-serving` 实现 `0.0 MiB` / `-1.0 MiB` 全绿通过，smoke 测试 `p95=141.60 ms` 与中位 `63.52 ms` 的尾部波动亦如实反映同卡外部算力争用）。
 - **Independent Reviewer**：`Gemini 4 Hydrogen High`（只读 `--mode plan`），审计双仓完整 Diff、独立重跑 `make test-cpu`（`264/264`）与 `AgentGates` 单测（`25/25`）并核验全部实机收据，裁决 **`VERDICT: APPROVE`**（0 Critical / 0 Important / 0 Minor）。
-- **Recommended next scope / 待人工签批与决策**：
-  1. 是否签批 **P5 默认生产路径升格专项 & `AgentGates ail-npu-cpu` P5/P6 扩展 `ACCEPTED`**，并授权将 `feat/p5-default-prod` 与 `feat/ail-npu-cpu-p5-p6` 本地 `ff-only` 合入各自 `main`、推送远端 `origin/main` 并清理两个临时 Worktree？
-  2. 收口后是否按**方案 A** 正式启动 **P7（异构物理第二模型选型、`ModelSession` 双设备调度与任务级成本实测）**（在此前先探明可用 NPU 设备与候选第二模型权重量级）？
-- **Human acceptance**: `PENDING`（waiting for project owner review and explicit `ACCEPTED` approval before any merge or P7 launch）
+- **Recommended next scope / 后续推进方向**：
+  - 按已批准**方案 A** 提交并讨论 **P7（异构物理第二模型选型、`ModelSession` 双设备调度与任务级成本实测）** 工作计划。
+- **Human acceptance**: `ACCEPTED` (`2026-12-11T17:20:11+08:00`，验收基线：AIL `feat/p5-default-prod @ 58090d62763c58fadeb792b837b824235d9e01dd`，AgentGates `feat/ail-npu-cpu-p5-p6 @ f02e94783c3381ed7ad311f0992dac22c5e38290`)

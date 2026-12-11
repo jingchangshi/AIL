@@ -1,5 +1,16 @@
 # Changelog
 
+## AIL v0.4 P5 Default Production Path Promotion & AgentGates CPU Gate Extension (`ACCEPTED`) — 2026-12-11
+
+- **人工验收与收口结论**：
+  - 项目负责人正式 **`ACCEPTED`** P5 默认生产路径升格专项（AIL `feat/p5-default-prod @ 58090d62`）与外部 `AgentGates ail-npu-cpu` P5/P6 扩展（`feat/ail-npu-cpu-p5-p6 @ f02e9478`, `manifest.json` SHA-256 `eb2b9684...`），并完成双仓本地 `ff-only` 合入各自 `main`、推送 `origin/main` 与临时 Worktree 清理。
+  - 双仓联合定版核验：`make test-cpu` **`264 passed, 136 deselected in 101.25s`**（独立审阅重跑 `264 passed in 121.22s`）、`AgentGates` `unittest tests/test_adapters_ail_npu.py` **`25 tests OK in 72.009s`**（独立重跑 `25 OK in 105.290s`）、`AgentGates ail-npu-cpu` **`PASS`**（`runId=91763db16249103db6870a1b5ceb60d7`, `264/264`, 已覆盖 `tests/p5`+`tests/p6`）、`Ascend950PR Card 2` `ail-npu-serving` **`PASS`**（`runId=80ca0e62250b5caf59ae89fdc2e8d4e3`, P3+P4 `2/2` `532.98s`）、`ail-npu-model` smoke **`PASS`**（`runId=35762761f1e3fb9207907e2a8629327c`, `7/7 + smoke PASS`）及冷启动独立审阅 **`VERDICT: APPROVE`**（`0 Critical / 0 Important / 0 Minor`）。
+  - `Ascend950DT`（`P0-DT`：`dt_device_count=0`）与 P7 均继续严格标注为 **`NOT_RUN`**。
+- **核心默认化交付（`13 files, +200/-58`）**：
+  - **Runner 与 Serving 默认启用（`ail/backends/pypto/{qwen3_8_runner,serving_adapter,batched_adapter}.py`, `ail/serving/app.py`）**：`PyPTOQwen38Runner.__init__` 新增 `use_llla_block_decode: bool | None = None` 自动解析策略（`percounter` + `use_layer_composite=True` + `LLLA_PATTERN` 时自动开启，非 `percounter`/非 LLLA 安全回退 `False`，显式 `True` 维持 fail-closed）；`PyPTOQwen38ServingAdapter`、`PyPTOQwen38BatchedServingAdapter` 与 `ail/serving/app.py` 默认开启 `use_llla_block_decode=True` / `use_batched_llla_decode=True`（CLI 支持 `--no-use-llla-block-decode` 回退），并闭合 `BatchedServingAdapter.from_weights_dir` 资源关闭保护（`P5 R1-Minor-1`）。
+  - **Card 2 实机表现与回归同步**：默认 `ail-npu-serving` P3 达 `11` CIDs（HBM `57826.0 -> 57826.0 MiB`, `VmHWM=3294.3 MiB`），P4 达 `13` CIDs（`prefix_hits=1`, 3 路并发 100% 等价, HBM `59038.0 -> 59037.0 MiB`, `VmHWM=3313.1 MiB`）；`ail-npu-model` smoke 达 `197` Prefill / **`18` Decode launches**、`11/64` CIDs、Caller Decode 中位 **`63.52 ms`**（均值 `74.08 ms / 13.50 tok/s`, TTFT `716.21 ms`）、`seq_t130 32/32 PASS`（`0` NaN/Inf）。
+- **审阅回执**：签署并归档 [docs/P5_default_promotion_review.md](docs/P5_default_promotion_review.md)（`ACCEPTED`），并同步更新 [docs/architecture.md](docs/architecture.md)。
+
 ## AIL v0.4 P6 (协同推理算法框架、控制循环与质量-成本 Pareto 实验, `ACCEPTED`) — 2026-12-11
 
 - **人工验收与收口结论**：
